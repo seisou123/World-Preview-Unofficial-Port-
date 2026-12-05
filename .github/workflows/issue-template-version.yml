@@ -1,0 +1,85 @@
+name: Add release version to issue template
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to add, with or without a leading v (for example 1.5.7)
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: issue-template-version
+  cancel-in-progress: false
+
+jobs:
+  update-template:
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.release.prerelease == false }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Resolve version
+        id: version
+        env:
+          RELEASE_VERSION: ${{ github.event.release.tag_name || github.event.inputs.version }}
+        run: |
+          version="${RELEASE_VERSION#[vV]}"
+          echo "value=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Add version to the bug report template
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import sys
+
+          version = os.environ["VERSION"].strip()
+          if not re.fullmatch(r"\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?", version):
+              sys.exit(f"unexpected version: {version!r}")
+
+          path = ".github/ISSUE_TEMPLATE/BUG-REPORT.yml"
+          with open(path, encoding="utf-8", newline="") as handle:
+              lines = handle.readlines()
+
+          start = next(i for i, line in enumerate(lines) if line.strip() == "id: wp-version")
+          options = next(i for i in range(start, len(lines)) if lines[i].strip() == "options:")
+          end = next(i for i in range(options + 1, len(lines)) if lines[i].lstrip().startswith("default:"))
+          listed = {
+              line.strip()[2:].strip().strip('"')
+              for line in lines[options + 1:end]
+              if line.strip().startswith("- ")
+          }
+          if version in listed:
+              print(f"{version} is already listed")
+              raise SystemExit(0)
+
+          indent = " " * (len(lines[options]) - len(lines[options].lstrip()) + 2)
+          lines.insert(options + 1, f'{indent}- "{version}"\n')
+          with open(path, "w", encoding="utf-8", newline="") as handle:
+              handle.writelines(lines)
+          print(f"added {version}")
+          PY
+
+      - name: Commit and push
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          if git diff --quiet -- .github/ISSUE_TEMPLATE/BUG-REPORT.yml; then
+            echo "No template change"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .github/ISSUE_TEMPLATE/BUG-REPORT.yml
+          git commit -m "docs: add ${VERSION} to the issue template version dropdown"
+          git push origin HEAD:main
