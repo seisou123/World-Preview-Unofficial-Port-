@@ -6,6 +6,7 @@ import caeruleusTait.world.preview.WorldPreview;
 import caeruleusTait.world.preview.backend.storage.PreviewStorage;
 import caeruleusTait.world.preview.backend.storage.PreviewStorageCacheManager;
 import caeruleusTait.world.preview.client.gui.PreviewContainerDataProvider;
+import caeruleusTait.world.preview.compat.LithostitchedCompat;
 import caeruleusTait.world.preview.mixin.client.CreateWorldScreenAccessor;
 import net.minecraft.util.Util;
 import net.minecraft.client.Minecraft;
@@ -187,7 +188,7 @@ public class PreviewTab implements Tab, AutoCloseable, PreviewContainerDataProvi
         WorldCreationContext cached = cachedSandboxContext;
         if (cached != null && fingerprint.equals(cachedSandboxFingerprint)) {
             try {
-                return cached.withOptions(o -> uiSettings.options());
+                return withModCompat(cached.withOptions(o -> uiSettings.options()));
             } catch (RuntimeException e) {
                 WorldPreview.LOGGER.warn("Sandbox context reuse failed, falling back to full load", e);
             }
@@ -196,7 +197,42 @@ public class PreviewTab implements Tab, AutoCloseable, PreviewContainerDataProvi
         WorldCreationContext fresh = loadSandboxContext(worldDataConfiguration);
         cachedSandboxContext = fresh;
         cachedSandboxFingerprint = fingerprint;
-        return fresh;
+        return withModCompat(fresh);
+    }
+
+    /**
+     * Replays Lithostitched's seed-dependent server-start biome injection on the
+     * create-world sandbox dimensions.
+     *
+     * <p>Lithostitched only applies its biome injectors when a server starts.
+     * The in-game preview runs against a real server whose dimensions already
+     * went through that hook; the create-world preview never starts a server,
+     * so without this step mods injecting biomes through Lithostitched (e.g.
+     * Regions Unexplored) are missing from this screen. The returned context
+     * carries freshly decoded, injected dimensions; the cached sandbox context
+     * itself stays pristine so repeated seed changes cannot stack injections.
+     *
+     * <p>Returns the context unchanged when Lithostitched is absent or the
+     * compatibility fails.
+     */
+    private WorldCreationContext withModCompat(WorldCreationContext context) {
+        final Registry<LevelStem> baked = context.selectedDimensions()
+                .bake(context.datapackDimensions())
+                .dimensions();
+        final Registry<LevelStem> injected = LithostitchedCompat.injectDimensions(
+                context.worldgenLoadContext(), baked, context.options().seed());
+        if (injected == null) {
+            return context;
+        }
+        return new WorldCreationContext(
+                context.options(),
+                injected,
+                new WorldDimensions(injected),
+                context.worldgenRegistries(),
+                context.dataPackResources(),
+                context.dataConfiguration(),
+                context.initialWorldCreationOptions()
+        );
     }
 
     /**
@@ -303,7 +339,7 @@ public class PreviewTab implements Tab, AutoCloseable, PreviewContainerDataProvi
             return new PreviewStorage(yMin, yMax);
         }
 
-        // When called from within updateSettings_real() (isUpdating == true),
+        // When called from within the setup (isUpdating == true),
         // do NOT switch screens.  The screen change triggers a nested
         // CreateWorldScreen.init() which calls doLayout() → setSize() →
         // resizeImage(), creating a new black texture that overwrites the

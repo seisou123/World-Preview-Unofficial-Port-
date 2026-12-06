@@ -67,6 +67,16 @@ public final class HillshadeRenderer {
     }
 
     /**
+     * Brightness this renderer gives a flat, fully sampled neighbourhood
+     * (0-255).  Biome shading divides by this instead of the legacy 128, so
+     * flat terrain keeps its biome colour instead of being brightened toward
+     * white.
+     */
+    public int neutralShade() {
+        return POW_LUT[Math.min(255, (int) (reinhard(ambient + (1f - ambient) * lightY) * 255f))] & 0xFF;
+    }
+
+    /**
      * Render hillshade on a height field, outputting per-pixel brightness (0-255).
      * <p>
      * Uses Sobel operator for gradients, better noise suppression and edge preservation than central differences.
@@ -108,14 +118,32 @@ public final class HillshadeRenderer {
                 final int xm1 = x > 0 ? x - 1 : 0;
                 final int xp1 = x < width - 1 ? x + 1 : width - 1;
 
-                final int r00 = heights[row0 + xm1] & 0xFFFF;
-                final int r10 = heights[row0 + x] & 0xFFFF;
-                final int r20 = heights[row0 + xp1] & 0xFFFF;
-                final int r01 = heights[row1 + xm1] & 0xFFFF;
-                final int r21 = heights[row1 + xp1] & 0xFFFF;
-                final int r02 = heights[row2 + xm1] & 0xFFFF;
-                final int r12 = heights[row2 + x] & 0xFFFF;
-                final int r22 = heights[row2 + xp1] & 0xFFFF;
+                final short s00 = heights[row0 + xm1];
+                final short s10 = heights[row0 + x];
+                final short s20 = heights[row0 + xp1];
+                final short s01 = heights[row1 + xm1];
+                final short s21 = heights[row1 + xp1];
+                final short s02 = heights[row2 + xm1];
+                final short s12 = heights[row2 + x];
+                final short s22 = heights[row2 + xp1];
+
+                // A negative height marks a cell without data (the biome
+                // shading frontier uses Short.MIN_VALUE).  Shading a valid
+                // cell against that sentinel would read as a cliff; leave the
+                // whole neighbourhood flat instead.
+                if ((s00 | s10 | s20 | s01 | s21 | s02 | s12 | s22) < 0) {
+                    result[idx] = (byte) flatVal;
+                    continue;
+                }
+
+                final int r00 = s00 & 0xFFFF;
+                final int r10 = s10 & 0xFFFF;
+                final int r20 = s20 & 0xFFFF;
+                final int r01 = s01 & 0xFFFF;
+                final int r21 = s21 & 0xFFFF;
+                final int r02 = s02 & 0xFFFF;
+                final int r12 = s12 & 0xFFFF;
+                final int r22 = s22 & 0xFFFF;
 
                 // Skip unsampled (all-zero) regions: a flat gradient produces a
                 // constant ambient shade, so there is no lighting to compute.
@@ -162,7 +190,16 @@ public final class HillshadeRenderer {
      * @return Blended ABGR color
      */
     public static int applyShade(int baseColor, byte shade) {
-        float factor = (shade & 0xFF) / 128f; // 0.0 ~ 2.0
+        return applyShade(baseColor, shade, 128);
+    }
+
+    /**
+     * Blend with an explicit neutral brightness.  {@code neutralShade} is the
+     * renderer's flat-terrain value: a shade equal to it leaves the colour
+     * unchanged, matching {@link #neutralShade()} for biome shading.
+     */
+    public static int applyShade(int baseColor, byte shade, int neutralShade) {
+        float factor = (shade & 0xFF) / (float) Math.max(1, neutralShade);
         if (factor > 1f) {
             // Brightness boost: interpolate toward white
             float boost = (factor - 1f) * 0.3f; // Limit boost magnitude

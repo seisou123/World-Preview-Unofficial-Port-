@@ -76,6 +76,19 @@ public abstract class WorkUnit implements Task {
         return !fillFinal;
     }
 
+    /**
+     * True when this unit only writes provisional data that a later exact pass
+     * must overwrite (the surface-estimate prefiller).
+     *
+     * <p>Such a unit must never be counted as an in-flight sampling of its
+     * layer: {@code WorkManager.collectInflightChunks} would otherwise make the
+     * exact pass skip the very chunks the estimate is waiting to be replaced
+     * on, and the estimate would become permanent.</p>
+     */
+    public boolean isSubstituteSampling() {
+        return false;
+    }
+
     /** The staged fill epoch frozen at construction ({@link Long#MIN_VALUE} for target units). */
     public long tierEpoch() {
         return tierEpoch;

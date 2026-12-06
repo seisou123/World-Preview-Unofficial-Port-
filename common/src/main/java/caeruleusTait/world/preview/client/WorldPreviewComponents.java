@@ -250,6 +250,16 @@ public class WorldPreviewComponents {
     public static final Component SETTINGS_GENERAL_STRUCT_TOOLTIP = Component.translatable("world_preview.settings.general.struct.tooltip");
     public static final Component SETTINGS_GENERAL_HEIGHTMAP = Component.translatable("world_preview.settings.general.heightmap");
     public static final Component SETTINGS_GENERAL_HEIGHTMAP_TOOLTIP = Component.translatable("world_preview.settings.general.heightmap.tooltip");
+    public static final Component SETTINGS_GENERAL_SURFACE_ESTIMATE = Component.translatable("world_preview.settings.general.surface_estimate");
+    public static final Component SETTINGS_GENERAL_SURFACE_ESTIMATE_TOOLTIP = Component.translatable("world_preview.settings.general.surface_estimate.tooltip");
+    public static final Component SETTINGS_GENERAL_SURFACE_ESTIMATE_BIOME = Component.translatable("world_preview.settings.general.surface_estimate_biome");
+    public static final Component SETTINGS_GENERAL_SURFACE_ESTIMATE_BIOME_TOOLTIP = Component.translatable("world_preview.settings.general.surface_estimate_biome.tooltip");
+    public static final Component SETTINGS_GENERAL_BIOME_TERRAIN_SHADING = Component.translatable("world_preview.settings.general.biome_terrain_shading");
+    public static final Component SETTINGS_GENERAL_BIOME_TERRAIN_SHADING_TOOLTIP = Component.translatable("world_preview.settings.general.biome_terrain_shading.tooltip");
+    public static final Component SETTINGS_GENERAL_BIOME_TERRAIN_SHADING_QUALITY = Component.translatable("world_preview.settings.general.biome_terrain_shading_quality");
+    public static final Component SETTINGS_GENERAL_BIOME_TERRAIN_SHADING_QUALITY_TOOLTIP = Component.translatable("world_preview.settings.general.biome_terrain_shading_quality.tooltip");
+    public static final Component SETTINGS_GENERAL_RUNTIME_CACHE = Component.translatable("world_preview.settings.general.runtime_cache");
+    public static final Component SETTINGS_GENERAL_RUNTIME_CACHE_TOOLTIP = Component.translatable("world_preview.settings.general.runtime_cache.tooltip");
     public static final Component SETTINGS_GENERAL_INTERSECT = Component.translatable("world_preview.settings.general.intersect");
     public static final Component SETTINGS_GENERAL_INTERSECT_TOOLTIP = Component.translatable("world_preview.settings.general.intersect.tooltip");
     public static final Component SETTINGS_GENERAL_NOISE = Component.translatable("world_preview.settings.general.noise");
