@@ -61,6 +61,70 @@ public class WorldPreviewConfig {
     public int heightmapMinY = 32;
     public int heightmapMaxY = 255;
     public boolean onlySampleInVisualRange = true;
+    /**
+     * Opt-in: prefill the height channel with the router's cheap surface
+     * estimate ({@code preliminarySurfaceLevel}) while the exact Y scan is
+     * still running, so the heightmap view and the noise-view terrain overlay
+     * show relief instead of empty space during the first seconds.
+     *
+     * <p>The estimate is a bound, not the surface: it is quantised to the noise
+     * cell height and can be off by tens of blocks at cliffs.  Every column is
+     * overwritten by the exact scan; this only changes what an intermediate
+     * frame looks like.  Has no effect unless a height layer is wanted
+     * ({@code sampleHeightmap} or {@code noiseTerrainOverlay}), the
+     * biome-view estimate is on ({@link #surfaceEstimateBiomeView}), or
+     * biome terrain shading is on ({@link #biomeTerrainShading}).</p>
+     */
+    public boolean surfaceEstimateFill = true;
+    /**
+     * Opt-in: also run the surface-estimate prefiller when no height layer is
+     * sampled, i.e. for the default biome view.
+     *
+     * <p>Without terrain shading this pass does not change the biome
+     * texture: it fills the height channel behind the hover, measure and
+     * coordinate readouts.  With no height layer on, the exact scan never
+     * runs over these chunks, so the readings stay approximate; the estimate
+     * is a bound on the surface and can be off by tens of blocks at cliffs.
+     * Off by default because it spends one cheap sampling pass over the
+     * viewport for those readouts.</p>
+     *
+     * <p>Requires {@link #surfaceEstimateFill}.  Has no effect while
+     * {@code sampleHeightmap} or {@code noiseTerrainOverlay} is on: the
+     * estimate already runs for those, and the exact scan replaces it.</p>
+     */
+    public boolean surfaceEstimateBiomeView = false;
+    /**
+     * Opt-in: shade the biome view with the same simulated sun illumination
+     * as the heightmap view, using the height channel as the terrain
+     * reference.  Biome colours are multiplied by the hillshade brightness;
+     * the hillshade azimuth/altitude/ambient/exaggeration settings are shared.
+     *
+     * <p>The height source is a sampled height layer when one is on, otherwise
+     * the biome-view surface estimate: enabling this setting also enables the
+     * estimate pass (when {@link #surfaceEstimateFill} allows it).  Off by
+     * default because it changes the biome map's colours; without any height
+     * source the setting has no effect.</p>
+     */
+    public boolean biomeTerrainShading = false;
+    /**
+     * Relief detail for {@link #biomeTerrainShading}: {@code 0} samples every
+     * fourth height cell for the sun shading, {@code 1} every second,
+     * {@code 2} the full sampled height field, and {@code 3} a bilinearly
+     * supersampled field at twice that resolution.  Biome colours keep their
+     * full resolution at every tier; only the relief detail changes, which
+     * cuts the shading cost quadratically on the lower tiers and multiplies
+     * it by four on the top one.
+     */
+    public int biomeTerrainShadingQuality = 2;
+    /**
+     * Reuse the dummy preview runtime (temp world, pack repository, resource
+     * manager and loaded server resources) when the datapack set, pack
+     * selection and feature flags are unchanged.  This skips the server
+     * resource reload on every setup after the first, which is the slow part
+     * of opening the map.  Turn off if a mod keeps state in the reload result
+     * that must be rebuilt for each preview.
+     */
+    public boolean cachePreviewRuntime = true;
     public boolean cacheInGame = true;
     public boolean cacheInNew = false;
     public boolean enableCompression = true;
@@ -140,6 +204,11 @@ public class WorldPreviewConfig {
         backgroundSampleVertChunk = source.backgroundSampleVertChunk;
         sampleStructures = source.sampleStructures;
         sampleHeightmap = source.sampleHeightmap;
+        surfaceEstimateFill = source.surfaceEstimateFill;
+        surfaceEstimateBiomeView = source.surfaceEstimateBiomeView;
+        biomeTerrainShading = source.biomeTerrainShading;
+        biomeTerrainShadingQuality = source.biomeTerrainShadingQuality;
+        cachePreviewRuntime = source.cachePreviewRuntime;
         sampleIntersections = source.sampleIntersections;
         storeNoiseSamples = source.storeNoiseSamples;
         usePerNoiseTypeGradients = source.usePerNoiseTypeGradients;
@@ -171,6 +240,26 @@ public class WorldPreviewConfig {
         setNumThreads(source.numThreads);
     }
 
+    /**
+     * Grid downsample factor for the biome-view relief shading: 1 = the full
+     * sampled height field, 2 = every second sample, 4 = every fourth sample.
+     */
+    public int biomeTerrainShadingGridFactor() {
+        return switch (biomeTerrainShadingQuality) {
+            case 0 -> 4;
+            case 1 -> 2;
+            default -> 1;
+        };
+    }
+
+    /**
+     * Supersample factor for the biome-view relief shading: the top tier
+     * interpolates the height field to twice its resolution before shading.
+     */
+    public int biomeTerrainShadingSupersample() {
+        return biomeTerrainShadingQuality >= 3 ? 2 : 1;
+    }
+
     public WorldPreviewConfig normalized() {
         WorldPreviewConfig normalized = copy();
         normalized.savedSeeds.removeIf(seed -> seed == null);
@@ -183,6 +272,7 @@ public class WorldPreviewConfig {
         normalized.hillshadeAltitude = Math.max(0f, Math.min(90f, normalized.hillshadeAltitude));
         normalized.hillshadeAmbient = Math.max(0f, Math.min(1f, normalized.hillshadeAmbient));
         normalized.hillshadeExaggeration = Math.max(0.1f, Math.min(5f, normalized.hillshadeExaggeration));
+        normalized.biomeTerrainShadingQuality = Math.max(0, Math.min(3, normalized.biomeTerrainShadingQuality));
         normalized.contourInterval = Math.max(1, Math.min(64, normalized.contourInterval));
         if (normalized.heightmapMinY > normalized.heightmapMaxY) {
             int min = normalized.heightmapMinY;

@@ -54,6 +54,21 @@ class SettingsResetTest {
                 "reset() must agree with the WorldPreviewConfig field default");
     }
 
+    /** Reset restores the biome-view shading and its quality tier. */
+    @Test
+    void resetRestoresBiomeShadingQuality() {
+        WorldPreviewConfig cfg = new WorldPreviewConfig();
+        cfg.biomeTerrainShading = true;
+        cfg.biomeTerrainShadingQuality = 0;
+        GeneralSettingsPage page = new GeneralSettingsPage(cfg, null);
+
+        SettingsScreen.resetPage(page);
+
+        assertEquals(WorldPreviewConfig.defaults().biomeTerrainShading, cfg.biomeTerrainShading);
+        assertEquals(WorldPreviewConfig.defaults().biomeTerrainShadingQuality,
+                cfg.biomeTerrainShadingQuality);
+    }
+
     @Test
     void resetRestoresThreadCountToDefault() {
         WorldPreviewConfig cfg = new WorldPreviewConfig();
