@@ -257,6 +257,38 @@ public class PreviewStorage {
     }
 
     /**
+     * Read-only probe for the surface-estimate marks of the height layer:
+     * {@code true} when the chunk already carries an estimate sampled at the
+     * given lattice density or finer.  The estimate prefiller uses it to skip
+     * chunks it has already covered during repeated viewport queues (dragging
+     * re-queues every ~50 ms), while still re-estimating a chunk first sampled
+     * with a coarser drag-tier sampler.
+     *
+     * <p>Never creates blocks or sections, like {@link #isChunkSampled}.</p>
+     */
+    public boolean isChunkEstimatedAt(int quartX, int quartZ, FillLevel level) {
+        final int indexY = indexYOrNegative(0);
+        if (indexY < 0) {
+            return false;
+        }
+        final PreviewBlock block;
+        synchronized (blocks[indexY]) {
+            block = blocks[indexY].get(quartPosToSectionLong(quartX, quartZ, FLAG_HEIGHT));
+        }
+        if (block == null) {
+            return false;
+        }
+        final PreviewSection section = block.getIfExists(quartX, quartZ);
+        if (section == null) {
+            return false;
+        }
+        return section.isCompletedEstimateAt(new ChunkPos(
+                quartX >> PreviewSection.QUART_TO_SECTION_SHIFT,
+                quartZ >> PreviewSection.QUART_TO_SECTION_SHIFT
+        ), level);
+    }
+
+    /**
      * Level-aware variant of {@link #isChunkSampled}: {@code true} only when
      * the chunk reached at least the given lattice density.  The staged
      * initial fill uses it to re-issue exactly the chunks whose previous
@@ -786,6 +818,19 @@ public class PreviewStorage {
      */
     public void clearStagedCompletions() {
         forEachSection(PreviewSection::clearStagedCompletions);
+    }
+
+    /**
+     * Drops every surface-estimate mark whose chunk has since been scanned
+     * exactly.  Called once the height layer settles, so a long session does
+     * not accumulate estimate bits for chunks that long ago got real data.
+     *
+     * @return number of marks dropped
+     */
+    public int clearSupersededEstimateMarks() {
+        final int[] dropped = {0};
+        forEachSection(section -> dropped[0] += section.clearSupersededEstimates());
+        return dropped[0];
     }
 
     private void forEachSection(java.util.function.Consumer<PreviewSection> action) {

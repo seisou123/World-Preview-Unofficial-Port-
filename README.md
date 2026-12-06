@@ -121,8 +121,12 @@ clears it. **Spawn point override** places a spawn pin during world creation and
 coordinates as the world's spawn point, without cheats.
 
 For the heightmap view there is **hillshade** (simulated sun illumination, with azimuth,
-altitude, ambient and exaggeration) and **contour lines** at a configurable interval. The
-**noise parameter views** cover temperature, humidity, continentalness, erosion, depth, weirdness
+altitude, ambient and exaggeration) and **contour lines** at a configurable interval. On
+versions with the surface-level router (1.21.11 and the 26.x line), the biome view can be
+shaded with the same hillshade through the opt-in _Terrain shading on the biome view_ setting
+(with a Low/Medium/High/Ultra _Shading quality_ tier); without a sampled height layer it uses the
+surface estimate. The **noise parameter views**
+cover temperature, humidity, continentalness, erosion, depth, weirdness
 and peaks & valleys, each with its own colour gradient and drawn as a smooth gradient.
 
 Smaller things: a **minimap**, live statistics, coordinates, per-biome block counts,

@@ -55,6 +55,17 @@ public abstract class PreviewSection {
     // and are swept as soon as the chunk is refined to full resolution.
     private final BitSet quarterCompleted = new BitSet(SECTION_SIZE * HALF_SIZE);
 
+    // Estimate marks: the chunk's height column was filled by the cheap
+    // SurfaceEstimateField instead of the real Y scan.  Deliberately kept out
+    // of {@link #completed} and out of {@link #isCompleted}: the queue probe
+    // must NOT treat an estimated column as sampled, otherwise the exact
+    // HeightmapWorkUnit would never replace it.  The stored value is the
+    // lattice level the estimate was sampled at (0 = none, 1..3 = FillLevel
+    // ordinal + 1), so a later, finer pass can re-estimate a coarser one.
+    // Session-local, never serialized -- an estimate is not a permanent
+    // result.
+    private final byte[] estimateLevels = new byte[SECTION_SIZE * HALF_SIZE];
+
     // Raster-dirty tracking: bumped whenever sampled values change (once per
     // applied work result, not per cell).  The renderer compares this against
     // the version it last painted for the section and skips unchanged
@@ -289,6 +300,79 @@ public abstract class PreviewSection {
      */
     public synchronized void markCompletedQuarter(ChunkPos chunkPos) {
         quarterCompleted.set(chunkIndex(chunkPos));
+    }
+
+    /**
+     * Chunk coords.  Marks a chunk whose height column holds only the cheap
+     * surface estimate.
+     *
+     * <p>Estimate marks are intentionally invisible to {@link #isCompleted}
+     * and {@link #isCompletedAtLeast}: the queue probe has to keep offering
+     * the chunk to the exact height scan, which then overwrites the estimate
+     * and grants the real completion.  They record the lattice level the
+     * estimate was sampled at, so the prefiller can skip a chunk already
+     * estimated at the same density and re-estimate one that was only
+     * covered coarsely.</p>
+     */
+    public synchronized void markCompletedEstimate(ChunkPos chunkPos) {
+        markCompletedEstimate(chunkPos, FillLevel.FULL);
+    }
+
+    /**
+     * Chunk coords.  Marks an estimate sampled at the given lattice density.
+     * The level matters for re-queues: a chunk estimated with the drag-tier
+     * SINGLE sampler is estimated again when the configured FULL sampler asks
+     * for it, while a chunk already estimated at that density is skipped.
+     */
+    public synchronized void markCompletedEstimate(ChunkPos chunkPos, FillLevel level) {
+        estimateLevels[chunkIndex(chunkPos)] = (byte) (level.ordinal() + 1);
+    }
+
+    /**
+     * Chunk coords.  True when this chunk's height column was filled by the
+     * surface estimate and not yet replaced by the exact scan.
+     */
+    public synchronized boolean isCompletedEstimate(ChunkPos chunkPos) {
+        final int index = chunkIndex(chunkPos);
+        return estimateLevels[index] > 0 && !completed.get(index);
+    }
+
+    /**
+     * Chunk coords.  True when an estimate at {@code level} or a finer lattice
+     * density is present.  A coarser estimate does not satisfy a finer request:
+     * its cells were filled by expanding fewer samples, and the finer pass is
+     * what makes the estimate's own resolution match the target.
+     */
+    public synchronized boolean isCompletedEstimateAt(ChunkPos chunkPos, FillLevel level) {
+        final int index = chunkIndex(chunkPos);
+        return estimateLevels[index] >= level.ordinal() + 1 && !completed.get(index);
+    }
+
+    /**
+     * Drops every estimate mark whose chunk has since been scanned exactly,
+     * and returns how many were dropped.  Called after the exact height pass
+     * so the estimate marks do not keep growing over a long session.
+     */
+    public synchronized int clearSupersededEstimates() {
+        int dropped = 0;
+        for (int i = 0; i < estimateLevels.length; i++) {
+            if (estimateLevels[i] != 0 && completed.get(i)) {
+                estimateLevels[i] = 0;
+                dropped++;
+            }
+        }
+        return dropped;
+    }
+
+    /** Number of chunks in this section that currently carry an estimate only. */
+    public synchronized int estimatedChunkCount() {
+        int count = 0;
+        for (int i = 0; i < estimateLevels.length; i++) {
+            if (estimateLevels[i] > 0 && !completed.get(i)) {
+                count++;
+            }
+        }
+        return count;
     }
 
     /**

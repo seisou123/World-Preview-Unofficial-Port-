@@ -15,6 +15,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
+import java.util.function.IntFunction;
 
 /**
  * Bridge between the domain {@link ConfigurablePage} and the Minecraft-specific
@@ -114,6 +115,21 @@ public abstract class AbstractSettingsPage extends ConfigurablePage implements S
         return slider;
     }
 
+    /**
+     * Same as above, but the slider's message is built by
+     * {@code messageFactory} instead of printing the raw number, for
+     * enumerated settings such as quality tiers.
+     */
+    protected AbstractSliderButton addSliderRowWidget(int x, int y, ScreenRectangle area,
+                                                      Component label, int value, int min, int max,
+                                                      Component tooltip, IntConsumer onSave,
+                                                      IntFunction<Component> messageFactory) {
+        final AbstractSliderButton slider = createSlider(x, y, area, label, value, min, max, tooltip, onSave,
+                messageFactory);
+        widgets.add(slider);
+        return slider;
+    }
+
     private Checkbox createCheckbox(int x, int y, Component label, boolean value,
                                     Component tooltip, Consumer<Boolean> onSave) {
         Checkbox cb = Checkbox.builder(label, Minecraft.getInstance().font)
@@ -130,6 +146,14 @@ public abstract class AbstractSettingsPage extends ConfigurablePage implements S
     private AbstractSliderButton createSlider(int x, int y, ScreenRectangle area,
                                               Component label, int value, int min, int max,
                                               Component tooltip, IntConsumer onSave) {
+        return createSlider(x, y, area, label, value, min, max, tooltip, onSave,
+                v -> Component.literal(String.valueOf(v)));
+    }
+
+    private AbstractSliderButton createSlider(int x, int y, ScreenRectangle area,
+                                              Component label, int value, int min, int max,
+                                              Component tooltip, IntConsumer onSave,
+                                              IntFunction<Component> messageFactory) {
         int labelWidth = Math.min(SettingsTheme.LABEL_WIDTH, Math.max(0, area.right() - x - 10));
         StringWidget sw = new StringWidget(x, y, labelWidth, SettingsTheme.ROW_HEIGHT,
                 label, Minecraft.getInstance().font);
@@ -145,7 +169,7 @@ public abstract class AbstractSettingsPage extends ConfigurablePage implements S
             @Override
             protected void updateMessage() {
                 int v = range == 0 ? min : (int) Math.round(value * range + min);
-                this.setMessage(Component.literal(String.valueOf(v)));
+                this.setMessage(messageFactory.apply(v));
             }
 
             @Override

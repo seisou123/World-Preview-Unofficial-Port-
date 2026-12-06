@@ -20,6 +20,7 @@ import caeruleusTait.world.preview.backend.sampler.SingleQuartSampler;
 import caeruleusTait.world.preview.backend.storage.PreviewSection;
 import caeruleusTait.world.preview.backend.storage.PreviewStorage;
 import caeruleusTait.world.preview.backend.storage.PreviewStorageCacheManager;
+import caeruleusTait.world.preview.backend.terrain.SurfaceEstimateField;
 import caeruleusTait.world.preview.backend.worker.*;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import it.unimi.dsi.fastutil.longs.LongSet;
@@ -62,6 +63,9 @@ import static caeruleusTait.world.preview.WorldPreview.LOGGER;
 public class WorkManager {
     public static final int Y_BLOCK_SHIFT = 3;
     public static final int Y_BLOCK_STRIDE = 1 << Y_BLOCK_SHIFT;
+    /** Chunks per SurfaceEstimateField region side (128 quarts = 32 chunks). */
+    private static final int ESTIMATE_REGION_CHUNKS = SurfaceEstimateField.REGION_QUARTS / 4;
+
 
     /**
      * Set on the constructing thread while {@link SampleUtils} builds dummy/real preview
@@ -980,6 +984,58 @@ public class WorkManager {
     }
 
     /**
+     * Leaves the drag-tier coarse mode by refining what the drag sampled
+     * instead of discarding it.
+     *
+     * <p>The drag tier samples one quart per chunk (the {@link FillLevel#SINGLE}
+     * lattice).  The plain release path drops those marks, so the next pass
+     * re-samples the whole viewport in one configured-density pass — on a large
+     * area revealed by a fast drag that pass is slow to put anything on screen.
+     * This transition keeps the drag's SINGLE marks as the refinement
+     * prerequisite and moves the tier to the quarter lattice, so the display
+     * can drive the usual staged chain ({@link #advanceInitialFill()} then
+     * {@link #finishInitialFill()}) and show the quarter image first.</p>
+     *
+     * @param startLevel the start level chosen for a hypothetical initial fill
+     *                   of the same viewport; the drag already covered
+     *                   {@link FillLevel#SINGLE}, so a coarser choice is
+     *                   raised to {@link FillLevel#QUARTER}
+     * @return true when the refinement stage was installed; false when no drag
+     *         tier is active or a single target pass is cheap enough (the
+     *         caller then takes the plain release path)
+     */
+    public synchronized boolean enterDragReleaseFill(FillLevel startLevel) {
+        final SamplingTier current = samplingTier;
+        if (current == null || current.finalStage() || current.isRefinement()
+                || current.level() != FillLevel.SINGLE || !config.dragDownsamples) {
+            return false;
+        }
+        final FillLevel target = targetFillLevel();
+        if (startLevel.atLeast(target)) {
+            return false;
+        }
+        // The drag's coarse pass already covers SINGLE: refining straight from
+        // there is one quarter pass cheaper than restarting the chain.
+        final FillLevel level = FillLevel.QUARTER;
+        final boolean finalStage = level.atLeast(target);
+        dragTierEpoch.incrementAndGet();
+        synchronized (currentBatches) {
+            currentBatches.forEach(WorkBatch::cancel);
+        }
+        samplingTier = new SamplingTier(
+                samplerFor(level, true),
+                samplerFor(level, false),
+                FillLevel.SINGLE,
+                level,
+                finalStage,
+                dragTierEpoch.get()
+        );
+        shouldEarlyAbortQueuing = true;
+        resetQueuedRange();
+        return true;
+    }
+
+    /**
      * Advances the staged initial fill to the next lattice level.
      *
      * <p>The new stage samples only the lattice points the previous stage left
@@ -1056,6 +1112,10 @@ public class WorkManager {
                     storage.clearStagedCompletions();
                 } else {
                     storage.clearStagedMarks();
+                    // The chain finished: drop estimate marks whose chunks were
+                    // scanned exactly in the meantime, so they do not
+                    // accumulate for the rest of the session.
+                    storage.clearSupersededEstimateMarks();
                 }
             }
         }
@@ -1394,7 +1454,13 @@ public class WorkManager {
         // the overlay needs the surface height of every visible column even if
         // the user never opened the heightmap view.
         final boolean wantHeightLayer = config.sampleHeightmap || config.noiseTerrainOverlay;
-        if (wantHeightLayer && heightmapSupported && shouldContinueQueuing(epochSnapshot) && sampleUtils.noiseGeneratorSettings() != null && !deferDetailLayers) {
+        // The biome view does not draw the height layer, but its hover,
+        // measure and coordinate readouts read it; this opt-in keeps the cheap
+        // estimate running when no exact height pass would.
+        final boolean wantBiomeEstimate = config.surfaceEstimateFill
+                && (config.surfaceEstimateBiomeView || config.biomeTerrainShading);
+        final boolean wantHeightChunks = wantHeightLayer || wantBiomeEstimate;
+        if (wantHeightChunks && heightmapSupported && shouldContinueQueuing(epochSnapshot) && sampleUtils.noiseGeneratorSettings() != null && !deferDetailLayers) {
             LongSet queuedChunks = new LongOpenHashSet(chunks.size());
             List<ChunkPos> heightMapChunks = new ArrayList<>(chunks.size());
             final int sectionSizeExponent = PreviewSection.SHIFT - PreviewSection.QUART_TO_SECTION_SHIFT;
@@ -1405,10 +1471,29 @@ public class WorkManager {
                     heightMapChunks.add(shifted);
                 }
             }
-            units += queueForLevel(heightMapChunks, 0, 1, PreviewStorage.FLAG_HEIGHT, (pos, y) -> {
-                final SamplingTier tier = samplingTier;
-                return bindTier(new HeightmapWorkUnit(this, tier.sampler(), sampleUtils, pos, numChunks, previewData), tier);
-            });
+
+            // Cheap prefiller: while the exact scan below is still working
+            // through the viewport, put the router's surface estimate into the
+            // same height channel so the map shows relief instead of empty
+            // space.  Estimate marks are invisible to the queue probe, so the
+            // exact pass still runs for every one of these chunks and replaces
+            // the values.  Queued first because it is roughly an order of
+            // magnitude cheaper per column than the Y scan.
+            //
+            // With no height layer requested, the estimate is the only writer
+            // of this channel and the biome-view shading draws from it, so it
+            // keeps the height-layer rank: it runs ahead of structures and
+            // intersections instead of behind them.
+            if (config.surfaceEstimateFill) {
+                units += queueEstimateLevel(heightMapChunks, numChunks);
+            }
+
+            if (wantHeightLayer) {
+                units += queueForLevel(heightMapChunks, 0, 1, PreviewStorage.FLAG_HEIGHT, (pos, y) -> {
+                    final SamplingTier tier = samplingTier;
+                    return bindTier(new HeightmapWorkUnit(this, tier.sampler(), sampleUtils, pos, numChunks, previewData), tier);
+                });
+            }
         } else if (wantHeightLayer && heightmapSupported && shouldContinueQueuing(epochSnapshot) && !deferDetailLayers) {
             units += queueForLevel(chunks, 0, 64, PreviewStorage.FLAG_HEIGHT, (pos, y) -> {
                 final SamplingTier tier = samplingTier;
@@ -1588,7 +1673,37 @@ public class WorkManager {
                     // or its y level is no longer queued) must not block
                     // re-queueing: the chunk is unsampled, and if the viewport
                     // comes back over it the next pass has to submit it again.
-                    if (!unit.isCanceled() && unit.flags() == flag && unit.y() == probeY) {
+                    if (!unit.isCanceled() && !unit.isSubstituteSampling()
+                            && unit.flags() == flag && unit.y() == probeY) {
+                        keys.add(unit.chunk().toLong());
+                    }
+                }
+            }
+        }
+        return keys;
+    }
+
+    /**
+     * In-flight counterpart of the estimate probe: anchors whose surface
+     * estimate was submitted but has not completed yet.  The exact-pass
+     * variant deliberately excludes substitute units; here they are the only
+     * ones that matter, because a viewport re-queue before the queued estimate
+     * runs would otherwise stack a second identical pass on top of it.
+     */
+    private LongOpenHashSet collectInflightEstimates() {
+        final LongOpenHashSet keys;
+        synchronized (currentBatches) {
+            if (currentBatches.isEmpty()) {
+                return new LongOpenHashSet(0);
+            }
+            keys = new LongOpenHashSet(currentBatches.size() * 2);
+            for (WorkBatch batch : currentBatches) {
+                if (batch.isFinished() || batch.isCanceled()) {
+                    continue;
+                }
+                for (WorkUnit unit : batch.workUnits) {
+                    if (!unit.isCanceled() && unit.isSubstituteSampling()
+                            && unit.flags() == PreviewStorage.FLAG_HEIGHT && unit.y() == 0) {
                         keys.add(unit.chunk().toLong());
                     }
                 }
@@ -1765,6 +1880,157 @@ public class WorkManager {
         }
 
         return size;
+    }
+
+    /**
+     * Queues the surface-estimate prefiller for the given heightmap chunks.
+     *
+     * <p>Deliberately simpler than {@link #queueForLevel}: it owns no real
+     * completion state, so there is nothing to probe for "sampled".  It does
+     * consult the estimate marks, though: a chunk already estimated at this
+     * lattice density is skipped, so repeated viewport queues (dragging)
+     * cannot re-estimate the same area over and over.</p>
+     *
+     * @return number of work units queued
+     */
+    private int queueEstimateLevel(List<ChunkPos> chunks, int numChunks) {
+        if (chunks.isEmpty()) {
+            return 0;
+        }
+        final SamplingTier tier = samplingTier;
+        final FillLevel level = tier.level();
+        final LongOpenHashSet inflight = collectInflightEstimates();
+        final List<ChunkPos> ordered = new ArrayList<>(chunks.size());
+        int minChunkX = Integer.MAX_VALUE;
+        int maxChunkX = Integer.MIN_VALUE;
+        int minChunkZ = Integer.MAX_VALUE;
+        int maxChunkZ = Integer.MIN_VALUE;
+        for (ChunkPos chunkPos : chunks) {
+            if (inflight.contains(chunkPos.toLong())) {
+                continue;
+            }
+            // Exact data wins: a chunk that already carries its real height
+            // completion must not pay for another estimate pass.
+            if (previewStorage.isChunkSampled(
+                    QuartPos.fromSection(chunkPos.x),
+                    QuartPos.fromBlock(0),
+                    QuartPos.fromSection(chunkPos.z),
+                    PreviewStorage.FLAG_HEIGHT)) {
+                continue;
+            }
+            // The same chunk at the same lattice density is already estimated:
+            // the drag path re-queues the viewport every ~50 ms, and without
+            // this check every re-queue would re-estimate the whole map.
+            if (previewStorage.isChunkEstimatedAt(
+                    QuartPos.fromSection(chunkPos.x),
+                    QuartPos.fromSection(chunkPos.z),
+                    level)) {
+                continue;
+            }
+            ordered.add(chunkPos);
+            minChunkX = Math.min(minChunkX, chunkPos.x);
+            maxChunkX = Math.max(maxChunkX, chunkPos.x);
+            minChunkZ = Math.min(minChunkZ, chunkPos.z);
+            maxChunkZ = Math.max(maxChunkZ, chunkPos.z);
+        }
+        if (ordered.isEmpty()) {
+            return 0;
+        }
+
+        // Group the units by SurfaceEstimateField region before batching.
+        // Each worker thread owns one region cache, and a batch is processed
+        // by one thread: if its units are spread over many regions the field
+        // is rebuilt at every border crossing, while region-clustered batches
+        // fill each 512x512-block grid once.  Regions are visited from the
+        // viewport centre outward, so the prefill still starts under the
+        // cursor even though the batches are region-shaped.
+        final int centerChunkX = (minChunkX + maxChunkX) >> 1;
+        final int centerChunkZ = (minChunkZ + maxChunkZ) >> 1;
+        ordered.sort((a, b) -> compareEstimateRegions(a, b, centerChunkX, centerChunkZ));
+
+        // Small batches spread the pass over the whole pool.  The previous
+        // 16..256 batch made a large viewport's estimate one worker's job.
+        // A region holds four units, so capping at four keeps a batch inside
+        // one region at every non-edge viewport and never pays the region
+        // fill twice for a boundary-split batch.
+        final int batchSize = Math.max(2, Math.min(4, ordered.size()));
+        final List<WorkBatch> batches = new ArrayList<>((ordered.size() + batchSize - 1) / batchSize);
+        WorkBatch current = new WorkBatch(new ArrayList<>(batchSize), completedSynchro, previewData);
+        batches.add(current);
+        for (ChunkPos chunkPos : ordered) {
+            final SurfaceEstimateWorkUnit unit = new SurfaceEstimateWorkUnit(
+                    this, tier.sampler(), sampleUtils, chunkPos, numChunks, previewData);
+            bindTier(unit, tier);
+            current.workUnits.add(unit);
+            if (current.workUnits.size() >= batchSize) {
+                current = new WorkBatch(new ArrayList<>(batchSize), completedSynchro, previewData);
+                batches.add(current);
+            }
+        }
+
+        final long epochAtQueue = sessionEpoch.get();
+        // Rank 1 (same layer as the exact height pass) but submitted first:
+        // the executor orders by (rank, sequence), so within the height layer
+        // these run ahead of the exact batches queued right after them.  With
+        // no height pass to precede (biome view), rank 1 still places the
+        // estimate ahead of structures and intersections (rank 2): the
+        // biome-view shading draws from it, so it is visible work.
+        final int rank = workLayerRank(PreviewStorage.FLAG_HEIGHT);
+        synchronized (futures) {
+            if (executorService == null || executorService.isShutdown()) {
+                return 0;
+            }
+            for (WorkBatch batch : batches) {
+                if (batch.workUnits.isEmpty()) {
+                    continue;
+                }
+                batch.attachEpochGuard(sessionEpoch::get, epochAtQueue);
+                for (WorkUnit unit : batch.workUnits) {
+                    if (unit.isStagedSampling()) {
+                        batch.attachTierGuard(dragTierEpoch::get, unit.tierEpoch());
+                        break;
+                    }
+                }
+                futures.add(executorService.submit(
+                        new PrioritizedWorkTask(
+                                rank,
+                                workerSubmitSeq.getAndIncrement(),
+                                batch::process)));
+            }
+        }
+        synchronized (currentBatches) {
+            currentBatches.addAll(batches);
+        }
+        return ordered.size();
+    }
+
+    /**
+     * Orders estimate units so one batch stays inside as few field regions as
+     * possible, while regions nearest the viewport centre are queued first.
+     */
+    private static int compareEstimateRegions(ChunkPos a, ChunkPos b,
+                                              int centerChunkX, int centerChunkZ) {
+        final int centerRegionX = Math.floorDiv(centerChunkX, ESTIMATE_REGION_CHUNKS);
+        final int centerRegionZ = Math.floorDiv(centerChunkZ, ESTIMATE_REGION_CHUNKS);
+        final int arx = Math.floorDiv(a.x, ESTIMATE_REGION_CHUNKS);
+        final int arz = Math.floorDiv(a.z, ESTIMATE_REGION_CHUNKS);
+        final int brx = Math.floorDiv(b.x, ESTIMATE_REGION_CHUNKS);
+        final int brz = Math.floorDiv(b.z, ESTIMATE_REGION_CHUNKS);
+        final int aDistance = Math.max(Math.abs(arx - centerRegionX), Math.abs(arz - centerRegionZ));
+        final int bDistance = Math.max(Math.abs(brx - centerRegionX), Math.abs(brz - centerRegionZ));
+        if (aDistance != bDistance) {
+            return Integer.compare(aDistance, bDistance);
+        }
+        if (arx != brx) {
+            return Integer.compare(arx, brx);
+        }
+        if (arz != brz) {
+            return Integer.compare(arz, brz);
+        }
+        if (a.x != b.x) {
+            return Integer.compare(a.x, b.x);
+        }
+        return Integer.compare(a.z, b.z);
     }
 
     private List<Integer> genAdjacentYLevels(int y) {

@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.Arrays;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -111,5 +112,34 @@ class HillshadeRendererTest {
         assertTrue(northFacing - southFacing >= 5,
                 "slopes above y=255 must still shade directionally, north-facing ("
                         + northFacing + ") vs south-facing (" + southFacing + ")");
+    }
+
+
+    @Test
+    void neutralShadeLeavesColorUnchanged() {
+        HillshadeRenderer renderer = new HillshadeRenderer();
+        int color = 0xFF3366CC;
+        assertEquals(color, HillshadeRenderer.applyShade(
+                color, (byte) renderer.neutralShade(), renderer.neutralShade()),
+                "flat terrain must keep the biome colour unchanged");
+    }
+    @Test
+    void noDataSentinelLeavesTheNeighbourhoodFlat() {
+        HillshadeRenderer renderer = new HillshadeRenderer();
+        int flatShade = renderer.render(flatField(), W, H, 4f)[CENTER] & 0xFF;
+
+        // A ridge with one missing cell: the sentinel must not be read as a
+        // cliff, so every cell in its 3x3 neighbourhood stays flat.
+        short[] withHole = rampRisingSouth(128);
+        withHole[CENTER] = Short.MIN_VALUE;
+        byte[] shade = renderer.render(withHole, W, H, 4f);
+        for (int dy = -1; dy <= 1; dy++) {
+            for (int dx = -1; dx <= 1; dx++) {
+                int idx = CENTER + dy * W + dx;
+                assertTrue(Math.abs((shade[idx] & 0xFF) - flatShade) <= 4,
+                        "a cell next to the no-data sentinel must shade flat, saw "
+                                + (shade[idx] & 0xFF) + " vs " + flatShade);
+            }
+        }
     }
 }

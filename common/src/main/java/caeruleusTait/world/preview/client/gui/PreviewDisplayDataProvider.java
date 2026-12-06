@@ -60,6 +60,12 @@ public interface PreviewDisplayDataProvider {
 
     boolean setupFailed();
 
+    /** Milliseconds since the running setup began, or 0 when idle. */
+    long updateElapsedMillis();
+
+    /** Translation key of the setup stage currently running, or {@code null}. */
+    @Nullable String updateStageKey();
+
     @NotNull PlayerData getPlayerData(UUID playerId);
 
     interface StructureRenderInfo {

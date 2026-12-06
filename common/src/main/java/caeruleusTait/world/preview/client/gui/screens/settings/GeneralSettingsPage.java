@@ -34,6 +34,10 @@ public class GeneralSettingsPage extends AbstractSettingsPage {
     // Controls that only do something while their master toggle is on.
     // Synced from tick() so they follow build(), reset() and page rebuilds.
     private Checkbox backgroundSampleWidget;
+    private Checkbox surfaceEstimateBiomeWidget;
+    private Checkbox biomeTerrainShadingWidget;
+    private AbstractSliderButton biomeTerrainShadingQualityWidget;
+
     private AbstractSliderButton isolineBandsWidget;
     private final java.util.List<AbstractSliderButton> hillshadeSliders = new java.util.ArrayList<>();
     private AbstractSliderButton contourIntervalWidget;
@@ -101,6 +105,19 @@ public class GeneralSettingsPage extends AbstractSettingsPage {
         y = addCheckboxRow(x, y, SETTINGS_GENERAL_HEIGHTMAP, cfg.sampleHeightmap,
                 SETTINGS_GENERAL_HEIGHTMAP_TOOLTIP,
                 val -> cfg.sampleHeightmap = val);
+        y += rowH;
+        y = addCheckboxRow(x, y, SETTINGS_GENERAL_SURFACE_ESTIMATE, cfg.surfaceEstimateFill,
+                SETTINGS_GENERAL_SURFACE_ESTIMATE_TOOLTIP,
+                val -> cfg.surfaceEstimateFill = val);
+        y += rowH;
+        surfaceEstimateBiomeWidget = addCheckboxRowWidget(x, y,
+                SETTINGS_GENERAL_SURFACE_ESTIMATE_BIOME, cfg.surfaceEstimateBiomeView,
+                SETTINGS_GENERAL_SURFACE_ESTIMATE_BIOME_TOOLTIP,
+                val -> cfg.surfaceEstimateBiomeView = val);
+        y += rowH;
+        y = addCheckboxRow(x, y, SETTINGS_GENERAL_RUNTIME_CACHE, cfg.cachePreviewRuntime,
+                SETTINGS_GENERAL_RUNTIME_CACHE_TOOLTIP,
+                val -> cfg.cachePreviewRuntime = val);
         y += rowH;
         y = addCheckboxRow(x, y, SETTINGS_GENERAL_INTERSECT, cfg.sampleIntersections,
                 SETTINGS_GENERAL_INTERSECT_TOOLTIP,
@@ -228,6 +245,19 @@ public class GeneralSettingsPage extends AbstractSettingsPage {
                 SETTINGS_HILLSHADE_TOOLTIP,
                 val -> cfg.enableHillshade = val);
         y += rowH;
+        biomeTerrainShadingWidget = addCheckboxRowWidget(x, y,
+                SETTINGS_GENERAL_BIOME_TERRAIN_SHADING, cfg.biomeTerrainShading,
+                SETTINGS_GENERAL_BIOME_TERRAIN_SHADING_TOOLTIP,
+                val -> cfg.biomeTerrainShading = val);
+        y += rowH;
+        // Relief detail only: the biome colours stay at full resolution.
+        biomeTerrainShadingQualityWidget = addSliderRowWidget(x, y, area,
+                SETTINGS_GENERAL_BIOME_TERRAIN_SHADING_QUALITY,
+                cfg.biomeTerrainShadingQuality, 0, 3,
+                SETTINGS_GENERAL_BIOME_TERRAIN_SHADING_QUALITY_TOOLTIP,
+                val -> cfg.biomeTerrainShadingQuality = val,
+                GeneralSettingsPage::biomeShadingQualityName);
+        y += rowH;
         hillshadeSliders.add(addSliderRowWidget(x, y, area,
                 Component.translatable("world_preview.settings.general.hillshade_azimuth", (int) cfg.hillshadeAzimuth),
                 (int) cfg.hillshadeAzimuth, 0, 360, null,
@@ -306,6 +336,9 @@ Minecraft.getInstance().player.displayClientMessage(resultMsg, false);
         cfg.backgroundSampleVertChunk = defaults.backgroundSampleVertChunk;
         cfg.sampleStructures = defaults.sampleStructures;
         cfg.sampleHeightmap = defaults.sampleHeightmap;
+        cfg.surfaceEstimateFill = defaults.surfaceEstimateFill;
+        cfg.surfaceEstimateBiomeView = defaults.surfaceEstimateBiomeView;
+        cfg.cachePreviewRuntime = defaults.cachePreviewRuntime;
         cfg.sampleIntersections = defaults.sampleIntersections;
         cfg.storeNoiseSamples = defaults.storeNoiseSamples;
         cfg.showBiomeCounts = defaults.showBiomeCounts;
@@ -332,6 +365,8 @@ Minecraft.getInstance().player.displayClientMessage(resultMsg, false);
         cfg.noiseIsolines = defaults.noiseIsolines;
         cfg.noiseIsolineBands = defaults.noiseIsolineBands;
         cfg.enableHillshade = defaults.enableHillshade;
+        cfg.biomeTerrainShading = defaults.biomeTerrainShading;
+        cfg.biomeTerrainShadingQuality = defaults.biomeTerrainShadingQuality;
         cfg.hillshadeAzimuth = defaults.hillshadeAzimuth;
         cfg.hillshadeAltitude = defaults.hillshadeAltitude;
         cfg.hillshadeAmbient = defaults.hillshadeAmbient;
@@ -347,15 +382,34 @@ Minecraft.getInstance().player.displayClientMessage(resultMsg, false);
         // callbacks so it also holds after reset() and after the page is
         // rebuilt when the settings screen resizes.
         syncEnabled(backgroundSampleWidget, !cfg.buildFullVertChunk);
+        syncEnabled(surfaceEstimateBiomeWidget, cfg.surfaceEstimateFill);
         syncEnabled(isolineBandsWidget, cfg.noiseIsolines);
         // Hillshade and contours only render in the heightmap view, and that
         // view requires height samples to exist at all.
         final boolean heightViewAvailable = cfg.sampleHeightmap || cfg.noiseTerrainOverlay;
+        // The biome view can get its heights from the surface estimate when no
+        // height layer is sampled; the shading toggle forces that pass on.
+        final boolean terrainHeightAvailable = heightViewAvailable || cfg.surfaceEstimateFill;
+        syncEnabled(biomeTerrainShadingWidget, terrainHeightAvailable);
+        syncEnabled(biomeTerrainShadingQualityWidget,
+                cfg.biomeTerrainShading && terrainHeightAvailable);
+        final boolean hillshadeActive = (cfg.enableHillshade && heightViewAvailable)
+                || (cfg.biomeTerrainShading && terrainHeightAvailable);
         for (AbstractSliderButton slider : hillshadeSliders) {
-            syncEnabled(slider, cfg.enableHillshade && heightViewAvailable);
+            syncEnabled(slider, hillshadeActive);
         }
         syncEnabled(contourIntervalWidget, cfg.enableContours && heightViewAvailable);
         syncEnabled(contourMinorWidget, cfg.enableContours && heightViewAvailable);
+    }
+
+    /** Slider message for a quality tier: 0 = low, 1 = medium, 2 = high, 3 = ultra. */
+    private static Component biomeShadingQualityName(int quality) {
+        return switch (quality) {
+            case 0 -> Component.translatable("world_preview.settings.general.biome_terrain_shading_quality.low");
+            case 1 -> Component.translatable("world_preview.settings.general.biome_terrain_shading_quality.medium");
+            case 2 -> Component.translatable("world_preview.settings.general.biome_terrain_shading_quality.high");
+            default -> Component.translatable("world_preview.settings.general.biome_terrain_shading_quality.ultra");
+        };
     }
 
     private static void syncEnabled(@Nullable AbstractWidget widget, boolean enabled) {
