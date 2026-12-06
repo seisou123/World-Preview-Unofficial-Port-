@@ -5,6 +5,7 @@ package caeruleusTait.world.preview.client.gui.screens;
 import caeruleusTait.world.preview.RenderSettings;
 import caeruleusTait.world.preview.WorldPreview;
 import caeruleusTait.world.preview.WorldPreviewConfig;
+import caeruleusTait.world.preview.backend.PreviewSetupProgress;
 import caeruleusTait.world.preview.backend.WorkManager;
 import caeruleusTait.world.preview.backend.analysis.AnalysisSession;
 import caeruleusTait.world.preview.backend.analysis.Region;
@@ -47,6 +48,7 @@ import net.minecraft.core.registries.Registries;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.resources.ResourceLocation;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.RegistryLayer;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.tags.TagKey;
@@ -55,11 +57,14 @@ import net.minecraft.world.level.Level;
 import net.minecraft.world.level.WorldDataConfiguration;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.dimension.LevelStem;
+import net.minecraft.world.level.levelgen.WorldOptions;
 import net.minecraft.world.level.levelgen.structure.Structure;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
+import java.net.Proxy;
 import java.nio.ByteBuffer;
+import java.nio.file.Path;
 import caeruleusTait.world.preview.backend.export.TerrainExportController;
 import caeruleusTait.world.preview.backend.export.TerrainExportSpec;
 import caeruleusTait.world.preview.backend.export.TerrainMapExporter;
@@ -243,9 +248,9 @@ public class PreviewContainer implements AutoCloseable, PreviewDisplayDataProvid
     private int structuralStrideSnapshot = -1;
 
     /**
-     * Setup inputs of the last completed updateSettings_real (see
+     * Setup inputs of the last completed setup (see
      * computeSetupInputs).  null until the first setup completes; only
-     * accessed from the render thread (updateSettings_real runs there).
+     * accessed from the render thread (the setup starts there).
      */
     private Object lastSetupInputs;
     private RenderSettings.SamplerType structuralSamplerSnapshot;
@@ -771,6 +776,7 @@ public class PreviewContainer implements AutoCloseable, PreviewDisplayDataProvid
                 revision = reloadRevision.incrementAndGet();
             }
             isUpdating = true;
+            PreviewSetupProgress.begin();
             CompletableFuture
                     .supplyAsync(() -> {
                         // Check if we are the latest update
@@ -779,18 +785,11 @@ public class PreviewContainer implements AutoCloseable, PreviewDisplayDataProvid
                         }
                         return dataProvider.previewWorldCreationContext();
                     }, reloadExecutor)
-                    .thenAcceptAsync(x -> {
-                        // Check if we are the latest update
-                        if (reloadRevision.get() > revision) {
-                            return;
-                        }
-                        updateSettings_real(x);
-                        synchronized (reloadRevision) {
-                            if (reloadRevision.get() <= revision) {
-                                isUpdating = false;
-                            }
-                        }
-                    }, minecraft)
+                    // The continuation is a chain: beginSettingsUpdate only
+                    // does the cheap part on the render thread and returns the
+                    // future of the expensive runtime build, so the overlay
+                    // keeps rendering while that runs off-thread.
+                    .thenComposeAsync(x -> beginSettingsUpdate(x, revision), minecraft)
                     .handle((r, e) -> {
                         if (e == null) {
                             setupFailed = false;
@@ -800,13 +799,18 @@ public class PreviewContainer implements AutoCloseable, PreviewDisplayDataProvid
                         }
                         // Always reset isUpdating when this update completes
                         // (success or failure), provided no newer update has
-                        // superseded us.  Without this, a failed
-                        // updateSettings_real() would leave isUpdating stuck
-                        // at true forever, locking the preview into the
-                        // "loading" state even though setupFailed is true.
+                        // superseded us.  Without this, a failed setup would
+                        // leave isUpdating stuck at true forever, locking the
+                        // preview into the "loading" state even though
+                        // setupFailed is true.
+                        //
+                        // The progress marker is only cleared by the winning
+                        // update too: a superseded chain finishing late must not
+                        // wipe the stage/timer the new sequence just started.
                         synchronized (reloadRevision) {
                             if (reloadRevision.get() <= revision) {
                                 isUpdating = false;
+                                PreviewSetupProgress.end();
                             }
                         }
                         return null;
@@ -851,8 +855,42 @@ public class PreviewContainer implements AutoCloseable, PreviewDisplayDataProvid
         );
     }
 
-    private void updateSettings_real(@Nullable WorldCreationContext wcContext) {
-        LOGGER.info("[WP-Update] updateSettings_real start: wcContext={}", wcContext != null ? "non-null" : "null");
+    /**
+     * Snapshot of everything the background worldgen build needs, captured on
+     * the render thread so the background task never has to touch client-only
+     * providers.
+     */
+    private record PendingSetup(
+            @Nullable WorldCreationContext wcContext,
+            WorldOptions worldOptions,
+            WorldDataConfiguration dataConfiguration,
+            Registry<Biome> biomeRegistry,
+            Registry<Structure> structureRegistry,
+            LevelStem levelStem,
+            LayeredRegistryAccess<RegistryLayer> registryAccess,
+            Proxy proxy,
+            @Nullable Path tempDataPackDir,
+            @Nullable MinecraftServer server,
+            int revision
+    ) {
+    }
+
+    /**
+     * Render-thread half of a setup: the cheap preparation, then the expensive
+     * runtime build handed to {@link #startWorldgenSetup(PendingSetup)}.
+     *
+     * <p>Returns the future of the <b>whole</b> sequence, including the final
+     * render-thread continuation.  Building the preview runtime takes seconds
+     * on a modded instance (datapack copy + resource reload + dummy server),
+     * so it must not run on the render thread: doing so froze the window on a
+     * black frame with a static "initializing" label.  Off-thread, the overlay
+     * keeps drawing and can show the current stage and elapsed time.</p>
+     */
+    private CompletableFuture<Void> beginSettingsUpdate(@Nullable WorldCreationContext wcContext, int revision) {
+        if (reloadRevision.get() > revision || closed) {
+            return CompletableFuture.completedFuture(null);
+        }
+        LOGGER.info("[WP-Update] beginSettingsUpdate start: wcContext={}", wcContext != null ? "non-null" : "null");
         updateSeedAndConfigUI();
 
         // Fingerprint gate: when nothing a setup consumes has changed since the
@@ -867,10 +905,12 @@ public class PreviewContainer implements AutoCloseable, PreviewDisplayDataProvid
         final Object setupInputs = computeSetupInputs(wcContext);
         if (setupInputs.equals(lastSetupInputs)
                 && workManager.isSetup() && workManager.previewStorage() != null) {
-            LOGGER.info("[WP-Update] updateSettings_real skipped: setup inputs unchanged");
+            LOGGER.info("[WP-Update] updateSettings skipped: setup inputs unchanged");
             applySamplingFeatureToggles();
-            return;
+            return CompletableFuture.completedFuture(null);
         }
+
+        PreviewSetupProgress.stage(PreviewSetupProgress.Stage.PREPARING);
         WorldDataConfiguration worldDataConfiguration = dataProvider.worldDataConfiguration(wcContext);
         Registry<Biome> biomeRegistry = dataProvider.registryAccess(wcContext).registryOrThrow(Registries.BIOME);
         Registry<Structure> strucutreRegistry = dataProvider.registryAccess(wcContext).registryOrThrow(Registries.STRUCTURE);
@@ -908,7 +948,81 @@ public class PreviewContainer implements AutoCloseable, PreviewDisplayDataProvid
         }
 
         LayeredRegistryAccess<RegistryLayer> layeredRegistryAccess = dataProvider.layeredRegistryAccess(wcContext);
-        setupWorkManager(levelStem, layeredRegistryAccess, worldDataConfiguration, wcContext);
+        final PendingSetup pending = new PendingSetup(
+                wcContext,
+                dataProvider.worldOptions(wcContext),
+                worldDataConfiguration,
+                biomeRegistry,
+                strucutreRegistry,
+                levelStem,
+                layeredRegistryAccess,
+                minecraft.getProxy(),
+                dataProvider.tempDataPackDir(),
+                dataProvider.minecraftServer(),
+                revision
+        );
+        return startWorldgenSetup(pending);
+    }
+
+    /**
+     * Background half: tears down the old worldgen state and builds the new
+     * runtime, then hops back to the render thread for the parts that touch
+     * the UI ({@code postChangeWorldGenState} may change screens) and the
+     * remaining widget/list updates.
+     *
+     * <p>The executor is the server pool when the loader provides one — some
+     * Forge mods require server setup to run there so {@code EffectiveSide}
+     * reports the server side — and the reload executor otherwise.</p>
+     */
+    private CompletableFuture<Void> startWorldgenSetup(PendingSetup pending) {
+        // World-scoped background tasks and their captured context snapshots
+        // are about to be invalidated: cancel exports/searches and detach the
+        // analysis session BEFORE the old worldgen context is torn down, so
+        // stale work can neither run on nor write into the new world.
+        invalidateWorldScopedTasks();
+        workManager.cancel();
+
+        final Executor executor = serverThreadPoolExecutor != null
+                ? serverThreadPoolExecutor
+                : reloadExecutor;
+        return CompletableFuture
+                .supplyAsync(() -> {
+                    workManager.changeWorldGenState(
+                            pending.levelStem(),
+                            pending.registryAccess(),
+                            previewData,
+                            pending.worldOptions(),
+                            pending.dataConfiguration(),
+                            dataProvider,
+                            pending.proxy(),
+                            pending.tempDataPackDir(),
+                            pending.server()
+                    );
+                    return pending;
+                }, executor)
+                .thenComposeAsync(done -> {
+                    if (closed) {
+                        // The preview was closed while the runtime was being
+                        // built: tear down whatever the background task just
+                        // created.  Without this the dummy server and its
+                        // resource manager would outlive the screen.
+                        workManager.cancel();
+                        return CompletableFuture.completedFuture(null);
+                    }
+                    if (reloadRevision.get() > done.revision()) {
+                        // A newer setup superseded this one; its own chain owns
+                        // the state from here.
+                        return CompletableFuture.completedFuture(null);
+                    }
+                    // Must run on the render thread: this may change screens.
+                    workManager.postChangeWorldGenState();
+                    finishSettingsUpdate(done);
+                    return CompletableFuture.completedFuture(null);
+                }, minecraft);
+    }
+
+    /** Render-thread tail of a setup: everything that touches widgets or lists. */
+    private void finishSettingsUpdate(PendingSetup pending) {
         setupSearchContext();
         queueEarlyPreviewRange();
         // Run biome entry building and icon loading in parallel to reduce
@@ -922,7 +1036,7 @@ public class PreviewContainer implements AutoCloseable, PreviewDisplayDataProvid
                     icons.loadAll(minecraft.getResourceManager(), workManager.sampleResourceManager(), previewData));
             // buildBiomeEntries runs on the current (main) thread while icons
             // load in parallel on a virtual thread.
-            buildBiomeEntries(biomeRegistry);
+            buildBiomeEntries(pending.biomeRegistry());
         }
         // Wait for icon loading to complete
         try {
@@ -934,7 +1048,7 @@ public class PreviewContainer implements AutoCloseable, PreviewDisplayDataProvid
                 icons.loadAll(minecraft.getResourceManager(), workManager.sampleResourceManager(), previewData);
             }
         }
-        buildStructureEntries(strucutreRegistry, layeredRegistryAccess);
+        buildStructureEntries(pending.structureRegistry(), pending.registryAccess());
         applySamplingFeatureToggles();
 
         previewDisplay.reloadData();
@@ -943,8 +1057,8 @@ public class PreviewContainer implements AutoCloseable, PreviewDisplayDataProvid
         previewDisplay.setHighlightCaves(false);
         previewDisplay.resetGenerationTimer();
         toggleCaves.selected = false;
-        lastSetupInputs = computeSetupInputs(wcContext);
-        LOGGER.info("[WP-Update] updateSettings_real complete: previewStorage={}", workManager.previewStorage() != null);
+        lastSetupInputs = computeSetupInputs(pending.wcContext());
+        LOGGER.info("[WP-Update] setup complete: previewStorage={}", workManager.previewStorage() != null);
     }
 
     private void updateSeedAndConfigUI() {
@@ -965,51 +1079,6 @@ public class PreviewContainer implements AutoCloseable, PreviewDisplayDataProvid
     }
 
 
-
-    private void setupWorkManager(
-            LevelStem levelStem,
-            LayeredRegistryAccess<RegistryLayer> layeredRegistryAccess,
-            WorldDataConfiguration worldDataConfiguration,
-            @Nullable WorldCreationContext wcContext
-    ) {
-        // World-scoped background tasks and their captured context snapshots
-        // are about to be invalidated: cancel exports/searches and detach the
-        // analysis session BEFORE the old worldgen context is torn down, so
-        // stale work can neither run on nor write into the new world.
-        invalidateWorldScopedTasks();
-        workManager.cancel();
-        Runnable changeWorldGenState = () -> {
-            workManager.changeWorldGenState(
-                    levelStem,
-                    layeredRegistryAccess,
-                    previewData,
-                    dataProvider.worldOptions(wcContext),
-                    worldDataConfiguration,
-                    dataProvider,
-                    minecraft.getProxy(),
-                    dataProvider.tempDataPackDir(),
-                    dataProvider.minecraftServer()
-            );
-        };
-
-        // Some forge mods require running the server setup in a specific thread pool to switch
-        // to the server specific logic (`EffectiveSide.get().isClient()`)
-        if (serverThreadPoolExecutor != null) {
-            try {
-                CompletableFuture.runAsync(changeWorldGenState, serverThreadPoolExecutor).get();
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new RuntimeException(e);
-            } catch (ExecutionException e) {
-                throw new RuntimeException(e);
-            }
-        } else {
-            changeWorldGenState.run();
-        }
-
-        // Do NOT run this in the lambda because this call might change screens
-        workManager.postChangeWorldGenState();
-    }
 
     /**
      * Cancels every background task bound to the outgoing worldgen context and
@@ -2539,6 +2608,17 @@ public void onScreenReentry() {
     @Override
     public boolean isUpdating() {
         return isUpdating;
+    }
+
+    @Override
+    public long updateElapsedMillis() {
+        return PreviewSetupProgress.elapsedMillis();
+    }
+
+    @Override
+    public @Nullable String updateStageKey() {
+        final PreviewSetupProgress.Stage stage = PreviewSetupProgress.stage();
+        return stage == null ? null : stage.translationKey();
     }
 
     @Override

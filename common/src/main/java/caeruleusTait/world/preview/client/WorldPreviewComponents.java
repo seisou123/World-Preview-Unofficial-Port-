@@ -250,6 +250,8 @@ public class WorldPreviewComponents {
     public static final Component SETTINGS_GENERAL_STRUCT_TOOLTIP = Component.translatable("world_preview.settings.general.struct.tooltip");
     public static final Component SETTINGS_GENERAL_HEIGHTMAP = Component.translatable("world_preview.settings.general.heightmap");
     public static final Component SETTINGS_GENERAL_HEIGHTMAP_TOOLTIP = Component.translatable("world_preview.settings.general.heightmap.tooltip");
+    public static final Component SETTINGS_GENERAL_RUNTIME_CACHE = Component.translatable("world_preview.settings.general.runtime_cache");
+    public static final Component SETTINGS_GENERAL_RUNTIME_CACHE_TOOLTIP = Component.translatable("world_preview.settings.general.runtime_cache.tooltip");
     public static final Component SETTINGS_GENERAL_INTERSECT = Component.translatable("world_preview.settings.general.intersect");
     public static final Component SETTINGS_GENERAL_INTERSECT_TOOLTIP = Component.translatable("world_preview.settings.general.intersect.tooltip");
     public static final Component SETTINGS_GENERAL_NOISE = Component.translatable("world_preview.settings.general.noise");

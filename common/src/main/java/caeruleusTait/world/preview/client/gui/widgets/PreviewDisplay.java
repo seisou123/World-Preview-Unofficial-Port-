@@ -509,6 +509,27 @@ resizeImage();
                 final int centerX = getX() + (width / 2);
                 final int centerY = getY() + (height / 2);
                 guiGraphics.drawCenteredString(minecraft.font, MSG_PREVIEW_SETUP_LOADING, centerX, centerY, 0xFFFFFFFF);
+
+                // Live stage + elapsed time: the setup whose runtime build used
+                // to freeze the render thread now reports what it is doing, so
+                // a multi-second init reads as progress instead of a hang.
+                final String stageKey = dataProvider.updateStageKey();
+                final long elapsedMillis = dataProvider.updateElapsedMillis();
+                final MutableComponent detail = Component.empty();
+                if (stageKey != null) {
+                    detail.append(Component.translatable(stageKey));
+                }
+                if (elapsedMillis > 0L) {
+                    if (!detail.getString().isEmpty()) {
+                        detail.append(" ");
+                    }
+                    detail.append(Component.literal(String.format(java.util.Locale.ROOT,
+                            "§7(%.1fs)", elapsedMillis / 1000.0)));
+                }
+                if (!detail.getString().isEmpty()) {
+                    guiGraphics.drawCenteredString(minecraft.font, detail, centerX,
+                            centerY + minecraft.font.lineHeight + 4, 0xFFAAAAAA);
+                }
             } else {
                 // --- Render-skip optimization ---
                 // Check whether the preview data has changed since the last frame.
@@ -1034,6 +1055,32 @@ resizeImage();
     }
 
     /**
+     * Continues a drag's coarse pass as the first stage of a staged fill when
+     * the viewport is large enough to benefit.  The drag already sampled the
+     * {@link FillLevel#SINGLE} lattice, so the chain starts at the quarter
+     * lattice (see {@link WorkManager#enterDragReleaseFill}) rather than
+     * re-sampling it.
+     *
+     * @return true when a refinement stage was installed and the initial-fill
+     *         driver was armed
+     */
+    private boolean followDragWithRefinement() {
+        final FillLevel target = workManager.targetFillLevel();
+        final FillLevel start = chooseInitialFillLevel(target);
+        if (start == null || start == target) {
+            return false;
+        }
+        if (!workManager.enterDragReleaseFill(start)) {
+            return false;
+        }
+        initialFillActive = true;
+        initialFillStageStartNanos = System.nanoTime();
+        lastQueueKey = null;
+        lastQueuedRange = null;
+        return true;
+    }
+
+    /**
      * Advances the staged fill when the current stage drains (or hits its hard
      * cap).  The next stage re-issues the same viewport; when the chain is
      * done the fill ends and the deferred detail layers are re-queued.
@@ -1083,20 +1130,33 @@ resizeImage();
         // one is active the queue pass samples the biome layer only.
         final boolean wantDeferred = dragging || initialFillActive;
         if (wantDeferred != dragDeferredLayersState) {
-            dragDeferredLayersState = wantDeferred;
-            workManager.setDeferredLayersWhileDragging(wantDeferred);
-            if (!wantDeferred) {
-                // Leaving the fast-mode consumed both dedup guards while it
-                // was active (the biome-only passes recorded the viewport and
-                // its key); the exit must re-issue the unchanged viewport
-                // so the deferred detail layers and the full-resolution
-                // re-sampling of the coarse fill are guaranteed to be queued —
-                // including exits that arrive through paths which never
-                // reset the guards themselves (a cancelled drag below the
-                // click threshold, an interrupted press, or the coarse pass
-                // draining).
-                lastQueueKey = null;
-                lastQueuedRange = null;
+            // Leaving the fast mode after a drag (rather than after an initial
+            // fill): the drag left a coarse SINGLE pass behind.  Refine it
+            // through the staged chain instead of letting the plain exit drop
+            // it and re-sample the viewport at the configured density in one
+            // go — on a large viewport that pass is slow to show anything,
+            // while the quarter stage fills the map much sooner.
+            if (!wantDeferred && followDragWithRefinement()) {
+                // The stage was installed and the initial-fill driver armed.
+                // Keep dragDeferredLayersState set so the detail layers stay
+                // deferred until the chain finishes (the same trade-off as the
+                // initial fill).
+            } else {
+                dragDeferredLayersState = wantDeferred;
+                workManager.setDeferredLayersWhileDragging(wantDeferred);
+                if (!wantDeferred) {
+                    // Leaving the fast-mode consumed both dedup guards while it
+                    // was active (the biome-only passes recorded the viewport and
+                    // its key); the exit must re-issue the unchanged viewport
+                    // so the deferred detail layers and the full-resolution
+                    // re-sampling of the coarse fill are guaranteed to be queued —
+                    // including exits that arrive through paths which never
+                    // reset the guards themselves (a cancelled drag below the
+                    // click threshold, an interrupted press, or the coarse pass
+                    // draining).
+                    lastQueueKey = null;
+                    lastQueuedRange = null;
+                }
             }
         }
         // Live drag center so newly revealed areas start sampling while the user

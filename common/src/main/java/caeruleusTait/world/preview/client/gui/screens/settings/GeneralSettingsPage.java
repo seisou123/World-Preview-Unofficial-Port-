@@ -102,6 +102,10 @@ public class GeneralSettingsPage extends AbstractSettingsPage {
                 SETTINGS_GENERAL_HEIGHTMAP_TOOLTIP,
                 val -> cfg.sampleHeightmap = val);
         y += rowH;
+        y = addCheckboxRow(x, y, SETTINGS_GENERAL_RUNTIME_CACHE, cfg.cachePreviewRuntime,
+                SETTINGS_GENERAL_RUNTIME_CACHE_TOOLTIP,
+                val -> cfg.cachePreviewRuntime = val);
+        y += rowH;
         y = addCheckboxRow(x, y, SETTINGS_GENERAL_INTERSECT, cfg.sampleIntersections,
                 SETTINGS_GENERAL_INTERSECT_TOOLTIP,
                 val -> cfg.sampleIntersections = val);
@@ -306,6 +310,7 @@ Minecraft.getInstance().player.displayClientMessage(resultMsg, false);
         cfg.backgroundSampleVertChunk = defaults.backgroundSampleVertChunk;
         cfg.sampleStructures = defaults.sampleStructures;
         cfg.sampleHeightmap = defaults.sampleHeightmap;
+        cfg.cachePreviewRuntime = defaults.cachePreviewRuntime;
         cfg.sampleIntersections = defaults.sampleIntersections;
         cfg.storeNoiseSamples = defaults.storeNoiseSamples;
         cfg.showBiomeCounts = defaults.showBiomeCounts;
