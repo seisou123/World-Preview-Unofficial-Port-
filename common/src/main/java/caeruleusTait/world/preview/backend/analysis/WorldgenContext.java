@@ -25,7 +25,6 @@ public final class WorldgenContext implements AutoCloseable {
     private final LevelStem levelStem;
     private final DimensionType dimensionType;
     private final ChunkGenerator chunkGenerator;
-    private final BiomeSource biomeSource;
     private final LayeredRegistryAccess<RegistryLayer> registryAccess;
     private final WorldDataConfiguration worldDataConfiguration;
     private final Proxy proxy;
@@ -54,7 +53,6 @@ public final class WorldgenContext implements AutoCloseable {
         this.server = server;
         this.dimensionType = levelStem.type().value();
         this.chunkGenerator = levelStem.generator();
-        this.biomeSource = chunkGenerator.getBiomeSource();
     }
 
     public SampleUtils createSampleUtils() throws IOException {
@@ -76,7 +74,7 @@ public final class WorldgenContext implements AutoCloseable {
         LevelHeightAccessor height = LevelHeightAccessor.create(dimensionType.minY(), dimensionType.height());
         return SampleUtils.createForWorldgen(
                 server,
-                biomeSource,
+                chunkGenerator.getBiomeSource(),
                 chunkGenerator,
                 registryAccess,
                 options,
@@ -228,7 +226,9 @@ public final class WorldgenContext implements AutoCloseable {
     }
 
     public BiomeSource biomeSource() {
-        return biomeSource;
+        // Read through the generator: Lithostitched wraps the source during the
+        // preview's dummy-server setup, after this context was constructed.
+        return chunkGenerator.getBiomeSource();
     }
 
     public LayeredRegistryAccess<RegistryLayer> registryAccess() {

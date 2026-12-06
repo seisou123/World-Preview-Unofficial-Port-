@@ -4,42 +4,39 @@ package caeruleusTait.world.preview.backend.worker;
 
 import caeruleusTait.world.preview.WorldPreview;
 import caeruleusTait.world.preview.WorldPreviewConfig;
+import caeruleusTait.world.preview.backend.PreviewSetupProgress;
 import caeruleusTait.world.preview.backend.WorkManager;
+import caeruleusTait.world.preview.backend.runtime.PreviewRuntimeCache;
 import caeruleusTait.world.preview.backend.storage.PreviewLevel;
 import caeruleusTait.world.preview.backend.stubs.DummyMinecraftServer;
 import caeruleusTait.world.preview.backend.stubs.DummyServerLevelData;
 import caeruleusTait.world.preview.backend.stubs.EmptyAquifer;
 import caeruleusTait.world.preview.backend.stubs.IntersectionAquifer;
+import caeruleusTait.world.preview.compat.LithostitchedCompat;
 import caeruleusTait.world.preview.mixin.MinecraftServerAccessor;
 import caeruleusTait.world.preview.mixin.NoiseBasedChunkGeneratorAccessor;
 import com.mojang.datafixers.DataFixer;
 import com.mojang.datafixers.util.Pair;
 import com.mojang.serialization.Lifecycle;
-import net.minecraft.util.FileUtil;
 import net.minecraft.util.Util;
-import net.minecraft.commands.Commands;
 import net.minecraft.core.*;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.*;
-import net.minecraft.server.permissions.PermissionSet;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.level.progress.LevelLoadListener;
 import net.minecraft.server.packs.repository.PackRepository;
-import net.minecraft.server.packs.repository.ServerPacksSource;
 import net.minecraft.server.packs.resources.CloseableResourceManager;
 import net.minecraft.util.datafix.DataFixers;
 import net.minecraft.world.Difficulty;
-import net.minecraft.world.flag.FeatureFlagSet;
 import net.minecraft.world.level.*;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.BiomeManager;
 import net.minecraft.world.level.biome.BiomeResolver;
 import net.minecraft.world.level.biome.BiomeSource;
 import net.minecraft.world.level.biome.Climate;
-import net.minecraft.world.level.biome.MultiNoiseBiomeSource;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.chunk.ChunkGenerator;
 import net.minecraft.world.level.gamerules.GameRules;
@@ -59,12 +56,9 @@ import net.minecraft.world.level.levelgen.structure.StructureCheck;
 import net.minecraft.world.level.levelgen.structure.StructureStart;
 import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager;
 import net.minecraft.world.level.storage.DerivedLevelData;
-import net.minecraft.world.level.storage.LevelResource;
 import net.minecraft.world.level.storage.LevelStorageSource;
 import net.minecraft.world.level.storage.LevelDataAndDimensions;
 import net.minecraft.world.level.storage.PrimaryLevelData;
-import net.minecraft.world.level.validation.DirectoryValidator;
-import net.minecraft.world.level.validation.PathAllowList;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
@@ -80,12 +74,10 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
-import java.util.stream.Stream;
 
 import static caeruleusTait.world.preview.WorldPreview.LOGGER;
 import static net.minecraft.core.registries.Registries.LEVEL_STEM;
@@ -119,8 +111,18 @@ public class SampleUtils implements AutoCloseable {
     private final WorldPreviewConfig cfg;
     /** Executors created by this SampleUtils (dummy-server path); shut down in close(). */
     private final List<ExecutorService> ownedExecutors = new ArrayList<>();
-    /** When true, close() must close resourceManager (dummy path owns it; real server does not). */
+    /**
+     * When true, close() must close resourceManager/levelStorageAccess when they
+     * are not owned by {@link PreviewRuntimeCache} (dummy path).  The real
+     * server path borrows the running server's resources and never closes them.
+     */
     private final boolean ownsResourceManager;
+    /**
+     * Cached dummy runtime borrowed from {@link PreviewRuntimeCache}.  Its
+     * resource manager, level storage and temp world are owned by the cache and
+     * stay open across setups, so close() must leave them alone.
+     */
+    private final @Nullable PreviewRuntimeCache.Entry borrowedRuntime;
     /** Mod compatibility adapter selected for this chunk generator. */
     private final caeruleusTait.world.preview.compat.ChunkGeneratorAdapter chunkGeneratorAdapter;
     /** Infrastructure abstraction layer for chunk generation. */
@@ -215,6 +217,7 @@ public class SampleUtils implements AutoCloseable {
             this.cfg = WorldPreview.get().cfg();
             this.tempDir = null;
             this.ownsResourceManager = false;
+            this.borrowedRuntime = null;
             this.minecraftServer = server;
             this.dataFixer = minecraftServer.getFixerUpper();
             this.levelStorageAccess = ((MinecraftServerAccessor) minecraftServer).getStorageSource();
@@ -342,49 +345,43 @@ public class SampleUtils implements AutoCloseable {
         try {
             this.cfg = WorldPreview.get().cfg();
             this.ownsResourceManager = true;
-            try {
-                tempDir = Files.createTempDirectory("world_preview");
-            } catch (IOException e) {
-                throw new RuntimeException(e);
-            }
 
             this.dataFixer = DataFixers.getDataFixer();
-            LevelStorageSource levelStorageSource = new LevelStorageSource(
-                    tempDir,
-                    tempDir.resolve("backups"),
-                    new DirectoryValidator(new PathAllowList(List.of())),
-                    dataFixer
-            );
-            this.levelStorageAccess = levelStorageSource.createAccess("world_preview");
             this.levelHeightAccessor = levelHeightAccessor;
 
-            Path dataPackDir = levelStorageAccess.getLevelPath(LevelResource.DATAPACK_DIR);
-            FileUtil.createDirectoriesSafe(dataPackDir);
-            if (tempDataPackDir != null) {
-                try (Stream<Path> stream = Files.walk(tempDataPackDir)) {
-                    stream.filter(x -> !x.equals(tempDataPackDir)).forEach(x -> {
-                        try {
-                            Util.copyBetweenDirs(tempDataPackDir, dataPackDir, x);
-                        } catch (IOException e) {
-                            LOGGER.error("Failed to copy datapack entry {} into the preview world", x, e);
-                        }
-                    });
-                }
+            // The expensive half of the dummy runtime -- datapack copy, pack
+            // repository, resource manager and the server resource reload -- is
+            // cached by datapack fingerprint.  It depends only on the datapack
+            // contents, the pack selection and the feature flags, never on the
+            // seed or the dimension, so reopening the preview (or switching
+            // seeds) skips the multi-second reload entirely.
+            final String runtimeFingerprint = cfg.cachePreviewRuntime
+                    ? PreviewRuntimeCache.fingerprint(tempDataPackDir, worldDataConfiguration, layeredRegistryAccess)
+                    : "uncached:" + System.nanoTime();
+            final PreviewRuntimeCache runtimeCache = PreviewRuntimeCache.get();
+            final boolean cacheHit = cfg.cachePreviewRuntime && runtimeCache.isCached(runtimeFingerprint);
+            final PreviewRuntimeCache.Entry runtime = runtimeCache.acquire(
+                    runtimeFingerprint,
+                    fingerprint -> PreviewRuntimeCache.build(
+                            fingerprint,
+                            tempDataPackDir,
+                            worldDataConfiguration,
+                            dataFixer,
+                            layeredRegistryAccess
+                    )
+            );
+            this.borrowedRuntime = runtime;
+            this.tempDir = runtime.tempDir();
+            this.levelStorageAccess = runtime.levelStorageAccess();
+            this.resourceManager = runtime.resourceManager();
+            if (cacheHit) {
+                PreviewSetupProgress.stage(PreviewSetupProgress.Stage.CACHED);
             }
 
-            this.biomeSource = biomeSource;
             this.chunkGenerator = chunkGenerator;
             this.registryAccess = layeredRegistryAccess.compositeAccess();
             this.structureRegistry = this.registryAccess.lookupOrThrow(Registries.STRUCTURE);
             this.previewLevel = new PreviewLevel(this.registryAccess, this.levelHeightAccessor);
-
-            PackRepository packRepository = ServerPacksSource.createPackRepository(levelStorageAccess);
-            resourceManager = (new WorldLoader.PackConfig(
-                    packRepository,
-                    worldDataConfiguration,
-                    false,
-                    false
-            )).createResourceManager().getSecond();
 
             HolderGetter<Block> holderGetter = this.registryAccess.lookupOrThrow(Registries.BLOCK);
             this.structureTemplateManager = new StructureTemplateManager(
@@ -400,24 +397,13 @@ public class SampleUtils implements AutoCloseable {
             dimension = Registries.levelStemToLevel(levelStemResourceKey);
 
             // Some mods listen on the <init> of MinecraftServer
-            final int functionCompilationLevel = 0;
-            final ExecutorService reloadExecutor = newOwnedSingleThreadExecutor();
             final LevelSettings levelSettings = new LevelSettings("temp", GameType.CREATIVE, LevelSettings.DifficultySettings.DEFAULT, false, worldDataConfiguration);
             final PrimaryLevelData primaryLevelData = new PrimaryLevelData(levelSettings, PrimaryLevelData.SpecialWorldProperty.NONE, Lifecycle.stable());
             final WorldGenSettings worldGenSettings = WorldGenSettings.of(worldOptions, layeredRegistryAccess.compositeAccess());
-            final var future = ReloadableServerResources.loadResources(resourceManager, layeredRegistryAccess, List.of(), worldDataConfiguration.enabledFeatures(), Commands.CommandSelection.DEDICATED, PermissionSet.NO_PERMISSIONS, reloadExecutor, reloadExecutor);
-            final ReloadableServerResources reloadableServerResources;
-            try {
-                reloadableServerResources = future.get();
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new RuntimeException(e);
-            } catch (ExecutionException e) {
-                throw new RuntimeException(e);
-            }
-            // Pre 1.20.5 version:
-            // ReloadableServerResources reloadableServerResources = new ReloadableServerResources(layeredRegistryAccess.compositeAccess(), FeatureFlagSet.of(), Commands.CommandSelection.ALL, 0);
-            WorldStem worldStem = new WorldStem(resourceManager, reloadableServerResources, layeredRegistryAccess, new LevelDataAndDimensions.WorldDataAndGenSettings(primaryLevelData, worldGenSettings));
+            // The loaded server resources come from the cache: identical datapack
+            // set means an identical reload result.  Only the world stem and the
+            // seed-dependent settings are rebuilt per setup.
+            WorldStem worldStem = new WorldStem(resourceManager, runtime.serverResources(), layeredRegistryAccess, new LevelDataAndDimensions.WorldDataAndGenSettings(primaryLevelData, worldGenSettings));
 
             final LevelLoadListener LevelLoadListener = new LevelLoadListener() {
                 @Override
@@ -441,10 +427,11 @@ public class SampleUtils implements AutoCloseable {
                 }
             };
 
+            PreviewSetupProgress.stage(PreviewSetupProgress.Stage.RUNTIME);
             minecraftServer = new DummyMinecraftServer(
                     new Thread(() -> {}), // Dummy thread is required for the spark mod
                     levelStorageAccess,
-                    packRepository,
+                    runtime.packRepository(),
                     worldStem,
                     proxy,
                     dataFixer,
@@ -455,9 +442,17 @@ public class SampleUtils implements AutoCloseable {
             // All this stuff, just so we can give Forge a fake minecraft server...
             WorldPreview.get().loaderSpecificSetup(minecraftServer);
 
+            // Lithostitched only injects biomes when a server starts. Replay that
+            // step on the dummy server so the create-world preview matches the
+            // real world; the stem registry here contains the fresh copies the
+            // preview tab prepared for this setup, so nothing accumulates.
+            LithostitchedCompat.applyServerBiomeInjectors(minecraftServer, worldOptions.seed());
+            this.biomeSource = chunkGenerator.getBiomeSource();
+
             // Use this (or add an option) to do things "properly"
             // ((DummyMinecraftServer) minecraftServer).createLevels();
 
+            PreviewSetupProgress.stage(PreviewSetupProgress.Stage.WORLD);
             // Now "create" a world, to trigger mixins hooking the ServerLevel constructor.
             // Keep the instance so we can close it and avoid leaking its resources.
             mixinBootstrapLevel = new ServerLevel(
@@ -541,6 +536,7 @@ public class SampleUtils implements AutoCloseable {
             this.chunkGeneratorAdapter = adapter;
             this.minecraftChunkGenerator = new caeruleusTait.world.preview.infra.minecraft.MinecraftChunkGeneratorImpl(
                     adapter, null, levelStem);
+            PreviewSetupProgress.stage(PreviewSetupProgress.Stage.FINISHING);
         } finally {
             WorkManager.PREVIEW_GENERATION.remove();
         }
@@ -568,7 +564,11 @@ public class SampleUtils implements AutoCloseable {
     }
 
     public boolean hasRawNoiseInfo() {
-        return cfg.storeNoiseSamples && biomeSource instanceof MultiNoiseBiomeSource;
+        // The noise sampler exists for every NoiseBasedChunkGenerator; biome
+        // lookups go through the actual source (which may be a mod wrapper such
+        // as Lithostitched's InjectorBiomeSource), so the raw noise view must
+        // not depend on the source being a plain MultiNoiseBiomeSource.
+        return cfg.storeNoiseSamples && chunkGenerator instanceof NoiseBasedChunkGenerator;
     }
 
     public BiomeResult doSample(BlockPos pos) {
@@ -593,9 +593,9 @@ public class SampleUtils implements AutoCloseable {
                     doubleToShort(weirdness, 0.75),
             };
 
-            final var targetPoint = Climate.target(temperature, humidity, continentalness, erosion, depth, weirdness);
-            final MultiNoiseBiomeSource noiseBiomeSource = (MultiNoiseBiomeSource) biomeSource;
-            final Holder<Biome> biome = noiseBiomeSource.getNoiseBiome(targetPoint);
+            final BiomeResolver resolver = biomeSource.createResolver(sampler);
+            final Holder<Biome> biome = resolver.getNoiseBiome(
+                    QuartPos.fromBlock(x), QuartPos.fromBlock(y), QuartPos.fromBlock(z));
             return new BiomeResult(biome, noiseData);
         } else {
             final BiomeResolver resolver = biomeSource.createResolver(sampler);
@@ -721,6 +721,18 @@ public class SampleUtils implements AutoCloseable {
         return noiseGeneratorSettings;
     }
 
+    /**
+     * World random state of the previewed dimension.
+     *
+     * <p>The terrain surface estimate ({@code SurfaceEstimateField}) resolves
+     * the router's {@code chunkSurfaceLevel} from it.  It belongs to this
+     * instance's worldgen epoch: callers must not cache it across a world or
+     * generator switch.</p>
+     */
+    public RandomState randomState() {
+        return randomState;
+    }
+
     /** Shared template manager (server-provided or dummy-path instance). */
     public StructureTemplateManager structureTemplateManager() {
         return structureTemplateManager;
@@ -793,31 +805,37 @@ public class SampleUtils implements AutoCloseable {
             }
         }
 
-        if (ownsResourceManager && resourceManager != null) {
-            try {
-                resourceManager.close();
-            } catch (Exception e) {
-                if (closeError == null) {
-                    closeError = e;
-                } else {
-                    closeError.addSuppressed(e);
+        // The dummy runtime's resource manager, level storage and temp world are
+        // owned by PreviewRuntimeCache and stay alive for the next setup.  Only
+        // tear them down when this instance does not borrow a cached runtime;
+        // the real-server path borrows the running server's resources and must
+        // never close them either.
+        if (ownsResourceManager && borrowedRuntime == null) {
+            if (resourceManager != null) {
+                try {
+                    resourceManager.close();
+                } catch (Exception e) {
+                    if (closeError == null) {
+                        closeError = e;
+                    } else {
+                        closeError.addSuppressed(e);
+                    }
                 }
             }
-        }
 
-        // The dummy path creates its own level storage, which opens a
-        // session.lock file channel on construction. Leaving it open kept the
-        // lock (and therefore the temp world directory) alive for the rest of
-        // the process on Windows. The real-server path borrows the running
-        // server's storage and must never close it.
-        if (ownsResourceManager && levelStorageAccess != null) {
-            try {
-                levelStorageAccess.close();
-            } catch (Exception e) {
-                if (closeError == null) {
-                    closeError = e;
-                } else {
-                    closeError.addSuppressed(e);
+            // The dummy path creates its own level storage, which opens a
+            // session.lock file channel on construction. Leaving it open kept the
+            // lock (and therefore the temp world directory) alive for the rest of
+            // the process on Windows.
+            if (levelStorageAccess != null) {
+                try {
+                    levelStorageAccess.close();
+                } catch (Exception e) {
+                    if (closeError == null) {
+                        closeError = e;
+                    } else {
+                        closeError.addSuppressed(e);
+                    }
                 }
             }
         }
@@ -834,7 +852,7 @@ public class SampleUtils implements AutoCloseable {
             }
         }
 
-        if (tempDir != null) {
+        if (ownsResourceManager && borrowedRuntime == null && tempDir != null) {
             deleteDirectoryLegacyIO(tempDir.toFile());
         }
 

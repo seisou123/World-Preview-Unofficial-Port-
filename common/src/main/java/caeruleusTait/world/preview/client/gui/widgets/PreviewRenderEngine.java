@@ -70,6 +70,13 @@ class PreviewRenderEngine {
 
     private short[] heightFieldBuffer;
     private int[] heightFieldColors;
+    /**
+     * Upper bound on the supersampled shading grid.  Ultra doubles each axis,
+     * so the cell count is four times the height field; past this size the
+     * buffers (16 MB of shade plus 32 MB of heights at the cap) stop being a
+     * reasonable trade and the full-resolution field is used instead.
+     */
+    private static final long MAX_SUPERSAMPLED_CELLS = 16_000_000L;
     // Cached hillshade state: rebuilt only when the config parameters change,
     // and the output buffer is reused across heavy renders (a full-viewport
     // render used to allocate a fresh renderer + width*height array per pass).
@@ -79,6 +86,11 @@ class PreviewRenderEngine {
     private float hillshadeAmbient = Float.NaN;
     private float hillshadeExaggeration = Float.NaN;
     private byte[] hillshadeBuffer;
+    // Reduced-quality biome shading: the hillshade is computed on a coarser
+    // grid and expanded back, so the biome colours stay at full resolution.
+    private short[] shadingHeightBuffer;
+    private byte[] shadingShadeBuffer;
+    private byte[] shadingUpscaleBuffer;
     // Cached contour state: rebuilt only when the config parameters change.
     // ContourRenderer is stateless (all fields final, render() side-effect-free
     // apart from blending into the caller's color buffer), so the instance can
@@ -219,7 +231,11 @@ class PreviewRenderEngine {
                 || lastRasterSignature == null
                 || !signature.equals(lastRasterSignature)
                 || (settings.mode == RenderSettings.RenderMode.HEIGHTMAP
-                        && (host.config().enableHillshade || host.config().enableContours));
+                        && (host.config().enableHillshade || host.config().enableContours))
+                // Biome shading post-processes the whole height field, so a
+                // partial pass would shade a frame built from stale neighbours.
+                || (settings.mode == RenderSettings.RenderMode.BIOMES
+                        && biomeShadingEnabled());
         fullRasterDue = full;
         if (full) {
             rasterVersions.clear();
@@ -240,6 +256,19 @@ class PreviewRenderEngine {
         partialRasterUsed = !fullRasterDue;
         fullRasterDue = false;
         forceFullRaster = false;
+    }
+
+    /**
+     * True when the biome view should build a height field and apply the
+     * hillshade post-process.  A height source is required: a sampled height
+     * layer, or the surface estimate (which the shading setting forces on
+     * through {@code WorkManager.wantBiomeEstimate}).  With no source the
+     * setting is inert, matching its disabled checkbox.
+     */
+    private boolean biomeShadingEnabled() {
+        final WorldPreviewConfig config = host.config();
+        return config.biomeTerrainShading
+                && (config.sampleHeightmap || config.noiseTerrainOverlay || config.surfaceEstimateFill);
     }
 
     /** True when the last heavy pass was incremental (some sections skipped). */
@@ -533,6 +562,11 @@ class PreviewRenderEngine {
         final boolean noiseOverlay = renderSettings.mode.isNoise()
                 && host.config().noiseTerrainOverlay
                 && host.workManager().hasWaterSea();
+        // The biome view's relief shading also reads the height channel; load
+        // it alongside the biome section so the raster pass can build the
+        // height field without a second section lookup.
+        final boolean biomeShading = renderSettings.mode == RenderSettings.RenderMode.BIOMES
+                && biomeShadingEnabled();
 
         // Load sections — no outer synchronized(storage) needed because
         // section4() already synchronizes on the correct y-layer monitor
@@ -544,7 +578,7 @@ class PreviewRenderEngine {
             int useY = renderSettings.mode.useY ? quartY : 0;
             PreviewSection dataSection = storage.section4(quartX, useY, quartZ, flag);
             PreviewSection structureSection = storage.section4(quartX, 0, quartZ, PreviewStorage.FLAG_STRUCT_START);
-            PreviewSection heightSection = noiseOverlay
+            PreviewSection heightSection = (noiseOverlay || biomeShading)
                     ? storage.section4(quartX, 0, quartZ, PreviewStorage.FLAG_HEIGHT)
                     : null;
             PreviewSection.AccessData accessData = dataSection.calcQuartOffsetData(quartX, quartZ, maxQuartX, maxQuartZ);
@@ -619,8 +653,11 @@ class PreviewRenderEngine {
                 ? Math.max(1, config.noiseIsolineBands)
                 : 0;
 
-        boolean needHeightField = renderSettings.mode == RenderSettings.RenderMode.HEIGHTMAP
-                && (config.enableHillshade || config.enableContours);
+        final boolean biomeShading = renderSettings.mode == RenderSettings.RenderMode.BIOMES
+                && biomeShadingEnabled();
+        boolean needHeightField = (renderSettings.mode == RenderSettings.RenderMode.HEIGHTMAP
+                && (config.enableHillshade || config.enableContours))
+                || biomeShading;
         if (needHeightField) {
             heightFieldWidth = texWidth / hfExpand;
             heightFieldHeight = texHeight / hfExpand;
@@ -629,7 +666,7 @@ class PreviewRenderEngine {
                 heightFieldBuffer = new short[bufSize];
                 heightFieldColors = new int[bufSize];
             }
-            java.util.Arrays.fill(heightFieldBuffer, (short) 0);
+            java.util.Arrays.fill(heightFieldBuffer, biomeShading ? Short.MIN_VALUE : (short) 0);
             java.util.Arrays.fill(heightFieldColors, 0x00000000);
         } else {
             heightFieldBuffer = null;
@@ -699,6 +736,17 @@ class PreviewRenderEngine {
                                 if (fullRaster) {
                                     workingVisibleBiomes[rawData] += 1;
                                     biomeCountsDirty = true;
+                                }
+                            }
+                            if (heightFieldBuffer != null && r.heightSection() != null) {
+                                final int hfIdx = (texZ / hfExpand) * heightFieldWidth + texX / hfExpand;
+                                if (hfIdx >= 0 && hfIdx < heightFieldBuffer.length) {
+                                    final short rawHeight = r.heightSection().get(x, z);
+                                    heightFieldColors[hfIdx] = color;
+                                    // Short.MIN_VALUE means "no height yet":
+                                    // the post-process leaves those cells unshaded.
+                                    heightFieldBuffer[hfIdx] = rawHeight == Short.MIN_VALUE
+                                            ? Short.MIN_VALUE : (short) Math.max(0, rawHeight - yMin);
                                 }
                             }
                         }
@@ -896,12 +944,16 @@ class PreviewRenderEngine {
 
     private void applyHeightmapPostProcessing(int quartExpand, int texWidth, int texHeight) {
         final WorldPreviewConfig config = host.config();
+        final boolean heightmapMode = host.renderSettings().mode == RenderSettings.RenderMode.HEIGHTMAP;
+        final boolean biomeShading = host.renderSettings().mode == RenderSettings.RenderMode.BIOMES
+                && biomeShadingEnabled();
+        final boolean applyHillshade = heightmapMode ? config.enableHillshade : biomeShading;
         int fw = heightFieldWidth;
         int fh = heightFieldHeight;
         if (fw < 2 || fh < 2) return;
 
         byte[] shadeBuffer = null;
-        if (config.enableHillshade) {
+        if (applyHillshade) {
             if (hillshadeRenderer == null
                     || hillshadeAzimuth != config.hillshadeAzimuth
                     || hillshadeAltitude != config.hillshadeAltitude
@@ -915,15 +967,34 @@ class PreviewRenderEngine {
                 hillshadeAmbient = config.hillshadeAmbient;
                 hillshadeExaggeration = config.hillshadeExaggeration;
             }
-            final int size = fw * fh;
-            if (hillshadeBuffer == null || hillshadeBuffer.length < size) {
-                hillshadeBuffer = new byte[size];
+            // Quality tiers change only the shading grid: the biome colours
+            // stay at full raster resolution, and the relief is either
+            // supersampled (Ultra), kept as-is (High), or sampled coarser and
+            // expanded again (Medium/Low) before the blend.
+            final int qualityFactor = biomeShading
+                    ? Math.max(1, config.biomeTerrainShadingGridFactor()) : 1;
+            int supersample = biomeShading
+                    ? Math.max(1, config.biomeTerrainShadingSupersample()) : 1;
+            if (supersample > 1
+                    && (long) fw * fh * supersample * supersample > MAX_SUPERSAMPLED_CELLS) {
+                supersample = 1;
             }
-            // Write the returned buffer back: render() only reuses the caller's
-            // array when it is large enough, otherwise it allocates a fresh
-            // one, so the field must track the array actually in use.
-            hillshadeBuffer = hillshadeRenderer.render(heightFieldBuffer, fw, fh, (float) quartExpand, hillshadeBuffer);
-            shadeBuffer = hillshadeBuffer;
+            if (supersample > 1) {
+                shadeBuffer = renderSupersampledShade(supersample, fw, fh, quartExpand);
+            } else if (qualityFactor <= 1) {
+                final int size = fw * fh;
+                if (hillshadeBuffer == null || hillshadeBuffer.length < size) {
+                    hillshadeBuffer = new byte[size];
+                }
+                // Write the returned buffer back: render() only reuses the
+                // caller's array when it is large enough, otherwise it allocates
+                // a fresh one, so the field must track the array actually in use.
+                hillshadeBuffer = hillshadeRenderer.render(heightFieldBuffer, fw, fh,
+                        (float) quartExpand, hillshadeBuffer);
+                shadeBuffer = hillshadeBuffer;
+            } else {
+                shadeBuffer = renderCoarseShade(qualityFactor, fw, fh, quartExpand);
+            }
         }
 
         if (shadeBuffer != null) {
@@ -932,13 +1003,20 @@ class PreviewRenderEngine {
                     int idx = fy * fw + fx;
                     int baseColor = heightFieldColors[idx];
                     if (baseColor == 0x00000000) continue;
+                    // Biome shading: the sentinel means neither the estimate
+                    // nor the exact scan has reached this cell; keep the flat
+                    // biome colour instead of shading against a missing
+                    // neighbour.
+                    if (biomeShading && heightFieldBuffer[idx] == Short.MIN_VALUE) continue;
                     int shade = shadeBuffer[idx] & 0xFF;
-                    heightFieldColors[idx] = HillshadeRenderer.applyShade(baseColor, (byte) shade);
+                    heightFieldColors[idx] = biomeShading
+                            ? HillshadeRenderer.applyShade(baseColor, (byte) shade, hillshadeRenderer.neutralShade())
+                            : HillshadeRenderer.applyShade(baseColor, (byte) shade);
                 }
             }
         }
 
-        if (config.enableContours) {
+        if (heightmapMode && config.enableContours) {
             // Cached like hillshadeRenderer above: rebuild only when the
             // contour config changes instead of allocating a new renderer
             // (and re-deriving its intervals/alphas) on every heavy render.
@@ -989,6 +1067,153 @@ class PreviewRenderEngine {
                 }
             }
         }
+    }
+
+    /**
+     * Renders the biome-view hillshade on a grid {@code factor} times coarser
+     * than the height field, then expands the shade values back to the field
+     * resolution.  The biome colours themselves are untouched: only the relief
+     * detail is sampled less often, which is what the quality tier trades for
+     * a quadratic drop in shading cost.
+     *
+     * <p>A coarse cell takes the first sampled height inside its block.  A
+     * block whose samples are all the no-data sentinel stays sentinel, so the
+     * unsampled frontier still shades flat.</p>
+     */
+    private byte[] renderCoarseShade(int factor, int fw, int fh, int quartExpand) {
+        final int sw = (fw + factor - 1) / factor;
+        final int sh = (fh + factor - 1) / factor;
+        final int coarseSize = sw * sh;
+        if (shadingHeightBuffer == null || shadingHeightBuffer.length < coarseSize) {
+            shadingHeightBuffer = new short[coarseSize];
+        }
+        for (int by = 0; by < sh; by++) {
+            final int y0 = by * factor;
+            final int y1 = Math.min(fh, y0 + factor);
+            for (int bx = 0; bx < sw; bx++) {
+                final int x0 = bx * factor;
+                final int x1 = Math.min(fw, x0 + factor);
+                short pick = Short.MIN_VALUE;
+                search:
+                for (int y = y0; y < y1; y++) {
+                    final int row = y * fw;
+                    for (int x = x0; x < x1; x++) {
+                        final short h = heightFieldBuffer[row + x];
+                        if (h != Short.MIN_VALUE) {
+                            pick = h;
+                            break search;
+                        }
+                    }
+                }
+                shadingHeightBuffer[by * sw + bx] = pick;
+            }
+        }
+
+        if (shadingShadeBuffer == null || shadingShadeBuffer.length < coarseSize) {
+            shadingShadeBuffer = new byte[coarseSize];
+        }
+        // The coarse sample spacing is factor times the full-resolution one,
+        // so the gradient uses the matching block scale and a slope keeps the
+        // same brightness.
+        shadingShadeBuffer = hillshadeRenderer.render(shadingHeightBuffer, sw, sh,
+                (float) quartExpand * factor, shadingShadeBuffer);
+        final byte[] coarseShade = shadingShadeBuffer;
+
+        final int fullSize = fw * fh;
+        if (shadingUpscaleBuffer == null || shadingUpscaleBuffer.length < fullSize) {
+            shadingUpscaleBuffer = new byte[fullSize];
+        }
+        for (int fy = 0; fy < fh; fy++) {
+            final int coarseRow = (fy / factor) * sw;
+            final int row = fy * fw;
+            for (int fx = 0; fx < fw; fx++) {
+                shadingUpscaleBuffer[row + fx] = coarseShade[coarseRow + fx / factor];
+            }
+        }
+        return shadingUpscaleBuffer;
+    }
+
+    /**
+     * Renders the biome-view hillshade on a grid {@code factor} times denser
+     * than the height field (bilinear upsampling of the heights), then
+     * averages the shade back to the field resolution.  This removes the
+     * blocky relief at zoom levels where one sampled quart spans several
+     * pixels, at the cost of a factor-squared larger shading pass.  A cell
+     * touching the no-data sentinel copies its nearest valid sample, so the
+     * unsampled frontier still shades flat instead of as a cliff.
+     */
+    private byte[] renderSupersampledShade(int factor, int fw, int fh, int quartExpand) {
+        final int uw = fw * factor;
+        final int uh = fh * factor;
+        final int upSize = uw * uh;
+        if (shadingHeightBuffer == null || shadingHeightBuffer.length < upSize) {
+            shadingHeightBuffer = new short[upSize];
+        }
+        for (int oy = 0; oy < uh; oy++) {
+            final int y0 = oy / factor;
+            final int y1 = Math.min(y0 + 1, fh - 1);
+            final float ty = (oy % factor) / (float) factor;
+            final int row0 = y0 * fw;
+            final int row1 = y1 * fw;
+            final int outRow = oy * uw;
+            for (int ox = 0; ox < uw; ox++) {
+                final int x0 = ox / factor;
+                final int x1 = Math.min(x0 + 1, fw - 1);
+                final float tx = (ox % factor) / (float) factor;
+                final short h00 = heightFieldBuffer[row0 + x0];
+                final short h01 = heightFieldBuffer[row0 + x1];
+                final short h10 = heightFieldBuffer[row1 + x0];
+                final short h11 = heightFieldBuffer[row1 + x1];
+                final short value;
+                if ((h00 | h01 | h10 | h11) < 0) {
+                    // No-data sentinel: take the nearest valid sample instead
+                    // of interpolating the sentinel as a deep cliff.
+                    if (h00 >= 0) {
+                        value = h00;
+                    } else if (h01 >= 0) {
+                        value = h01;
+                    } else if (h10 >= 0) {
+                        value = h10;
+                    } else {
+                        value = h11;
+                    }
+                } else {
+                    final float top = h00 + (h01 - h00) * tx;
+                    final float bottom = h10 + (h11 - h10) * tx;
+                    value = (short) Math.round(top + (bottom - top) * ty);
+                }
+                shadingHeightBuffer[outRow + ox] = value;
+            }
+        }
+
+        if (shadingShadeBuffer == null || shadingShadeBuffer.length < upSize) {
+            shadingShadeBuffer = new byte[upSize];
+        }
+        shadingShadeBuffer = hillshadeRenderer.render(shadingHeightBuffer, uw, uh,
+                (float) quartExpand / factor, shadingShadeBuffer);
+        final byte[] upShade = shadingShadeBuffer;
+
+        final int fullSize = fw * fh;
+        if (shadingUpscaleBuffer == null || shadingUpscaleBuffer.length < fullSize) {
+            shadingUpscaleBuffer = new byte[fullSize];
+        }
+        final int area = factor * factor;
+        for (int fy = 0; fy < fh; fy++) {
+            final int outRow = fy * fw;
+            final int upRowBase = fy * factor * uw;
+            for (int fx = 0; fx < fw; fx++) {
+                int sum = 0;
+                final int upColBase = fx * factor;
+                for (int j = 0; j < factor; j++) {
+                    final int row = upRowBase + j * uw + upColBase;
+                    for (int i = 0; i < factor; i++) {
+                        sum += upShade[row + i] & 0xFF;
+                    }
+                }
+                shadingUpscaleBuffer[outRow + fx] = (byte) ((sum + area / 2) / area);
+            }
+        }
+        return shadingUpscaleBuffer;
     }
 
     // === Overlays ===
