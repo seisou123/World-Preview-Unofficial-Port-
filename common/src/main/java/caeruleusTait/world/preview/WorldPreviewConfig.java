@@ -61,6 +61,15 @@ public class WorldPreviewConfig {
     public int heightmapMinY = 32;
     public int heightmapMaxY = 255;
     public boolean onlySampleInVisualRange = true;
+    /**
+     * Reuse the dummy preview runtime (temp world, pack repository, resource
+     * manager and loaded server resources) when the datapack set, pack
+     * selection and feature flags are unchanged.  This skips the server
+     * resource reload on every setup after the first, which is the slow part
+     * of opening the map.  Turn off if a mod keeps state in the reload result
+     * that must be rebuilt for each preview.
+     */
+    public boolean cachePreviewRuntime = true;
     public boolean cacheInGame = true;
     public boolean cacheInNew = false;
     public boolean enableCompression = true;
@@ -140,6 +149,7 @@ public class WorldPreviewConfig {
         backgroundSampleVertChunk = source.backgroundSampleVertChunk;
         sampleStructures = source.sampleStructures;
         sampleHeightmap = source.sampleHeightmap;
+        cachePreviewRuntime = source.cachePreviewRuntime;
         sampleIntersections = source.sampleIntersections;
         storeNoiseSamples = source.storeNoiseSamples;
         usePerNoiseTypeGradients = source.usePerNoiseTypeGradients;

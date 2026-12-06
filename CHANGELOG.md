@@ -1,43 +1,61 @@
 ## 1.5.7
 
+### Features
+
+- Opening the preview no longer freezes the game on a black frame while the runtime is built: datapack copying, the resource reload and dummy-server creation run on a background executor
+- The loading overlay reports the current setup stage and the elapsed time, and logs the per-stage durations when setup ends
+- The heightmap view and the noise-view terrain overlay are prefilled with relief while the exact scan runs, then replaced column by column. New setting: _Prefill surface estimate_, on by default. Available on 1.21.11 and the 26.x line; not offered on 1.20.1/1.21.1
+- The surface estimate can also fill the biome view, giving the hover, measure and coordinate readouts a height when no height layer is sampled (_Surface estimate on the biome view_, off by default; requires _Prefill surface estimate_). The readings stay approximate because nothing replaces the estimate. Available on 1.21.11 and the 26.x line
+- The biome view can be shaded with the heightmap view's hillshade (_Terrain shading on the biome view_, off by default), using the same azimuth, altitude, ambient and exaggeration settings. Without a sampled height layer it uses the surface estimate. Available on 1.21.11 and the 26.x line
+- The biome-view shading has a _Shading quality_ tier: Low, Medium, High (default) and Ultra. Low and Medium sample the relief coarser; Ultra interpolates it to twice the resolution. Biome colours keep their full resolution at every tier
+- Reopening the preview reuses the dummy runtime while the datapack set, pack selection and feature flags are unchanged (_Reuse runtime cache_, on by default). Seed, dimension and view settings are rebuilt per setup
+
 ### Fixes
 
-- Fixed the noise-view terrain overlay not triggering a rebuild when switched on from the settings screen: the setting writes a taller height column per chunk, but it was not part of the setup-input check, so an already-built height layer was reused and the deep columns the overlay tints stayed empty
-- Fixed sampling-settings changes leaving permanent holes in an existing preview: widening the height range, enabling noise storage, switching the visual-range limit or changing the colour map now forces a rebuild, because the storage probe skips every chunk that already carries a completion bit and would never back-fill it
-- Fixed the hover panel reporting a structure from the previous world after a reload: the per-frame structure grid and the resolved tooltip now go with the discarded frame
-- Fixed "locate this structure" failing whenever the cursor was not already resting on a structure icon: the lookup now searches every structure drawn in the last heavy render instead of only the icons under the cursor
-- Fixed a failed work unit being logged twice, once inside the unit and again by its batch
-- Fixed the suspend path on closing the settings screen or switching tabs blocking the render thread while a running work unit drained: the worker pools are now shut down without waiting, and the wait moved to the teardown that actually closes the worldgen context (where it is normally already zero)
-- Fixed hover reads allocating a storage section just to read "not sampled" out of it, which also inflated the sampled-area statistics
-- Fixed the preview level's storage access never being closed when it owned a level storage access
-- Fixed the on-disk preview cache being effectively unusable across sessions: the world identity embedded the datapack configuration through its default `Object.toString()`, so the identity changed on every game start and the cache was never matched
-- Fixed the write count recorded at save time being read after serialization started, so writes that landed during a save could be marked as already saved and lost on close
+- Fixed a superseded preview setup clearing the loading progress of the newer setup that replaced it
+- Fixed a fast drag ending over unloaded terrain dropping the coarse samples and re-sampling the whole viewport at full density; the release now continues the staged fill from the quarter lattice
+- Fixed _Reuse runtime cache_ and _Prefill surface estimate_ being reset whenever the settings screen applied its pending copy
+- Fixed the cached runtime closing the running server's resource manager and level storage when its sampler was torn down; the preview now only closes what it owns
+- Fixed enabling the noise-view terrain overlay not rebuilding the height layer, so the deep columns it tints stayed empty
+- Fixed changes to the height range, noise storage, visual-range limit or colour map leaving permanent holes in an existing preview; they now force a rebuild
+- Fixed the hover panel reporting a structure from the previous world after a reload
+- Fixed "locate this structure" failing unless the cursor was already over a structure icon
+- Fixed a failed work unit being logged twice
+- Fixed closing the settings screen or switching tabs blocking the render thread while a running work unit drained
+- Fixed hover reads allocating a storage section just to read "not sampled", which also inflated the sampled-area statistics
+- Fixed the preview level's storage access never being closed when it owned one
+- Fixed the on-disk preview cache never matching across sessions because the world identity changed on every game start
+- Fixed writes landing during a save being marked as already saved and lost on close
+- Fixed the create-world preview missing biomes added by Lithostitched biome injectors such as Regions Unexplored; the preview now replays the biome-injection pass for each seed. Worldgen modifiers and surface rules still do not apply
 
 ### Improvements
 
-- The statistics overlay's second line now reports how many chunk columns of the active layer have completed sampling, instead of counting sections the renderer pre-allocated; the number keeps moving while the map fills in and is re-scanned at most four times a second
-- The first viewport is filled in nested stages — one biome point per chunk, then four, then the configured density — where each stage only samples the lattice points the previous one left out, so the whole chain costs one full-resolution pass while producing intermediate images on the way; the start level adapts to the viewport size (a zoomed-in view starts at the sharper level) and cached openings skip the fill entirely
-- Loading only repaints the map sections whose sampled values changed since the last pass, instead of re-rasterizing every visible texel for every completed batch
-- Closing the preview no longer serializes the disk cache on the render thread behind a "Saving preview" screen; the zip is written by a background thread
+- The statistics overlay's second line reports how many chunk columns of the active layer have completed sampling instead of counting pre-allocated sections, and is re-scanned at most four times a second
+- The first viewport is filled in three nested stages (one biome point per chunk, four, then the configured density), each sampling only the points the previous stage left out. The start level adapts to the viewport size, and cached openings skip the fill
+- Loading only repaints sections whose sampled values changed since the last pass
+- Closing the preview writes the disk cache on a background thread instead of behind a "Saving preview" screen
 - The structure hover panel reports the structure's bounding-box size in blocks next to its name and centre
-- Structures are named through one shared helper across the sidebar, the hover panel and the analysis screen, so the same structure can no longer appear under three different labels
-- The analysis screen's region is remembered after it closes, so a terrain export opened later — from the settings page as well as from the analysis screen — starts from the area that was last analysed
-- A background seed search that finishes while the preview is open now announces the found seed on the map instead of only inside the search screen, which is closed by then
-- The seed search screen's status line is built from translated components, so a language switch applies without reopening the screen, and a failed search reports its attempt count
-- List rows and structure icons now show the tooltips they always declared (biome source, structure namespace), and an item-icon structure's hit box matches the 16×16 pixels it is drawn at
-- The sampling-settings page keeps its controls in sync with the config after a rebuild or a reset, and the structure button in the collapsed rail is disabled when structure sampling is off; the heightmap view also unlocks when the noise-view terrain overlay is on, since the overlay samples height on its own
-- The search-distance slider is capped at the same value the search itself clamps to, instead of offering a range the search would reject
-- The analysis report lists each nearest structure's registry id alongside its display name, so reports stay machine-readable after a language change
+- Structures use one name helper across the sidebar, the hover panel and the analysis screen, so the same structure cannot appear under different labels
+- The analysis screen remembers its region, so a terrain export opened later starts from the last analysed area
+- A background seed search that finishes while the preview is open announces the found seed on the map
+- The seed search status line is built from translated components, so a language switch applies without reopening the screen, and a failed search reports its attempt count
+- List rows and structure icons now show their declared tooltips, and an item-icon structure's hit box matches its 16x16 icon
+- The sampling-settings page keeps its controls in sync with the config after a rebuild or reset; the structure button in the collapsed rail is disabled when structure sampling is off, and the heightmap view unlocks when the noise-view terrain overlay is on
+- The search-distance slider is capped at the value the search itself clamps to
+- The analysis report lists each nearest structure's registry id alongside its display name
 
 ### Internal
 
-- The work-unit failure record now lives only in the batch, which knows whether a failure is the first in its batch; the unit itself no longer logs
-- Added a shared statistics-overlay coverage cache with the same cooldown as the minimap rescan, and reset it whenever the render context changes
+- Added a single-entry `PreviewRuntimeCache` keyed by a SHA-256 of the datapack file listing, pack selection, feature flags and registry key set. It owns the temp world, level storage, pack repository, resource manager and loaded server resources; `SampleUtils` borrows them, and an evicted entry is torn down after the previous sampler is gone
+- The surface estimate keeps its own per-chunk completion marks, at the sampling lattice level, which the queue probe ignores; a coarser pass is re-estimated by a finer queue and an in-flight estimate is not resubmitted. It is capped to the dimension's noise grid, skips chunks that already hold exact heights, and uses one sample per 16 blocks (was 8). Units are grouped by field region in batches of at most four
+- Biome-view shading shares the heightmap hillshade pass over one colour/height field, shades only cells with a known height and forces a full raster. Medium and Low render the shade on a factor-2/4 grid and expand it; Ultra renders on a bilinearly supersampled 2x field, falling back to the full field on very large viewports. On the biome view the estimate keeps the height layer's queue rank, ahead of structures
+- The work-unit failure record lives only in the batch, which knows whether a failure is the first in its batch
+- Added a shared statistics-overlay coverage cache with the same cooldown as the minimap rescan, reset whenever the render context changes
 - Removed the unused `ConfigSlider` widget and two leftover export-image component constants
 - Dropped the client-start timestamp that was never read, along with the statistics toggle's claim to show elapsed time
 - Extended the analysis-report exporter tests to cover the structure id table and its omission when absent
-- Sampled sections carry a write version that the renderer uses to skip unchanged sections, and cache writes run on a single low-priority daemon thread
-- Section completion tracks three nested lattice levels (single, quarter, full) with separate sweep semantics for a finished versus an abandoned staged fill; refinement units fall back to the plain sampler when a chunk missed the previous stage
+- Sampled sections carry a write version that the renderer uses to skip unchanged sections; cache writes run on a single low-priority daemon thread
+- Section completion tracks three nested lattice levels (single, quarter, full), with separate sweep semantics for a finished versus an abandoned staged fill; refinement units fall back to the plain sampler when a chunk missed the previous stage
 
 ## 1.5.6
 

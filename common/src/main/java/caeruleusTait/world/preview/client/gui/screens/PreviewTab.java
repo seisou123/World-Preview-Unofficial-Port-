@@ -277,7 +277,7 @@ public class PreviewTab implements Tab, AutoCloseable, PreviewContainerDataProvi
             return new PreviewStorage(yMin, yMax);
         }
 
-        // When called from within updateSettings_real() (isUpdating == true),
+        // When called from within the setup (isUpdating == true),
         // do NOT switch screens.  The screen change triggers a nested
         // CreateWorldScreen.init() which corrupts render state and causes
         // the "black screen until drag" bug.

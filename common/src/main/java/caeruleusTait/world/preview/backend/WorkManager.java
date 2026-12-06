@@ -979,6 +979,58 @@ public class WorkManager {
     }
 
     /**
+     * Leaves the drag-tier coarse mode by refining what the drag sampled
+     * instead of discarding it.
+     *
+     * <p>The drag tier samples one quart per chunk (the {@link FillLevel#SINGLE}
+     * lattice).  The plain release path drops those marks, so the next pass
+     * re-samples the whole viewport in one configured-density pass — on a large
+     * area revealed by a fast drag that pass is slow to put anything on screen.
+     * This transition keeps the drag's SINGLE marks as the refinement
+     * prerequisite and moves the tier to the quarter lattice, so the display
+     * can drive the usual staged chain ({@link #advanceInitialFill()} then
+     * {@link #finishInitialFill()}) and show the quarter image first.</p>
+     *
+     * @param startLevel the start level chosen for a hypothetical initial fill
+     *                   of the same viewport; the drag already covered
+     *                   {@link FillLevel#SINGLE}, so a coarser choice is
+     *                   raised to {@link FillLevel#QUARTER}
+     * @return true when the refinement stage was installed; false when no drag
+     *         tier is active or a single target pass is cheap enough (the
+     *         caller then takes the plain release path)
+     */
+    public synchronized boolean enterDragReleaseFill(FillLevel startLevel) {
+        final SamplingTier current = samplingTier;
+        if (current == null || current.finalStage() || current.isRefinement()
+                || current.level() != FillLevel.SINGLE || !config.dragDownsamples) {
+            return false;
+        }
+        final FillLevel target = targetFillLevel();
+        if (startLevel.atLeast(target)) {
+            return false;
+        }
+        // The drag's coarse pass already covers SINGLE: refining straight from
+        // there is one quarter pass cheaper than restarting the chain.
+        final FillLevel level = FillLevel.QUARTER;
+        final boolean finalStage = level.atLeast(target);
+        dragTierEpoch.incrementAndGet();
+        synchronized (currentBatches) {
+            currentBatches.forEach(WorkBatch::cancel);
+        }
+        samplingTier = new SamplingTier(
+                samplerFor(level, true),
+                samplerFor(level, false),
+                FillLevel.SINGLE,
+                level,
+                finalStage,
+                dragTierEpoch.get()
+        );
+        shouldEarlyAbortQueuing = true;
+        resetQueuedRange();
+        return true;
+    }
+
+    /**
      * Advances the staged initial fill to the next lattice level.
      *
      * <p>The new stage samples only the lattice points the previous stage left
