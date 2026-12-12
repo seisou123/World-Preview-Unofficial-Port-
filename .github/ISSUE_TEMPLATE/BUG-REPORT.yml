@@ -58,6 +58,7 @@ body:
       description: Which version of this fork are you using? It is part of the jar file name.
       multiple: false
       options:
+        - "1.5.8"
         - "1.5.7"
         - "1.5.6"
         - "1.5.5"
