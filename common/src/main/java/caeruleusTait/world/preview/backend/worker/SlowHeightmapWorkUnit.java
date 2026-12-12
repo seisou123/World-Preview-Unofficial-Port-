@@ -11,7 +11,6 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.QuartPos;
 import net.minecraft.world.level.ChunkPos;
 
-import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -30,7 +29,7 @@ public class SlowHeightmapWorkUnit extends WorkUnit {
 
     @Override
     protected List<WorkResult> doWork() {
-        WorkResult res = new WorkResult(this, QuartPos.fromBlock(0), primarySection, new ArrayList<>(16), List.of());
+        WorkResult res = new WorkResult(this, QuartPos.fromBlock(0), primarySection, new BlockResultBuffer(16), List.of());
         BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
         for (int[] xz : HeightSampleSpec.blockPositionsInChunk(chunkPos.x, chunkPos.z, sampler.blockStride())) {
             if (isCanceled()) {

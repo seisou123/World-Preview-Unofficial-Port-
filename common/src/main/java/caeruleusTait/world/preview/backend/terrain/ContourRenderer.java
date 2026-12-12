@@ -25,14 +25,9 @@ public final class ContourRenderer {
     private final int majorInterval;
     /** Minor contour interval (block height units), 0 = no minor contours. */
     private final int minorInterval;
-    /** Major contour color (ABGR). */
-    private final int majorColor;
-    /** Minor contour color (ABGR). */
-    private final int minorColor;
-    /** Major contour opacity (0-255). */
-    private final int majorAlpha;
-    /** Minor contour opacity (0-255). */
-    private final int minorAlpha;
+    /** Exact per-channel blend tables, shared by every pixel and render call. */
+    private final int[] majorBlend;
+    private final int[] minorBlend;
 
     /**
      * Create a contour renderer.
@@ -45,10 +40,8 @@ public final class ContourRenderer {
     public ContourRenderer(int majorInterval, boolean drawMinor, int majorColor, int minorColor) {
         this.majorInterval = Math.max(1, majorInterval);
         this.minorInterval = drawMinor ? Math.max(1, majorInterval / 5) : 0;
-        this.majorColor = majorColor;
-        this.minorColor = minorColor;
-        this.majorAlpha = (majorColor >> 24) & 0xFF;
-        this.minorAlpha = (minorColor >> 24) & 0xFF;
+        this.majorBlend = blendTable(majorColor);
+        this.minorBlend = drawMinor ? blendTable(minorColor) : null;
     }
 
     /**
@@ -71,19 +64,16 @@ public final class ContourRenderer {
      */
     public void render(short[] heights, int[] colors, int width, int height) {
         if (minorInterval > 0) {
-            renderContourLevel(heights, colors, width, height, minorInterval, minorColor, minorAlpha);
+            renderContourLevel(heights, colors, width, height, minorInterval, minorBlend);
         }
-        renderContourLevel(heights, colors, width, height, majorInterval, majorColor, majorAlpha);
+        renderContourLevel(heights, colors, width, height, majorInterval, majorBlend);
     }
 
     /**
      * Execute Marching Squares contour drawing for a single interval level.
      */
     private void renderContourLevel(short[] heights, int[] colors, int width, int height,
-                                     int interval, int lineColor, int alpha) {
-        float invAlpha = 1f - alpha / 255f;
-        float alphaF = alpha / 255f;
-
+                                    int interval, int[] blend) {
         for (int y = 0; y < height - 1; y++) {
             for (int x = 0; x < width - 1; x++) {
                 int idx00 = y * width + x;
@@ -122,7 +112,7 @@ public final class ContourRenderer {
                     // Check each pixel for contour drawing
                     // Use bilinear interpolation for contour position, draw on nearest pixel
                     drawContourInCell(colors, width, x, y,
-                            h00, h10, h01, h11, level, lineColor, alphaF, invAlpha, mc);
+                            h00, h10, h01, h11, level, blend, mc);
                 }
             }
         }
@@ -133,119 +123,96 @@ public final class ContourRenderer {
      * Uses bilinear interpolation to precisely compute contour edge crossing positions.
      */
     private void drawContourInCell(int[] colors, int width,
-                                    int x, int y,
-                                    int h00, int h10, int h01, int h11,
-                                    int level, int lineColor,
-                                    float alphaF, float invAlpha, int mc) {
-        // Compute interpolation positions (0-1) on all four edges
-        // top edge: h00 -> h10
-        float tTop = intersectPos(h00, h10, level);
-        // right edge: h10 -> h11
-        float tRight = intersectPos(h10, h11, level);
-        // bottom edge: h01 -> h11
-        float tBottom = intersectPos(h01, h11, level);
-        // left edge: h00 -> h01
-        float tLeft = intersectPos(h00, h01, level);
+                                   int x, int y,
+                                   int h00, int h10, int h01, int h11,
+                                   int level, int[] blend, int mc) {
+        // The interpolated fraction is only used to choose the nearer endpoint.
+        // Compare against the exact midpoint instead of dividing four floats.
+        int tTop = nearestEndpoint(h00, h10, level);
+        int tRight = nearestEndpoint(h10, h11, level);
+        int tBottom = nearestEndpoint(h01, h11, level);
+        int tLeft = nearestEndpoint(h00, h01, level);
 
         // Determine segment endpoints based on Marching Squares case
         // and draw on corresponding pixels
         switch (mc) {
             case 1, 14 -> { // Top-left corner
-                drawEdgePoint(colors, width, x, y, tTop, 0, lineColor, alphaF);
-                drawEdgePoint(colors, width, x, y, tLeft, 1, lineColor, alphaF);
+                drawEdgePoint(colors, width, x, y, tTop, 0, blend);
+                drawEdgePoint(colors, width, x, y, tLeft, 1, blend);
             }
             case 2, 13 -> { // Top-right corner
-                drawEdgePoint(colors, width, x, y, tTop, 0, lineColor, alphaF);
-                drawEdgePoint(colors, width, x + 1, y, tRight, 1, lineColor, alphaF);
+                drawEdgePoint(colors, width, x, y, tTop, 0, blend);
+                drawEdgePoint(colors, width, x + 1, y, tRight, 1, blend);
             }
             case 4, 11 -> { // Bottom-right corner
-                drawEdgePoint(colors, width, x + 1, y, tRight, 1, lineColor, alphaF);
-                drawEdgePoint(colors, width, x, y + 1, tBottom, 0, lineColor, alphaF);
+                drawEdgePoint(colors, width, x + 1, y, tRight, 1, blend);
+                drawEdgePoint(colors, width, x, y + 1, tBottom, 0, blend);
             }
             case 8, 7 -> { // Bottom-left corner
-                drawEdgePoint(colors, width, x, y, tLeft, 1, lineColor, alphaF);
-                drawEdgePoint(colors, width, x, y + 1, tBottom, 0, lineColor, alphaF);
+                drawEdgePoint(colors, width, x, y, tLeft, 1, blend);
+                drawEdgePoint(colors, width, x, y + 1, tBottom, 0, blend);
             }
             case 3, 12 -> { // Horizontal line: crosses the left and right edges
-                drawEdgePoint(colors, width, x, y, tLeft, 1, lineColor, alphaF);
-                drawEdgePoint(colors, width, x + 1, y, tRight, 1, lineColor, alphaF);
+                drawEdgePoint(colors, width, x, y, tLeft, 1, blend);
+                drawEdgePoint(colors, width, x + 1, y, tRight, 1, blend);
             }
             case 6, 9 -> { // Vertical line: crosses the top and bottom edges
-                drawEdgePoint(colors, width, x, y, tTop, 0, lineColor, alphaF);
-                drawEdgePoint(colors, width, x, y + 1, tBottom, 0, lineColor, alphaF);
+                drawEdgePoint(colors, width, x, y, tTop, 0, blend);
+                drawEdgePoint(colors, width, x, y + 1, tBottom, 0, blend);
             }
             case 5 -> { // Saddle: top-left + bottom-right
-                drawEdgePoint(colors, width, x, y, tTop, 0, lineColor, alphaF);
-                drawEdgePoint(colors, width, x, y, tLeft, 1, lineColor, alphaF);
-                drawEdgePoint(colors, width, x + 1, y, tRight, 1, lineColor, alphaF);
-                drawEdgePoint(colors, width, x, y + 1, tBottom, 0, lineColor, alphaF);
+                drawEdgePoint(colors, width, x, y, tTop, 0, blend);
+                drawEdgePoint(colors, width, x, y, tLeft, 1, blend);
+                drawEdgePoint(colors, width, x + 1, y, tRight, 1, blend);
+                drawEdgePoint(colors, width, x, y + 1, tBottom, 0, blend);
             }
             case 10 -> { // Saddle: top-right + bottom-left
-                drawEdgePoint(colors, width, x, y, tTop, 0, lineColor, alphaF);
-                drawEdgePoint(colors, width, x + 1, y, tRight, 1, lineColor, alphaF);
-                drawEdgePoint(colors, width, x, y, tLeft, 1, lineColor, alphaF);
-                drawEdgePoint(colors, width, x, y + 1, tBottom, 0, lineColor, alphaF);
+                drawEdgePoint(colors, width, x, y, tTop, 0, blend);
+                drawEdgePoint(colors, width, x + 1, y, tRight, 1, blend);
+                drawEdgePoint(colors, width, x, y, tLeft, 1, blend);
+                drawEdgePoint(colors, width, x, y + 1, tBottom, 0, blend);
             }
         }
     }
 
     /**
-     * Compute interpolation position of contour on edge h0 -> h1.
-     * Returns 0-1, representing position from h0 side to h1 side.
+     * Endpoint of the clamped interpolation: midpoint ties (also flat edges)
+     * choose endpoint 1, including descending edges. Unsigned short heights
+     * keep the doubled level and the sum safely within int range.
      */
-    private static float intersectPos(int h0, int h1, int level) {
-        if (h0 == h1) return 0.5f;
-        // Clamp: an edge that does not actually cross the level would yield a
-        // t outside [0,1], placing the point on the wrong pixel.
-        float t = (float) (level - h0) / (float) (h1 - h0);
-        if (t < 0f) return 0f;
-        if (t > 1f) return 1f;
-        return t;
+    private static int nearestEndpoint(int h0, int h1, int level) {
+        int twiceLevel = level * 2;
+        int sum = h0 + h1;
+        return (h1 > h0 && twiceLevel < sum) || (h1 < h0 && twiceLevel > sum) ? 0 : 1;
     }
 
-    /**
-     * Draw contour pixel at interpolated edge position.
-     * Alpha-blend contour color onto the nearest pixel.
-     *
-     * @param colors Color buffer
-     * @param width  Field width
-     * @param baseX  Cell top-left X
-     * @param baseY  Cell top-left Y
-     * @param t      Interpolation position (0-1)
-     * @param edge   0=horizontal edge (along X), 1=vertical edge (along Y)
-     */
-    private void drawEdgePoint(int[] colors, int width, int baseX, int baseY, float t, int edge,
-                               int lineColor, float alphaF) {
-        int px, py;
-        if (edge == 0) {
-            px = baseX + (t < 0.5f ? 0 : 1);
-            py = baseY;
-        } else {
-            px = baseX;
-            py = baseY + (t < 0.5f ? 0 : 1);
+    /** Build the exact float-and-truncate blend once for each input channel. */
+    private static int[] blendTable(int lineColor) {
+        int[] table = new int[3 * 256];
+        float alpha = (lineColor >>> 24) / 255f;
+        float inverse = 1f - alpha;
+        for (int channel = 0; channel < 3; channel++) {
+            int shift = channel * 8;
+            int line = (lineColor >>> shift) & 255;
+            for (int base = 0; base < 256; base++) {
+                table[channel * 256 + base] = ((int) (base * inverse + line * alpha)) << shift;
+            }
         }
+        return table;
+    }
 
+    /** Blend each edge hit separately: two edges may land on the same pixel. */
+    private static void drawEdgePoint(int[] colors, int width, int baseX, int baseY, int endpoint, int edge,
+                                      int[] blend) {
+        int px = baseX + (edge == 0 ? endpoint : 0);
+        int py = baseY + (edge == 1 ? endpoint : 0);
         if (px < 0 || py < 0 || px >= width || py >= colors.length / width) return;
-
         int idx = py * width + px;
         if (idx < 0 || idx >= colors.length) return;
-
-        // Alpha blend
         int base = colors[idx];
-        int a = (base >> 24) & 0xFF;
-        int b = (base >> 16) & 0xFF;
-        int g = (base >> 8) & 0xFF;
-        int r = base & 0xFF;
-
-        int lb = (lineColor >> 16) & 0xFF;
-        int lg = (lineColor >> 8) & 0xFF;
-        int lr = lineColor & 0xFF;
-
-        float invAlpha = 1f - alphaF;
-        r = (int) (r * invAlpha + lr * alphaF);
-        g = (int) (g * invAlpha + lg * alphaF);
-        b = (int) (b * invAlpha + lb * alphaF);
-
-        colors[idx] = (a << 24) | (b << 16) | (g << 8) | r;
+        colors[idx] = (base & 0xFF000000)
+                | blend[base & 255]
+                | blend[256 + ((base >>> 8) & 255)]
+                | blend[512 + ((base >>> 16) & 255)];
     }
 }

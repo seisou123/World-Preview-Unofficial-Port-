@@ -86,7 +86,7 @@ public class IntersectionWorkUnit extends WorkUnit {
                             this,
                             QuartPos.fromBlock(y),
                             y == this.y ? primarySection : storage.section4(chunkPos, y, flags()),
-                            new ArrayList<>(numChunks * numChunks * 4 * 4),
+                            new BlockResultBuffer(numChunks * numChunks * 4 * 4),
                             List.of()
                     )
             );
@@ -97,7 +97,7 @@ public class IntersectionWorkUnit extends WorkUnit {
         try {
             // Iterate over cell X Z Y
             for(int cellX = 0; cellX < cellCountXZ && !isCanceled(); cellX += cellStrideXZ) {
-                noiseChunk.advanceCellX(cellX);
+                HeightmapWorkUnit.advanceCellX(noiseChunk, cellX, cellStrideXZ);
 
                 for(int cellZ = 0; cellZ < cellCountXZ && !isCanceled(); cellZ += cellStrideXZ) {
 

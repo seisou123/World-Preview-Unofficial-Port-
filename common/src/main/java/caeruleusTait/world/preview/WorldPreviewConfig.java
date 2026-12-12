@@ -71,7 +71,8 @@ public class WorldPreviewConfig {
      * cell height and can be off by tens of blocks at cliffs.  Every column is
      * overwritten by the exact scan; this only changes what an intermediate
      * frame looks like.  Has no effect unless a height layer is wanted
-     * ({@code sampleHeightmap} or {@code noiseTerrainOverlay}), the
+     * ({@code sampleHeightmap}, {@code noiseTerrainOverlay} or the terrain
+     * palette), the
      * biome-view estimate is on ({@link #surfaceEstimateBiomeView}), or
      * biome terrain shading is on ({@link #biomeTerrainShading}).</p>
      */
@@ -107,15 +108,29 @@ public class WorldPreviewConfig {
      */
     public boolean biomeTerrainShading = false;
     /**
-     * Relief detail for {@link #biomeTerrainShading}: {@code 0} samples every
-     * fourth height cell for the sun shading, {@code 1} every second,
-     * {@code 2} the full sampled height field, and {@code 3} a bilinearly
-     * supersampled field at twice that resolution.  Biome colours keep their
-     * full resolution at every tier; only the relief detail changes, which
-     * cuts the shading cost quadratically on the lower tiers and multiplies
-     * it by four on the top one.
+     * Relief detail for {@link #biomeTerrainShading}: {@code 1} samples every
+     * second height cell for the sun shading, {@code 2} the full sampled
+     * height field, and {@code 3} one shading sample per texture pixel with
+     * the raw (wide) light range.  Biome colours keep their full resolution
+     * at every tier; only the relief detail changes, which cuts the shading
+     * cost quadratically on the lower tier and multiplies it on the top one.
+     * Values below 1 are migrated to 1: the old 0 (fourth-cell) tier is gone.
      */
     public int biomeTerrainShadingQuality = 2;
+    /**
+     * Opt-in: replace the biome colours with a height-based terrain palette
+     * (water depth, sand, grass, rock, snow) and a per-pixel dither, so the
+     * biome view reads as a terrain map.  Independent of
+     * {@link #biomeTerrainShading} (either switch enables the terrain mode);
+     * the shading-quality tier controls only the relief resolution.
+     *
+     * <p>The palette paints absolute elevation, so it samples the exact height
+     * layer rather than the surface estimate: that estimate is a lower bound
+     * and would put most lowland below sea level, which renders forests as
+     * water.  Off by default because it stops the map from showing biome
+     * colours.</p>
+     */
+    public boolean biomeTerrainPalette = false;
     /**
      * Reuse the dummy preview runtime (temp world, pack repository, resource
      * manager and loaded server resources) when the datapack set, pack
@@ -208,6 +223,7 @@ public class WorldPreviewConfig {
         surfaceEstimateBiomeView = source.surfaceEstimateBiomeView;
         biomeTerrainShading = source.biomeTerrainShading;
         biomeTerrainShadingQuality = source.biomeTerrainShadingQuality;
+        biomeTerrainPalette = source.biomeTerrainPalette;
         cachePreviewRuntime = source.cachePreviewRuntime;
         sampleIntersections = source.sampleIntersections;
         storeNoiseSamples = source.storeNoiseSamples;
@@ -242,22 +258,19 @@ public class WorldPreviewConfig {
 
     /**
      * Grid downsample factor for the biome-view relief shading: 1 = the full
-     * sampled height field, 2 = every second sample, 4 = every fourth sample.
+     * sampled height field, 2 = every second sample.
      */
     public int biomeTerrainShadingGridFactor() {
-        return switch (biomeTerrainShadingQuality) {
-            case 0 -> 4;
-            case 1 -> 2;
-            default -> 1;
-        };
+        return biomeTerrainShadingQuality <= 1 ? 2 : 1;
     }
 
     /**
-     * Supersample factor for the biome-view relief shading: the top tier
-     * interpolates the height field to twice its resolution before shading.
+     * Supersample factor for the biome-view relief shading. The top tier
+     * shades one sample per texture pixel, i.e. exactly the number of texels
+     * one height cell covers; High and below use the field as-is.
      */
-    public int biomeTerrainShadingSupersample() {
-        return biomeTerrainShadingQuality >= 3 ? 2 : 1;
+    public int biomeTerrainShadingSupersample(int quartExpand) {
+        return biomeTerrainShadingQuality >= 3 ? Math.max(1, quartExpand) : 1;
     }
 
     public WorldPreviewConfig normalized() {
@@ -272,7 +285,7 @@ public class WorldPreviewConfig {
         normalized.hillshadeAltitude = Math.max(0f, Math.min(90f, normalized.hillshadeAltitude));
         normalized.hillshadeAmbient = Math.max(0f, Math.min(1f, normalized.hillshadeAmbient));
         normalized.hillshadeExaggeration = Math.max(0.1f, Math.min(5f, normalized.hillshadeExaggeration));
-        normalized.biomeTerrainShadingQuality = Math.max(0, Math.min(3, normalized.biomeTerrainShadingQuality));
+        normalized.biomeTerrainShadingQuality = Math.max(1, Math.min(3, normalized.biomeTerrainShadingQuality));
         normalized.contourInterval = Math.max(1, Math.min(64, normalized.contourInterval));
         if (normalized.heightmapMinY > normalized.heightmapMaxY) {
             int min = normalized.heightmapMinY;

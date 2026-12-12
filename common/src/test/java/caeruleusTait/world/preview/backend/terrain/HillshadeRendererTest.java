@@ -114,7 +114,6 @@ class HillshadeRendererTest {
                         + northFacing + ") vs south-facing (" + southFacing + ")");
     }
 
-
     @Test
     void neutralShadeLeavesColorUnchanged() {
         HillshadeRenderer renderer = new HillshadeRenderer();
@@ -123,6 +122,7 @@ class HillshadeRendererTest {
                 color, (byte) renderer.neutralShade(), renderer.neutralShade()),
                 "flat terrain must keep the biome colour unchanged");
     }
+
     @Test
     void noDataSentinelLeavesTheNeighbourhoodFlat() {
         HillshadeRenderer renderer = new HillshadeRenderer();
@@ -141,5 +141,45 @@ class HillshadeRendererTest {
                                 + (shade[idx] & 0xFF) + " vs " + flatShade);
             }
         }
+    }
+
+    @Test
+    void wideRangeRendererWidensLitShadowSpread() {
+        HillshadeRenderer mapped = new HillshadeRenderer(315f, 45f, 0.3f, 1.0f, 0.5f);
+        HillshadeRenderer wide = new HillshadeRenderer(315f, 45f, 0.3f, 1.0f, 0.5f, false);
+        int mappedNorth = shadeAtCenter(mapped, rampRisingSouth(128));
+        int mappedSouth = shadeAtCenter(mapped, rampRisingNorth(128));
+        int wideNorth = shadeAtCenter(wide, rampRisingSouth(128));
+        int wideSouth = shadeAtCenter(wide, rampRisingNorth(128));
+
+        assertTrue(wideNorth - wideSouth > mappedNorth - mappedSouth,
+                "removing the Reinhard curve must widen the lit/shadow spread: wide "
+                        + wideNorth + "-" + wideSouth + " vs mapped "
+                        + mappedNorth + "-" + mappedSouth);
+    }
+
+    @Test
+    void symmetricShadeMovesLitColourTowardWhiteAndDarkensShadow() {
+        HillshadeRenderer renderer = new HillshadeRenderer(315f, 45f, 0.3f, 1.0f, 0.5f, false);
+        int neutral = renderer.neutralShade();
+        int base = 0xFF3366CC;
+
+        int lit = HillshadeRenderer.applyShadeSymmetric(base, (byte) 255, neutral);
+        int shadow = HillshadeRenderer.applyShadeSymmetric(base, (byte) (neutral / 2), neutral);
+
+        assertTrue((lit >>> 16 & 0xFF) > (base >>> 16 & 0xFF), "lit red lane must rise");
+        assertTrue((lit >>> 8 & 0xFF) > (base >>> 8 & 0xFF), "lit green lane must rise");
+        assertTrue((lit & 0xFF) > (base & 0xFF), "lit blue lane must rise");
+        assertTrue((shadow >>> 16 & 0xFF) < (base >>> 16 & 0xFF), "shadow must darken");
+        assertTrue((shadow & 0xFF) < (base & 0xFF), "shadow must darken every lane");
+    }
+
+    @Test
+    void symmetricShadeAtNeutralKeepsColour() {
+        HillshadeRenderer renderer = new HillshadeRenderer(315f, 45f, 0.3f, 1.0f, 0.5f, false);
+        int base = 0xFF3366CC;
+        assertEquals(base, HillshadeRenderer.applyShadeSymmetric(
+                base, (byte) renderer.neutralShade(), renderer.neutralShade()),
+                "flat terrain must keep the biome colour unchanged");
     }
 }

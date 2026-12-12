@@ -5,6 +5,7 @@
   "compatibilityLevel": "JAVA_21",
   "mixins": [
     "ChunkGeneratorStructureStateMixin",
+    "ConfigValueMixin",
     "MinecraftServerAccessor",
     "NoiseBasedAquiferMixin",
     "NoiseBasedChunkGeneratorAccessor",

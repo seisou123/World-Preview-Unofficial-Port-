@@ -30,6 +30,11 @@ public class PreviewSectionQuarter extends PreviewSection {
 
     @Override
     public synchronized void set(int x, int z, short biome) {
+        setUnlocked(x, z, biome);
+    }
+
+    @Override
+    protected void setUnlocked(int x, int z, short biome) {
         data[(x >> QUART_TO_SECTION_SHIFT) * SECTION_SIZE + (z >> QUART_TO_SECTION_SHIFT)] = biome;
     }
 

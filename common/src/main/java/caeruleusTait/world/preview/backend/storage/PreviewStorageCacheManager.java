@@ -194,7 +194,9 @@ public interface PreviewStorageCacheManager {
             try (OutputStream fos = Files.newOutputStream(tmp);
                  BufferedOutputStream bos = new BufferedOutputStream(fos);
                  ZipOutputStream zos = new ZipOutputStream(bos);
-                 DataOutputStream dos = new DataOutputStream(zos)) {
+                 // Buffer the uncompressed payload too: writeBinary emits
+                 // individual shorts, each otherwise entering the deflater.
+                 DataOutputStream dos = new DataOutputStream(new BufferedOutputStream(zos))) {
                 zos.putNextEntry(new ZipEntry(CACHE_ZIP_ENTRY));
                 storage.writeBinary(dos);
                 dos.flush();
@@ -231,8 +233,15 @@ public interface PreviewStorageCacheManager {
             ZipEntry entry;
             while ((entry = zis.getNextEntry()) != null) {
                 if (CACHE_ZIP_ENTRY.equals(entry.getName())) {
-                    try (DataInputStream dis = new DataInputStream(zis)) {
-                        return PreviewStorage.readBinary(dis, yMin, yMax);
+                    // Buffer after inflation as well as before it, so
+                    // readShort does not enter the inflater for every byte.
+                    try (DataInputStream dis = new DataInputStream(new BufferedInputStream(zis))) {
+                        PreviewStorage storage = PreviewStorage.readBinary(dis, yMin, yMax);
+                        // readBinary can stop exactly at the payload's last
+                        // byte. Reach the entry end explicitly to validate its
+                        // CRC, including when the buffer has already read ahead.
+                        zis.closeEntry();
+                        return storage;
                     }
                 }
             }
