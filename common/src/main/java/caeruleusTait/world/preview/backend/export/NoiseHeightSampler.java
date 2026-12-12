@@ -3,10 +3,9 @@
 package caeruleusTait.world.preview.backend.export;
 
 import caeruleusTait.world.preview.backend.stubs.EmptyAquifer;
+import caeruleusTait.world.preview.backend.worker.gpu.GpuHeightScan262;
 import caeruleusTait.world.preview.mixin.NoiseBasedChunkGeneratorAccessor;
 import caeruleusTait.world.preview.mixin.NoiseChunkAccessor;
-import net.minecraft.util.Mth;
-import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.levelgen.Aquifer;
 import net.minecraft.world.level.levelgen.DensityFunctions;
@@ -57,22 +56,8 @@ public final class NoiseHeightSampler implements TerrainMapExporter.BatchHeightP
      */
     private static final int CHUNK_SPAN = 8;
 
-    /**
-     * Blocks of headroom above a group's highest preliminary surface level
-     * before the downward scan starts. The bound is an estimate, so a little
-     * slack keeps most groups from needing the upper-band rescan; anything that
-     * still overshoots is caught by that rescan and produces the same result as
-     * a full-range scan.
-     */
+    // Legacy band-geometry constants, retained only for the package helpers.
     private static final int SURFACE_MARGIN = 32;
-
-    /**
-     * Blocks of look-room below a group's lowest preliminary surface level
-     * for the Y-band clamp. The estimate can run high (deep ocean floors),
-     * so the bottom margin is wider than the top one; a column whose surface
-     * still falls below the band is finished by the full-range fallback pass,
-     * which keeps the result identical to an unclamped scan.
-     */
     private static final int SURFACE_MARGIN_BOTTOM = 64;
 
     /**
@@ -108,6 +93,7 @@ public final class NoiseHeightSampler implements TerrainMapExporter.BatchHeightP
     private final int scanMinY;
     private final int scanMaxY;
     private final Predicate<BlockState> opaque = Heightmap.Types.OCEAN_FLOOR_WG.isOpaque();
+    private final java.util.function.Supplier<GpuHeightScan262> gpuScanner;
 
     private final ThreadLocal<Scratch> scratch = ThreadLocal.withInitial(Scratch::new);
 
@@ -123,6 +109,17 @@ public final class NoiseHeightSampler implements TerrainMapExporter.BatchHeightP
                               ChunkGenerator chunkGenerator,
                               int scanMinY,
                               int scanMaxY) {
+        this(generatorSettings, randomState, chunkGenerator, scanMinY, scanMaxY, () -> null);
+    }
+
+    /** The supplied scanner is owned by the preview context, which also closes it. */
+    public NoiseHeightSampler(NoiseGeneratorSettings generatorSettings,
+                              RandomState randomState,
+                              ChunkGenerator chunkGenerator,
+                              int scanMinY,
+                              int scanMaxY,
+                              java.util.function.Supplier<GpuHeightScan262> gpuScanner) {
+        this.gpuScanner = gpuScanner;
         this.generatorSettings = generatorSettings;
         this.samplingSettings = samplingOnly(generatorSettings);
         this.noiseSettings = generatorSettings.noiseSettings();
@@ -142,7 +139,7 @@ public final class NoiseHeightSampler implements TerrainMapExporter.BatchHeightP
      * is all the heightmap asks -- so both are skipped at the source. The
      * default block and fluid are kept intact; only the two flags change.
      */
-    private static NoiseGeneratorSettings samplingOnly(NoiseGeneratorSettings settings) {
+    static NoiseGeneratorSettings samplingOnly(NoiseGeneratorSettings settings) {
         if (!settings.oreVeinsEnabled() && !settings.aquifersEnabled()) {
             return settings;
         }
@@ -163,33 +160,107 @@ public final class NoiseHeightSampler implements TerrainMapExporter.BatchHeightP
     @Override
     public void fillGrid(int originX, int originZ, int step, int width, int height, int[] out,
                          BooleanSupplier cancelled) throws Exception {
-        final int maxX = originX + (width - 1) * step;
-        final int maxZ = originZ + (height - 1) * step;
-
-        // Process chunk-span groups so the NoiseChunk stays small enough to be
-        // cheap to build, and so a long export keeps checking cancellation
-        // between groups rather than only between tiles.
-        //
-        // Groups are anchored at the grid origin rather than at world chunk
-        // boundaries. World alignment looks tidier but costs: the export origin
-        // is centre minus radius, essentially never a multiple of the group
-        // size, so each tile would straddle 3x3 groups instead of 2x2 and pay a
-        // full NoiseChunk setup for every one of them -- a third of them for a
-        // sliver of columns.
-        final int groupBlocks = CHUNK_SPAN * 16;
-        final int groupsX = (maxX - originX) / groupBlocks + 1;
-        final int groupsZ = (maxZ - originZ) / groupBlocks + 1;
-
-        final Scratch s = scratch.get();
-        for (int gx = 0; gx < groupsX; gx++) {
-            for (int gz = 0; gz < groupsZ; gz++) {
+        validateGrid(originX, originZ, step, width, height, out);
+        checkCancelled(cancelled);
+        if (width == 0 || height == 0) {
+            return;
+        }
+        if (cancelled.getAsBoolean()) {
+            throw new java.util.concurrent.CancellationException("Terrain export cancelled");
+        }
+        if (opaque.test(generatorSettings.defaultBlock())) {
+            final GpuHeightScan262 scanner = gpuScanner.get();
+            if (scanner != null) {
+                final int cellHeight = noiseSettings.getCellHeight();
+                final int gridMinY = Math.floorDiv(noiseSettings.minY(), cellHeight) * cellHeight;
+                final int gridMaxY = gridMinY
+                        + Math.floorDiv(noiseSettings.height(), cellHeight) * cellHeight - 1;
+                final int[] heights = scanner.tryTopSolidHeightGrid(originX, originZ,
+                        width, height, step, Math.max(scanMinY, gridMinY),
+                        Math.min(scanMaxY, gridMaxY), cancelled);
+                if (heights != null) {
+                    System.arraycopy(heights, 0, out, 0, heights.length);
+                    return;
+                }
                 if (cancelled.getAsBoolean()) {
                     throw new java.util.concurrent.CancellationException("Terrain export cancelled");
                 }
-                final int groupMinX = originX + gx * groupBlocks;
-                final int groupMinZ = originZ + gz * groupBlocks;
-                scanGroup(s, groupMinX, groupMinZ, originX, originZ, step, width, height, maxX, maxZ, out);
             }
+        }
+        fillGridCpu(originX, originZ, step, width, height, out, cancelled,
+                this::createNoiseChunk, chunk -> (NoiseChunkAccessor) chunk);
+    }
+
+    /** Only the construction/access boundary is replaceable in headless tests. */
+    @FunctionalInterface
+    interface NoiseChunkFactory {
+        NoiseChunk create(int minBlockX, int minBlockZ, int cellCountXZ);
+    }
+
+    /** The production CPU path, including grouping and the exact cell sweep. */
+    void fillGridCpu(int originX, int originZ, int step, int width, int height, int[] out,
+                     BooleanSupplier cancelled, NoiseChunkFactory chunks,
+                     java.util.function.Function<NoiseChunk, NoiseChunkAccessor> accessors) {
+        validateGrid(originX, originZ, step, width, height, out);
+        checkCancelled(cancelled);
+        java.util.Arrays.fill(out, 0, width * height, UNSAMPLED);
+        if (width == 0 || height == 0) {
+            return;
+        }
+        final int cellHeight = noiseSettings.getCellHeight();
+        final int gridBottomY = Math.floorDiv(noiseSettings.minY(), cellHeight) * cellHeight;
+        final int gridTopY = gridBottomY
+                + Math.floorDiv(noiseSettings.height(), cellHeight) * cellHeight - 1;
+        if (Math.max(scanMinY, gridBottomY) > Math.min(scanMaxY, gridTopY)) {
+            return;
+        }
+        final int maxX = (int) (originX + (long) (width - 1) * step);
+        final int maxZ = (int) (originZ + (long) (height - 1) * step);
+
+        // NoiseChunk floors its first cell in world coordinates. Anchor groups
+        // on that same cell lattice; keep the requested pixel grid unchanged.
+        final int cellWidth = noiseSettings.getCellWidth();
+        final int baseX = Math.floorDiv(originX, cellWidth) * cellWidth;
+        final int baseZ = Math.floorDiv(originZ, cellWidth) * cellWidth;
+        final int groupBlocks = CHUNK_SPAN * 16;
+        final int groupsX = (int) (((long) maxX - baseX) / groupBlocks + 1);
+        final int groupsZ = (int) (((long) maxZ - baseZ) / groupBlocks + 1);
+        final Scratch s = scratch.get();
+        for (int gx = 0; gx < groupsX; gx++) {
+            for (int gz = 0; gz < groupsZ; gz++) {
+                checkCancelled(cancelled);
+                final int groupMinX = (int) (baseX + (long) gx * groupBlocks);
+                final int groupMinZ = (int) (baseZ + (long) gz * groupBlocks);
+                scanGroup(s, groupMinX, groupMinZ, originX, originZ, step, width,
+                        maxX, maxZ, out, cancelled, chunks, accessors);
+            }
+        }
+    }
+
+    private static void validateGrid(int originX, int originZ, int step,
+                                     int width, int height, int[] out) {
+        if (width < 0 || height < 0 || step <= 0) {
+            throw new IllegalArgumentException("Grid width/height must be nonnegative and step must be positive");
+        }
+        final long count = (long) width * height;
+        if (out == null || count > out.length) {
+            throw new IllegalArgumentException("Output array is too short for the grid");
+        }
+        if (width == 0 || height == 0) {
+            return;
+        }
+        final long spanX = (long) (width - 1) * step;
+        final long spanZ = (long) (height - 1) * step;
+        if (spanX > Integer.MAX_VALUE || spanZ > Integer.MAX_VALUE
+                || (long) originX + spanX > Integer.MAX_VALUE
+                || (long) originZ + spanZ > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("Grid coordinate span exceeds the supported integer range");
+        }
+    }
+
+    private static void checkCancelled(BooleanSupplier cancelled) {
+        if (cancelled.getAsBoolean()) {
+            throw new java.util.concurrent.CancellationException("Terrain export cancelled");
         }
     }
 
@@ -210,197 +281,78 @@ public final class NoiseHeightSampler implements TerrainMapExporter.BatchHeightP
     private void scanGroup(Scratch s,
                            int groupMinX, int groupMinZ,
                            int originX, int originZ,
-                           int step, int width, int height, int maxX, int maxZ,
-                           int[] out) {
+                           int step, int width, int maxX, int maxZ, int[] out,
+                           BooleanSupplier cancelled, NoiseChunkFactory chunks,
+                           java.util.function.Function<NoiseChunk, NoiseChunkAccessor> accessors) {
         final int cellWidth = noiseSettings.getCellWidth();
         final int cellHeight = noiseSettings.getCellHeight();
-
-        // Effective block-Y range, clamped to the noise grid the same way the
-        // preview's heightmap unit does, and aligned to whole cells so
-        // selectCellYZ stays in range.
-        final int gridCellStart = Mth.floorDiv(noiseSettings.minY(), cellHeight);
-        final int gridCellCount = Mth.floorDiv(noiseSettings.height(), cellHeight);
-        final int gridBottomY = gridCellStart * cellHeight;
-        final int gridTopY = (gridCellStart + gridCellCount) * cellHeight - 1;
-        final int effMinY = Math.max(scanMinY, gridBottomY);
-        final int effMaxY = Math.min(scanMaxY, gridTopY);
+        final int gridCellStart = Math.floorDiv(noiseSettings.minY(), cellHeight);
+        final int gridCellCount = Math.floorDiv(noiseSettings.height(), cellHeight);
+        final int effMinY = Math.max(scanMinY, gridCellStart * cellHeight);
+        final int effMaxY = Math.min(scanMaxY, (gridCellStart + gridCellCount) * cellHeight - 1);
         if (effMinY > effMaxY) {
             return;
         }
-        final int cellStart = Mth.floorDiv(effMinY, cellHeight);
-        final int cellEnd = Mth.floorDiv(effMaxY, cellHeight);
+        final int cellStart = Math.floorDiv(effMinY, cellHeight);
+        final int cellEnd = Math.floorDiv(effMaxY, cellHeight);
         final int cellCountY = cellEnd - cellStart + 1;
         final int cellOffsetY = cellStart - gridCellStart;
-        if (cellCountY <= 0) {
-            return;
-        }
 
-        // Group extent, clipped to the requested grid. The last group of a tile
-        // is usually narrower than the full span, and constructing a NoiseChunk
-        // large enough for the whole span when only a sliver of it holds columns
-        // means paying the interpolator setup for blocks nobody reads.
-        final int spanX = Math.min(CHUNK_SPAN * 16, maxX - groupMinX + 1);
-        final int spanZ = Math.min(CHUNK_SPAN * 16, maxZ - groupMinZ + 1);
-        // The noise grid is square, so cover the larger axis.
+        // Include the aligned prefix before the origin as well as the final
+        // requested column. Long arithmetic also handles groups near int edges.
+        final int spanX = (int) Math.min(CHUNK_SPAN * 16L, (long) maxX - groupMinX + 1);
+        final int spanZ = (int) Math.min(CHUNK_SPAN * 16L, (long) maxZ - groupMinZ + 1);
         final int cellCountXZ = (Math.max(spanX, spanZ) + cellWidth - 1) / cellWidth;
-
-        // Block extent of this group, intersected with the requested grid.
-        final int groupMaxX = groupMinX + spanX - 1;
-        final int groupMaxZ = groupMinZ + spanZ - 1;
-        final int fromX = Math.max(originX, groupMinX);
-        final int toX = Math.min(maxX, groupMaxX);
-        final int fromZ = Math.max(originZ, groupMinZ);
-        final int toZ = Math.min(maxZ, groupMaxZ);
-        if (fromX > toX || fromZ > toZ) {
+        final int toX = groupMinX + spanX - 1;
+        final int toZ = groupMinZ + spanZ - 1;
+        // Sparse strides can leave entire groups without a requested column.
+        if (firstColumn(groupMinX, originX, step) > toX
+                || firstColumn(groupMinZ, originZ, step) > toZ) {
             return;
         }
 
-        final NoiseChunk fullChunk = createNoiseChunk(groupMinX, groupMinZ, cellCountXZ);
-        final NoiseChunkAccessor fullAccessor = (NoiseChunkAccessor) fullChunk;
-
-        // The group's highest estimated surface bounds the downward scan for
-        // every column in it, and it depends only on the group rectangle -- not
-        // on which cell is being scanned. Compute it once here: inside the cell
-        // loop it would be recomputed once per cell, i.e. 32x32 times per group
-        // at the default span, each time walking the whole rectangle.
-        // Some presets (noNewCaves is shared by the nether, the caves preset and
-        // floating islands) fill the preliminary-surface slot with zero(), so the
-        // value carries no information there. Taken at face value it would put
-        // the main scan at y <= 0 and push every column into the upper-band pass,
-        // i.e. scan the world twice. Treat a zero bound as unknown and scan the
-        // full range instead -- slower than a good bound, but never wrong.
-        final int[] surfaceRange = surfaceLevelRange(
-                fullChunk::preliminarySurfaceLevel, fromX, fromZ, toX, toZ);
-        final int groupSurface = surfaceRange[1];
-        final boolean surfaceKnown = groupSurface != Integer.MIN_VALUE && groupSurface != 0;
-        final int surfaceStartY = surfaceKnown
-                ? Math.min(effMaxY, groupSurface + SURFACE_MARGIN)
-                : effMaxY;
-
-        // Y-band clamp: the chunk's lattice work scales with its Y extent, but
-        // everything above the scan start and below the group's lowest surface
-        // is filled and never read. Scan on a chunk sized to the band that
-        // brackets [lowest surface - margin, highest surface + margin]; the
-        // full-range chunk stays as the exact fallback for any column the band
-        // cannot answer (its interpolator slices are only filled by its own
-        // advanceCellX cycle, so the fallback drives it through a second loop).
-        final int[] band = surfaceKnown
-                ? bandBounds(noiseSettings.minY(), noiseSettings.height(), surfaceRange[0], groupSurface)
-                : null;
-        final NoiseChunk scanChunk = band != null
-                ? createNoiseChunk(groupMinX, groupMinZ, cellCountXZ,
-                        new NoiseSettings(band[0], band[1] - band[0],
-                                noiseSettings.noiseSizeHorizontal(), noiseSettings.noiseSizeVertical()))
-                : fullChunk;
-        final NoiseChunkAccessor scanAccessor = (NoiseChunkAccessor) scanChunk;
-
-        // Cell-window parameters of whichever chunk scans first; the fallback
-        // pass always uses the full window computed above.
-        final int bandMinY = band != null ? band[0] : 0;
-        final int bandTopExcl = band != null ? band[1] : 0;
-        final int scanFromY = band != null ? Math.max(effMinY, bandMinY) : effMinY;
-        final int scanToY = band != null
-                ? Math.min(effMaxY, bandTopExcl - 1)
-                : effMaxY;
-        final int scanCellStart = band != null ? Mth.floorDiv(scanFromY, cellHeight) : cellStart;
-        final int scanCellOffsetY = band != null
-                ? scanCellStart - Mth.floorDiv(bandMinY, cellHeight)
-                : cellOffsetY;
-        final int scanCellCountY = band != null
-                ? Mth.floorDiv(scanToY, cellHeight) - scanCellStart + 1
-                : cellCountY;
-
-        boolean bandMissed = scanCellCountY <= 0;
-        if (!bandMissed) {
-            try {
-                scanChunk.initializeForFirstCellX();
-
-                for (int cellX = 0; cellX < cellCountXZ; cellX++) {
-                    scanChunk.advanceCellX(cellX);
-
-                    final int cellMinX = groupMinX + cellX * cellWidth;
-
+        final NoiseChunk chunk = chunks.create(groupMinX, groupMinZ, cellCountXZ);
+        final NoiseChunkAccessor accessor = accessors.apply(chunk);
+        // Preliminary surface levels are estimates, not conservative bounds.
+        // Scan the full effective range strictly top-down so a low hit can never
+        // hide a higher surface (notably in amplified terrain).
+        try {
+            chunk.initializeForFirstCellX();
+            for (int cellX = 0; cellX < cellCountXZ; cellX++) {
+                checkCancelled(cancelled);
+                chunk.advanceCellX(cellX);
+                final long cellMinX = (long) groupMinX + cellX * cellWidth;
+                if (cellMinX <= toX) {
                     for (int cellZ = 0; cellZ < cellCountXZ; cellZ++) {
-                        final int cellMinZ = groupMinZ + cellZ * cellWidth;
-
-                        int count = collectCellColumns(cellMinX, cellMinZ, cellWidth,
+                        final long cellMinZ = (long) groupMinZ + cellZ * cellWidth;
+                        if (cellMinZ > toZ) {
+                            break;
+                        }
+                        final int count = collectCellColumns((int) cellMinX, (int) cellMinZ, cellWidth,
                                 step, originX, originZ, toX, toZ, width,
                                 s.xs, s.zs, s.dXs, s.dZs, s.outIdx);
-                        if (count == 0) {
-                            continue;
-                        }
-
-                        int remaining = scanYRange(scanChunk, scanAccessor, s, count, cellZ,
-                                cellHeight, scanCellStart, scanCellOffsetY, scanCellCountY,
-                                scanFromY, surfaceStartY, generatorSettings.defaultBlock(), opaque, out);
-
-                        // preliminarySurfaceLevel is an estimate: spires, floating
-                        // islands and the terrain above large caves can sit above it.
-                        // Anything still unresolved gets the skipped upper band, which
-                        // keeps the result identical to a full-range scan.
-                        if (remaining > 0 && surfaceStartY < scanToY) {
-                            remaining = scanYRange(scanChunk, scanAccessor, s, remaining, cellZ,
-                                    cellHeight, scanCellStart, scanCellOffsetY, scanCellCountY,
-                                    surfaceStartY + 1, scanToY, generatorSettings.defaultBlock(), opaque, out);
-                        }
-                        if (remaining > 0) {
-                            bandMissed = true;
-                        }
-                    }
-
-                    scanChunk.swapSlices();
-                }
-            } finally {
-                scanChunk.stopInterpolation();
-            }
-        }
-
-        // Full-range fallback, band mode only: re-collect exactly the columns
-        // the band could not answer (out still UNSAMPLED -- a resolved column
-        // never writes Integer.MIN_VALUE) and finish them like an unclamped
-        // scan would.
-        if (bandMissed && scanChunk != fullChunk) {
-            try {
-                fullChunk.initializeForFirstCellX();
-
-                for (int cellX = 0; cellX < cellCountXZ; cellX++) {
-                    fullChunk.advanceCellX(cellX);
-
-                    final int cellMinX = groupMinX + cellX * cellWidth;
-
-                    for (int cellZ = 0; cellZ < cellCountXZ; cellZ++) {
-                        final int cellMinZ = groupMinZ + cellZ * cellWidth;
-
-                        int count = collectCellColumns(cellMinX, cellMinZ, cellWidth,
-                                step, originX, originZ, toX, toZ, width,
-                                s.xs, s.zs, s.dXs, s.dZs, s.outIdx);
-                        int unresolved = 0;
-                        for (int i = 0; i < count; i++) {
-                            if (out[s.outIdx[i]] == UNSAMPLED) {
-                                s.xs[unresolved] = s.xs[i];
-                                s.zs[unresolved] = s.zs[i];
-                                s.dXs[unresolved] = s.dXs[i];
-                                s.dZs[unresolved] = s.dZs[i];
-                                s.outIdx[unresolved] = s.outIdx[i];
-                                unresolved++;
-                            }
-                        }
-                        if (unresolved > 0) {
-                            scanYRange(fullChunk, fullAccessor, s, unresolved, cellZ,
+                        if (count > 0) {
+                            scanYRange(chunk, accessor, s, count, cellZ,
                                     cellHeight, cellStart, cellOffsetY, cellCountY,
-                                    effMinY, effMaxY, generatorSettings.defaultBlock(), opaque, out);
+                                    effMinY, effMaxY, generatorSettings.defaultBlock(), opaque, out, cancelled);
                         }
                     }
-
-                    fullChunk.swapSlices();
                 }
-            } finally {
-                fullChunk.stopInterpolation();
+                chunk.swapSlices();
             }
+        } finally {
+            chunk.stopInterpolation();
         }
     }
 
+    private static long firstColumn(int cellMin, int origin, int step) {
+        final long from = Math.max(origin, cellMin);
+        return from + Math.floorMod((long) origin - from, (long) step);
+    }
+
     /**
+     * Legacy estimate geometry, retained for compatibility with existing tests.
+     * These estimates do not bound the runtime scan.
      * Highest preliminary surface level across a block rectangle, or
      * {@link Integer#MIN_VALUE} when nothing could be estimated.
      * <p>
@@ -429,8 +381,8 @@ public final class NoiseHeightSampler implements TerrainMapExporter.BatchHeightP
     /**
      * Lowest and highest preliminary surface level across a block rectangle,
      * sampled on the same four-block lattice as {@link #maxSurfaceLevel} and
-     * packed as {@code [min, max]}. The minimum feeds the Y-band clamp's
-     * bottom edge; an empty rectangle reports the same sentinel maximum.
+     * packed as {@code [min, max]}. Legacy geometry only; an empty rectangle
+     * reports the same sentinel maximum.
      */
     static int[] surfaceLevelRange(java.util.function.IntBinaryOperator levels,
                                    int x1, int z1, int x2, int z2) {
@@ -451,7 +403,8 @@ public final class NoiseHeightSampler implements TerrainMapExporter.BatchHeightP
     }
 
     /**
-     * Y band for the scan chunk: 16-aligned on both edges (what
+     * Legacy Y-band geometry (not used by the exact runtime scan).
+     * 16-aligned on both edges (what
      * {@code NoiseSettings.guardY} requires), clamped inside the noise grid,
      * with the scan margins applied. Returns {@code {bottom, topExclusive}}
      * or null when the estimate would not save at least two alignment units
@@ -478,15 +431,11 @@ public final class NoiseHeightSampler implements TerrainMapExporter.BatchHeightP
     }
 
     /**
-     * Scans the Y band {@code [fromY, toY]} top-down for the first opaque block
+     * Scans the full effective range {@code [fromY, toY]} top-down for the first opaque block
      * of every still-unresolved column, writing hits into {@code out} and
      * compacting the scratch arrays in place.
-     * <p>
-     * Split out of {@link #scanGroup} because the scan runs in two bands: the
-     * main band below the estimated surface, and an upper band that only the
-     * columns the estimate undershot need.
      *
-     * @return how many columns are still unresolved after the band
+     * @return how many columns are still unresolved after the range
      */
     private static int scanYRange(NoiseChunk noiseChunk,
                                   NoiseChunkAccessor accessor,
@@ -501,15 +450,17 @@ public final class NoiseHeightSampler implements TerrainMapExporter.BatchHeightP
                                   int toY,
                                   BlockState defaultBlock,
                                   Predicate<BlockState> opaque,
-                                  int[] out) {
+                                  int[] out,
+                                  BooleanSupplier cancelled) {
         for (int cellY = cellCountY - 1; cellY >= 0 && count > 0; --cellY) {
+            checkCancelled(cancelled);
             final int cellBase = (cellStart + cellY) * cellHeight;
             if (cellBase > toY) {
-                // This cell lies entirely above the band; keep descending.
+                // This cell lies entirely above the requested range.
                 continue;
             }
             if (cellBase + cellHeight - 1 < fromY) {
-                // This cell and every lower one lie below the band.
+                // This cell and every lower one lie below the requested range.
                 break;
             }
             noiseChunk.selectCellYZ(cellY + cellOffsetY, cellZ);
@@ -572,28 +523,26 @@ public final class NoiseHeightSampler implements TerrainMapExporter.BatchHeightP
         // A cell that starts before the grid origin would otherwise yield a
         // column left of it, and the grid offset would go negative: clamp the
         // search start to the grid, then align forward from there.
-        final int fromX = Math.max(originX, cellMinX);
-        final int firstX = fromX + Math.floorMod(originX - fromX, step);
-        if (firstX >= cellMinX + cellWidth || firstX > toX) {
+        final long firstX = firstColumn(cellMinX, originX, step);
+        if (firstX >= (long) cellMinX + cellWidth || firstX > toX) {
             return 0;
         }
-        final int fromZ = Math.max(originZ, cellMinZ);
-        final int firstZ = fromZ + Math.floorMod(originZ - fromZ, step);
-        if (firstZ >= cellMinZ + cellWidth || firstZ > toZ) {
+        final long firstZ = firstColumn(cellMinZ, originZ, step);
+        if (firstZ >= (long) cellMinZ + cellWidth || firstZ > toZ) {
             return 0;
         }
 
         int count = 0;
-        for (int bx = firstX; bx < cellMinX + cellWidth && bx <= toX; bx += step) {
-            for (int bz = firstZ; bz < cellMinZ + cellWidth && bz <= toZ; bz += step) {
+        for (long bx = firstX; bx < (long) cellMinX + cellWidth && bx <= toX; bx += step) {
+            for (long bz = firstZ; bz < (long) cellMinZ + cellWidth && bz <= toZ; bz += step) {
                 if (count == xs.length) {
                     return count;
                 }
-                xs[count] = bx;
-                zs[count] = bz;
+                xs[count] = (int) bx;
+                zs[count] = (int) bz;
                 dXs[count] = (double) (bx - cellMinX) / (double) cellWidth;
                 dZs[count] = (double) (bz - cellMinZ) / (double) cellWidth;
-                outIdx[count] = ((bz - originZ) / step) * gridWidth + ((bx - originX) / step);
+                outIdx[count] = (int) (((bz - originZ) / step) * gridWidth + ((bx - originX) / step));
                 ++count;
             }
         }
@@ -601,23 +550,24 @@ public final class NoiseHeightSampler implements TerrainMapExporter.BatchHeightP
     }
 
     private NoiseChunk createNoiseChunk(int minBlockX, int minBlockZ, int cellCountXZ) {
-        return createNoiseChunk(minBlockX, minBlockZ, cellCountXZ, noiseSettings);
-    }
-
-    private NoiseChunk createNoiseChunk(int minBlockX, int minBlockZ, int cellCountXZ,
-                                        NoiseSettings settings) {
         final NoiseChunk noiseChunk = new NoiseChunk(
                 cellCountXZ,
                 randomState,
                 minBlockX,
                 minBlockZ,
-                settings,
+                noiseSettings,
                 DensityFunctions.BeardifierMarker.INSTANCE,
                 samplingSettings,
                 ((NoiseBasedChunkGeneratorAccessor) chunkGenerator).getGlobalFluidPicker().get(),
                 Blender.empty());
         final NoiseChunkAccessor accessor = (NoiseChunkAccessor) noiseChunk;
 
+        configureNoiseChunk(accessor);
+        return noiseChunk;
+    }
+
+    /** Shared with headless tests so they exercise the same cache bypass. */
+    static void configureNoiseChunk(NoiseChunkAccessor accessor) {
         // The heightmap only asks "is this block opaque", and water and air are
         // both transparent, so the real aquifer's fluid picking is pure waste --
         // it costs a global fluid lookup, a lava test, three grid divisions and a
@@ -650,7 +600,6 @@ public final class NoiseHeightSampler implements TerrainMapExporter.BatchHeightP
             cellCaches.clear();
             accessor.setBlockStateRule(ctx -> aquifer.computeSubstance(ctx, interpolator.compute(ctx)));
         }
-        return noiseChunk;
     }
 
     /** Per-thread scratch: the cell lattice plus one NoiseChunk's worth of state. */

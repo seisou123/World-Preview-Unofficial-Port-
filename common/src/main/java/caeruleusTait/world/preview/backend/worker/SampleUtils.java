@@ -11,6 +11,7 @@ import caeruleusTait.world.preview.backend.storage.PreviewLevel;
 import caeruleusTait.world.preview.backend.stubs.DummyMinecraftServer;
 import caeruleusTait.world.preview.backend.stubs.DummyServerLevelData;
 import caeruleusTait.world.preview.backend.stubs.EmptyAquifer;
+import caeruleusTait.world.preview.backend.worker.gpu.GpuHeightScan262;
 import caeruleusTait.world.preview.backend.stubs.IntersectionAquifer;
 import caeruleusTait.world.preview.mixin.MinecraftServerAccessor;
 import caeruleusTait.world.preview.mixin.NoiseBasedChunkGeneratorAccessor;
@@ -98,6 +99,8 @@ public class SampleUtils implements AutoCloseable {
     private final NoiseGeneratorSettings noiseGeneratorSettings;
     private final MinecraftServer minecraftServer;
     private final ServerLevel serverLevel;
+    private GpuHeightScan262 gpuHeightScan;
+    private boolean gpuHeightScanTried;
     /** First dummy ServerLevel created only to fire constructor mixins; closed in close(). */
     private final ServerLevel mixinBootstrapLevel;
     private final WorldPreviewConfig cfg;
@@ -575,8 +578,14 @@ public class SampleUtils implements AutoCloseable {
                     doubleToShort(weirdness, 0.75),
             };
 
+            // Biome sampling floors all coordinates to quart blocks. Only an
+            // exactly aligned raw point can share its values without resampling.
+            final Climate.Sampler biomeSampler = ((pos.getX() | pos.getY() | pos.getZ()) & 3) == 0
+                    ? SinglePointClimateSampler.memoize(sampler, singlePointContext,
+                            temperature, humidity, continentalness, erosion, depth, weirdness)
+                    : sampler;
             final Holder<Biome> biome = biomeSource.getNoiseBiome(
-                    QuartPos.fromBlock(pos.getX()), QuartPos.fromBlock(pos.getY()), QuartPos.fromBlock(pos.getZ()), sampler);
+                    QuartPos.fromBlock(pos.getX()), QuartPos.fromBlock(pos.getY()), QuartPos.fromBlock(pos.getZ()), biomeSampler);
             return new BiomeResult(biome, noiseData);
         } else {
             return new BiomeResult(
@@ -681,9 +690,32 @@ public class SampleUtils implements AutoCloseable {
         return chunkGenerator.getBaseColumn(pos.getX(), pos.getZ(), levelHeightAccessor, randomState);
     }
 
+    /**
+     * Lazily creates the GPU height scanner for this world epoch. Returns
+     * {@code null} when Vulkan or the density graph is unsupported; the caller
+     * then uses the {@code NoiseChunk} path.
+     */
+    public synchronized GpuHeightScan262 gpuHeightScan() {
+        if (!gpuHeightScanTried) {
+            gpuHeightScanTried = true;
+            gpuHeightScan = GpuHeightScan262.create(this);
+        }
+        return gpuHeightScan;
+    }
+
     @Override
     public void close() throws Exception {
         Exception closeError = null;
+
+        final GpuHeightScan262 gpuScan;
+        synchronized (this) {
+            gpuHeightScanTried = true;
+            gpuScan = this.gpuHeightScan;
+            this.gpuHeightScan = null;
+        }
+        if (gpuScan != null) {
+            gpuScan.close();
+        }
 
         // Shut down executors we created (dummy-server path).
         for (ExecutorService executor : ownedExecutors) {

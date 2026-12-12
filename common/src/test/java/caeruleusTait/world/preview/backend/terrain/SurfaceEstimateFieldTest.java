@@ -120,6 +120,53 @@ class SurfaceEstimateFieldTest {
                 "a rebuilt region must reproduce the same estimate");
     }
 
+    @Test
+    void canceledGridFillIsRetriedWithoutReusingPartialValues() {
+        RandomState state = randomState(overworld);
+        var canceled = new java.util.concurrent.atomic.AtomicBoolean();
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        SurfaceEstimateField field = new SurfaceEstimateField(state, overworld, 4,
+                (minX, minZ, width, height, stride, stop) -> {
+                    float[] grid = new float[width * height];
+                    if (calls.incrementAndGet() == 1) {
+                        java.util.Arrays.fill(grid, 300f);
+                        canceled.set(true);
+                        return grid;
+                    }
+                    DensityFunction reference = state.router().preliminarySurfaceLevel();
+                    for (int i = 0; i < grid.length; i++) {
+                        grid[i] = (float) reference.compute(new DensityFunction.SinglePointContext(
+                                minX + (i % width) * stride, 0, minZ + (i / width) * stride));
+                    }
+                    return grid;
+                });
+        assertTrue(Float.isNaN(field.sampleQuart(-4, 8, canceled::get)));
+        assertFalse(field.isUnavailable(), "cancellation must not disable estimates");
+        canceled.set(false);
+        SurfaceEstimateField cpu = new SurfaceEstimateField(state, overworld, 4);
+        assertEquals(cpu.sampleQuart(-4, 8), field.sampleQuart(-4, 8, canceled::get), 0f);
+        assertEquals(2, calls.get());
+        assertEquals(cpu.sampleQuart(-4, 8), field.sampleQuart(-4, 8, canceled::get), 0f);
+        assertEquals(2, calls.get(), "a complete region must be reused");
+    }
+
+    @Test
+    void declinedGridUsesTheCpuAndRetainsRegionBoundaries() {
+        RandomState state = randomState(overworld);
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        SurfaceEstimateField field = new SurfaceEstimateField(state, overworld, 4,
+                (minX, minZ, width, height, stride, stop) -> {
+                    calls.incrementAndGet();
+                    return null;
+                });
+        SurfaceEstimateField cpu = new SurfaceEstimateField(state, overworld, 4);
+        for (int[] point : new int[][]{{-129, 127}, {-128, 128}, {-127, 129}, {127, -129}, {128, -128}}) {
+            assertEquals(cpu.sampleQuart(point[0], point[1]),
+                    field.sampleQuart(point[0], point[1]), 0f);
+        }
+        assertTrue(calls.get() >= 3, "crossing regions must rebuild after a declined GPU fill");
+    }
+
     private static final int REGION_FAR_QUART = SurfaceEstimateField.REGION_QUARTS * 3;
 
     @Test

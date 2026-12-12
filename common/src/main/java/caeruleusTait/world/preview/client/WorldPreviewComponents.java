@@ -258,6 +258,8 @@ public class WorldPreviewComponents {
     public static final Component SETTINGS_GENERAL_BIOME_TERRAIN_SHADING_TOOLTIP = Component.translatable("world_preview.settings.general.biome_terrain_shading.tooltip");
     public static final Component SETTINGS_GENERAL_BIOME_TERRAIN_SHADING_QUALITY = Component.translatable("world_preview.settings.general.biome_terrain_shading_quality");
     public static final Component SETTINGS_GENERAL_BIOME_TERRAIN_SHADING_QUALITY_TOOLTIP = Component.translatable("world_preview.settings.general.biome_terrain_shading_quality.tooltip");
+    public static final Component SETTINGS_GENERAL_BIOME_TERRAIN_PALETTE = Component.translatable("world_preview.settings.general.biome_terrain_palette");
+    public static final Component SETTINGS_GENERAL_BIOME_TERRAIN_PALETTE_TOOLTIP = Component.translatable("world_preview.settings.general.biome_terrain_palette.tooltip");
     public static final Component SETTINGS_GENERAL_RUNTIME_CACHE = Component.translatable("world_preview.settings.general.runtime_cache");
     public static final Component SETTINGS_GENERAL_RUNTIME_CACHE_TOOLTIP = Component.translatable("world_preview.settings.general.runtime_cache.tooltip");
     public static final Component SETTINGS_GENERAL_INTERSECT = Component.translatable("world_preview.settings.general.intersect");

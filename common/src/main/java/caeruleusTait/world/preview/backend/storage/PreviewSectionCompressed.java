@@ -276,6 +276,11 @@ public abstract class PreviewSectionCompressed extends PreviewSection {
 
 
     public synchronized void set(int x, int z, short biome) {
+        setUnlocked(x, z, biome);
+    }
+
+    @Override
+    protected void setUnlocked(int x, int z, short biome) {
         CompactState s = state;
         if (s.mapData.length == 0) {
             // Handle single value for entire section

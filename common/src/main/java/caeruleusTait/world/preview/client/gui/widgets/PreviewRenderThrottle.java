@@ -270,14 +270,21 @@ final class PreviewRenderThrottle {
     boolean shouldRerender(boolean dragThrottleSkipHeavy, boolean hasStorage,
                            long currentWriteCounter, BlockPos currentCenter,
                            boolean hasCachedRenderData) {
+        return shouldRerender(dragThrottleSkipHeavy, hasStorage, currentWriteCounter,
+                currentCenter, hasCachedRenderData, currentWriteCounter != lastWriteCounter, false);
+    }
+
+    /** Visible versions, rather than unrelated storage writes, drive raster work. */
+    boolean shouldRerender(boolean dragThrottleSkipHeavy, boolean hasStorage,
+                           long currentWriteCounter, BlockPos currentCenter,
+                           boolean hasCachedRenderData, boolean visibleDependenciesChanged,
+                           boolean renderStateChanged) {
         if (currentWriteCounter > 0) {
             initialDataReceived = true;
         }
-        // The writeCounter check MUST happen on every frame, even during
-        // adaptive throttling: worker threads write asynchronously and the
-        // render thread must pick changes up immediately.
-        final boolean writeCounterChanged = currentWriteCounter != lastWriteCounter;
-
+        // Visible dependency versions are checked on every frame, including
+        // throttled ones. Do not acknowledge them here: a worker can publish
+        // while a render is in progress, even before the global counter moves.
         if (zoomCoalescePending) {
             // A zoom step landed recently: keep the current texture for the
             // rest of the window (the caller has already applied the new
@@ -308,14 +315,14 @@ final class PreviewRenderThrottle {
         if (!hasStorage) {
             return false;
         }
-        if (writeCounterChanged) {
-            // Data changed: re-render, bypassing the adaptive throttle, but
-            // coalesced in time. The change itself is still DETECTED on every
-            // frame (the check above runs unconditionally); only the heavy
-            // render is rate-limited. While inside the window the still-stale
-            // writeCounter keeps this branch active, so the deferred render
-            // happens on the first frame after the window elapses — updates
-            // are delayed by at most one coalesce interval, never dropped.
+        if (renderStateChanged || lastRenderedCenter == null
+                || !currentCenter.equals(lastRenderedCenter) || !hasCachedRenderData) {
+            return true;
+        }
+        if (visibleDependenciesChanged) {
+            // Visible values changed: bypass adaptive throttling, coalesced
+            // in time. Their recorded versions remain stale until the actual
+            // pass commits, so deferred writes cannot be consumed here.
             final long now = System.nanoTime();
             if (now - lastWriteRenderNanos >= writeRenderCoalesceNanos) {
                 lastWriteRenderNanos = now;

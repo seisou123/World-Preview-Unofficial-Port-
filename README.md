@@ -124,8 +124,10 @@ For the heightmap view there is **hillshade** (simulated sun illumination, with 
 altitude, ambient and exaggeration) and **contour lines** at a configurable interval. On
 versions with the surface-level router (1.21.11 and the 26.x line), the biome view can be
 shaded with the same hillshade through the opt-in _Terrain shading on the biome view_ setting
-(with a Low/Medium/High/Ultra _Shading quality_ tier); without a sampled height layer it uses the
-surface estimate. The **noise parameter views**
+(with a Low/High/Ultra _Shading quality_ tier); without a sampled height layer it uses the
+surface estimate. The opt-in _Terrain palette on the biome view_ setting instead paints a
+height-based terrain palette — water depth, sand, grass, forest, rock and snow, with a per-pixel
+dither — and samples the exact height layer so its land/water split follows real elevations. The **noise parameter views**
 cover temperature, humidity, continentalness, erosion, depth, weirdness
 and peaks & valleys, each with its own colour gradient and drawn as a smooth gradient.
 

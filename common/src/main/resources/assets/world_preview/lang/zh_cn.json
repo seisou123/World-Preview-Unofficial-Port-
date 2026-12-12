@@ -76,7 +76,11 @@
   "world_preview.settings.general.biome_terrain_shading": "群系视图地形阴影",
   "world_preview.settings.general.biome_terrain_shading.tooltip": "用高度通道计算模拟日照，并乘到群系视图的颜色上，让地图显示地形起伏。使用山体阴影的方位角、高度角、环境光和夸张系数设置。\n\n高度来自已采样的高度层；没有高度层时使用地表估算（本设置会同时启用该采样）。估算是地表上界而非真实地表，因此在精确扫描替换之前，起伏是近似的。\n\n§7默认关闭；会改变群系地图的配色。§r",
   "world_preview.settings.general.biome_terrain_shading_quality": "阴影质量",
-  "world_preview.settings.general.biome_terrain_shading_quality.tooltip": "群系视图做地形阴影时对高度场的采样密度。§l极高§r把高度场双线性插值到两倍分辨率，§l高§r使用完整高度场，§l中§r每两个采样取一个，§l低§r每四个取一个；挡位越低起伏越粗，阴影计算也越省。\n\n各挡位下群系颜色都保持完整分辨率。\n\n§7仅在开启“群系视图地形阴影”时生效。§r",
+  "world_preview.settings.general.biome_terrain_shading_quality.tooltip": "群系视图做地形阴影时对高度场的采样密度。§l低§r每两个采样取一个，§l高§r使用完整高度场，§l极高§r按纹理像素逐点着色并使用更宽的光照范围。挡位越低起伏越粗，阴影计算也越省。\n\n各挡位下群系颜色都保持完整分辨率；极高挡和地形调色板会改变它们。\n\n§7仅在开启“群系视图地形阴影”时生效。§r",
+  "world_preview.settings.general.biome_terrain_palette": "群系视图地形调色板",
+  "world_preview.settings.general.biome_terrain_palette.tooltip": "用按高度生成的调色板（水深、沙、草、岩、雪）和逐像素抖动替换群系颜色，让群系视图读起来像地形图。开启后会同时采样精确高度层，配色跟随真实高程而非快速估算；阴影质量挡位只控制起伏分辨率。与“群系视图地形阴影”相互独立。
+
+§7默认关闭。§r",
   "world_preview.settings.general.biome_terrain_shading_quality.low": "低",
   "world_preview.settings.general.biome_terrain_shading_quality.medium": "中",
   "world_preview.settings.general.biome_terrain_shading_quality.high": "高",
@@ -92,7 +96,7 @@
   "world_preview.settings.general.frametime": "显示帧时间",
   "world_preview.settings.general.frametime.tooltip": "显示预览渲染的帧时间",
   "world_preview.settings.general.minimap": "显示小地图",
-  "world_preview.settings.general.minimap.tooltip": "在预览角落显示一个小型概览地图，标示当前视野在整个采样区域中的位置",
+  "world_preview.settings.general.minimap.tooltip": "在预览角落显示一个小型概览地图，标示当前视野在整个采样区域中的位置；点击或拖拽小地图可直接跳转视野",
   "world_preview.settings.general.statistics": "显示生成统计",
   "world_preview.settings.general.statistics.tooltip": "实时显示采样进度、生物群系/结构数量、线程数和当前层覆盖率",
   "world_preview.settings.general.coordinates": "显示坐标",

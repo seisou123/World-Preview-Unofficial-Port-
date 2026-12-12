@@ -7,6 +7,7 @@ import caeruleusTait.world.preview.backend.WorkManager;
 import caeruleusTait.world.preview.backend.color.PreviewData;
 import caeruleusTait.world.preview.backend.sampler.ChunkSampler;
 import caeruleusTait.world.preview.backend.storage.PreviewStorage;
+import caeruleusTait.world.preview.backend.worker.gpu.GpuHeightScan262;
 import caeruleusTait.world.preview.mixin.NoiseChunkAccessor;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.QuartPos;
@@ -18,7 +19,6 @@ import net.minecraft.world.level.levelgen.NoiseChunk;
 import net.minecraft.world.level.levelgen.NoiseGeneratorSettings;
 import net.minecraft.world.level.levelgen.NoiseSettings;
 
-import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Predicate;
 
@@ -42,7 +42,7 @@ public class HeightmapWorkUnit extends WorkUnit {
 
     @Override
     protected List<WorkResult> doWork() {
-        final WorkResult res = new WorkResult(this, QuartPos.fromBlock(0), primarySection, new ArrayList<>(numChunks * numChunks * 4 * 4), List.of());
+        final WorkResult res = new WorkResult(this, QuartPos.fromBlock(0), primarySection, new BlockResultBuffer(numChunks * numChunks * 4 * 4), List.of());
         final NoiseGeneratorSettings noiseGeneratorSettings = sampleUtils.noiseGeneratorSettings();
         final WorldPreviewConfig config = workManager.config();
 
@@ -51,7 +51,6 @@ public class HeightmapWorkUnit extends WorkUnit {
         }
 
         final NoiseSettings noiseSettings = noiseGeneratorSettings.noiseSettings();
-        final NoiseChunk noiseChunk = sampleUtils.getNoiseChunk(chunkPos, numChunks, false);
         final BlockPos.MutableBlockPos mutableBlockPos = new BlockPos.MutableBlockPos();
 
         final int cellWidth = noiseSettings.getCellWidth();
@@ -64,13 +63,16 @@ public class HeightmapWorkUnit extends WorkUnit {
         // reported too low.  See {@link #cellScan}.
         // While the noise-view terrain overlay is on, the height channel is
         // also its terrain reference, and the overlay classifies water by
-        // comparing the surface against sea level. The configured range
-        // defaults to 32..255, which excludes deep ocean floors (below y=32):
-        // those columns would read back as unsampled and be left un-tinted,
-        // leaving holes in the middle of oceans. Widen the range down to the
-        // dimension floor for that case; the heightmap view itself still
-        // clamps its colour ramp to the configured range.
-        final boolean overlayNeedsFullColumn = config.noiseTerrainOverlay;
+        // comparing the surface against sea level. The terrain palette does
+        // the same for its bathymetry bands. The configured range defaults to
+        // 32..255, which excludes deep ocean floors (below y=32): those
+        // columns would read back as unsampled and be left un-tinted (and
+        // un-coloured by the palette), leaving holes in the middle of oceans.
+        // Widen the range down to the dimension floor for that case; the
+        // heightmap view itself still clamps its colour ramp to the
+        // configured range.
+        final boolean overlayNeedsFullColumn =
+                config.noiseTerrainOverlay || config.biomeTerrainPalette;
         final CellScan scan = cellScan(
                 overlayNeedsFullColumn ? Math.min(config.heightmapMinY, noiseSettings.minY()) : config.heightmapMinY,
                 config.heightmapMaxY,
@@ -100,12 +102,47 @@ public class HeightmapWorkUnit extends WorkUnit {
 
         final Predicate<BlockState> predicate = Heightmap.Types.OCEAN_FLOOR_WG.isOpaque();
 
+        // GPU fast path: the same lattice, the same cell geometry and the same
+        // top-solid semantics. Only attempted when the empty-aquifer rule maps
+        // positive density to an opaque default block (otherwise every column
+        // resolves to the unsampled sentinel and the CPU loop is just as quick).
+        if (predicate.test(noiseGeneratorSettings.defaultBlock())) {
+            final int gpuStride = sampler.blockStride();
+            final GpuHeightScan262 gpuScan = sampleUtils.gpuHeightScan();
+            if (gpuScan != null && gpuStride % cellWidth == 0) {
+                final int ptsPerAxis = (16 * numChunks) / gpuStride;
+                final int[] heights = gpuScan.tryTopSolidHeights(minBlockX, minBlockZ,
+                        ptsPerAxis, gpuStride, effMinY, effMaxY, this::isCanceled);
+                if (heights != null) {
+                    final boolean canceled = isCanceled();
+                    for (int ix = 0; ix < ptsPerAxis; ++ix) {
+                        for (int iz = 0; iz < ptsPerAxis; ++iz) {
+                            final int height = heights[ix * ptsPerAxis + iz];
+                            mutableBlockPos.set(minBlockX + ix * gpuStride, 0,
+                                    minBlockZ + iz * gpuStride);
+                            if (height != Integer.MIN_VALUE) {
+                                sampler.expandRaw(mutableBlockPos, (short) height, res);
+                            } else if (!canceled) {
+                                sampler.expandRaw(mutableBlockPos, Short.MIN_VALUE, res);
+                            }
+                        }
+                    }
+                    return List.of(res);
+                }
+            }
+        }
+
+        if (isCanceled()) {
+            markInterrupted();
+            return List.of(res);
+        }
+        final NoiseChunk noiseChunk = sampleUtils.getNoiseChunk(chunkPos, numChunks, false);
         noiseChunk.initializeForFirstCellX();
 
         try {
             // Iterate over cell X Z Y
             for(int cellX = 0; cellX < cellCountXZ && !isCanceled(); cellX += cellStrideXZ) {
-                noiseChunk.advanceCellX(cellX);
+                advanceCellX(noiseChunk, cellX, cellStrideXZ);
 
                 for(int cellZ = 0; cellZ < cellCountXZ && !isCanceled(); cellZ += cellStrideXZ) {
 
@@ -182,6 +219,14 @@ public class HeightmapWorkUnit extends WorkUnit {
         }
 
         return List.of(res);
+    }
+
+    static void advanceCellX(NoiseChunk noiseChunk, int cellX, int cellStrideXZ) {
+        if (cellX > 0 && cellStrideXZ > 1) {
+            noiseChunk.advanceCellX(cellX - 1);
+            noiseChunk.swapSlices();
+        }
+        noiseChunk.advanceCellX(cellX);
     }
 
     /**

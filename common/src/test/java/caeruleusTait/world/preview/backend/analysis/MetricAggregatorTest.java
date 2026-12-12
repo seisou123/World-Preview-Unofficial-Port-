@@ -77,6 +77,43 @@ class MetricAggregatorTest {
     }
 
     @Test
+    void primitiveMapsPreserveMissingZeroAndRepeatedCoordinateSemantics() {
+        MetricAggregator aggregator = new MetricAggregator(7, 1);
+        aggregator.setSeaLevel(6);
+        aggregator.addSample(0, 0, (short) 0, (short) 0);
+        aggregator.addSample(1, 0, (short) 1, (short) 10);
+        // Repeated positions still contribute another sample and pair with the
+        // neighbors present at that time, then replace the retained height.
+        aggregator.addSample(0, 0, (short) 0, (short) 4);
+        aggregator.addSample(0, 1, (short) -1, Short.MIN_VALUE);
+        aggregator.addSample(0, 2, Short.MIN_VALUE, (short) 8);
+        aggregator.addSample(0, 1, Short.MIN_VALUE, (short) 6);
+        aggregator.addSample(-1, 0, Short.MIN_VALUE, Short.MIN_VALUE);
+
+        RegionMetrics metrics = aggregator.snapshot();
+        assertEquals(Map.of((short) 0, 2L, (short) 1, 1L, (short) -1, 1L), metrics.biomeCounts());
+        assertEquals(6, metrics.presentSamples());
+        assertEquals(6.0 / 7, metrics.coverage());
+        assertEquals(0, metrics.minHeight().orElseThrow());
+        assertEquals(10, metrics.maxHeight().orElseThrow());
+        assertEquals(5.6, metrics.meanHeight().orElseThrow(), 1e-12);
+        assertEquals(6, metrics.medianHeight().orElseThrow());
+        assertEquals(5.0, metrics.meanSlope().orElseThrow());
+        assertEquals(10.0, metrics.maxSlope().orElseThrow());
+        assertEquals(0.0, metrics.flatRatio());
+        assertEquals(0.4, metrics.waterShare());
+        org.junit.jupiter.api.Assertions.assertArrayEquals(
+                new int[]{1, 0, 0, 0, 1, 0, 1, 0, 1, 0, 1}, metrics.heightHistogram());
+
+        aggregator.reset();
+        aggregator.addSample(1, 0, (short) 0, (short) 0);
+        RegionMetrics reset = aggregator.snapshot();
+        assertTrue(reset.meanSlope().isEmpty(), "cleared zero-key height must not remain a neighbor");
+        assertEquals(Map.of((short) 0, 1L), reset.biomeCounts());
+        assertEquals(1.0, reset.waterShare());
+    }
+
+    @Test
     void rejectsInvalidSampleStep() {
         assertThrows(IllegalArgumentException.class, () -> new MetricAggregator(1, 0));
     }

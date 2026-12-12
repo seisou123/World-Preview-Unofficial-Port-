@@ -1261,13 +1261,15 @@ public class PreviewContainer implements AutoCloseable, PreviewDisplayDataProvid
         // exposes the settings and fluid picker the noise chunk needs; other
         // generators keep the storage-backed probe (and the estimate beyond it).
         final TerrainMapExporter.HeightProbe terrainExportHeight;
+        final var exportSampleUtils = workManager.sampleUtils();
         if (chunkGenerator instanceof net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator noiseGenerator) {
             terrainExportHeight = new caeruleusTait.world.preview.backend.export.NoiseHeightSampler(
                     noiseGenerator.generatorSettings().value(),
                     terrainRandomState,
                     noiseGenerator,
                     worldgenContext.dimensionType().minY(),
-                    worldgenContext.dimensionType().minY() + worldgenContext.dimensionType().height() - 1);
+                    worldgenContext.dimensionType().minY() + worldgenContext.dimensionType().height() - 1,
+                    () -> exportSampleUtils == null ? null : exportSampleUtils.gpuHeightScan());
         } else {
             terrainExportHeight = null;
         }

@@ -18,7 +18,6 @@ import net.minecraft.world.level.levelgen.RandomState;
 
 import org.jetbrains.annotations.Nullable;
 
-import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -51,13 +50,22 @@ import java.util.List;
 public class SurfaceEstimateWorkUnit extends WorkUnit {
 
     /**
-     * Sampling lattice spacing in quads; 4 = one estimate per 16 blocks.
-     * The estimate is interpolated bilinearly, so this smooths two noise
-     * cells together; measured against lod=1 it costs ~0.8 blocks of mean
-     * error (against the bound's own ~12-block mean error from the real
-     * surface) and cuts the region fill to a quarter.
+     * Sampling lattice spacing in quads for the normal tiers; 4 = one
+     * estimate per 16 blocks.  The estimate is interpolated bilinearly, so
+     * this smooths two noise cells together; measured against lod=1 it costs
+     * ~0.8 blocks of mean error (against the bound's own ~12-block mean error
+     * from the real surface) and cuts the region fill to a quarter.
      */
     private static final int ESTIMATE_LOD = 4;
+
+    /**
+     * Ultra samples one estimate per quart (4 blocks) instead of per 16
+     * blocks.  The biome-view shading is the only consumer of this pass when
+     * no exact height layer is sampled, and at 16 blocks its relief is a set
+     * of broad blobs; the quart lattice matches what the renderer can show.
+     * The region fill costs 16x the normal tier, so this is opt-in quality.
+     */
+    private static final int ESTIMATE_LOD_ULTRA = 1;
 
     private static final ThreadLocal<CachedField> CACHED = new ThreadLocal<>();
 
@@ -77,23 +85,30 @@ public class SurfaceEstimateWorkUnit extends WorkUnit {
         this.numChunks = numChunks;
     }
 
-    /** Per-thread field, rebuilt when the world behind it changes. */
-    private record CachedField(RandomState randomState, SurfaceEstimateField field) {
+    /** Per-thread field, rebuilt when the world or the requested lattice changes. */
+    private record CachedField(RandomState randomState, int lod, SurfaceEstimateField field) {
     }
 
-    private static @Nullable SurfaceEstimateField fieldFor(SampleUtils utils) {
+    private int estimateLod() {
+        final WorldPreviewConfig config = workManager.config();
+        return config.biomeTerrainShading && config.biomeTerrainShadingQuality >= 3
+                ? ESTIMATE_LOD_ULTRA : ESTIMATE_LOD;
+    }
+
+    private static @Nullable SurfaceEstimateField fieldFor(SampleUtils utils, int lod) {
         final NoiseGeneratorSettings settings = utils.noiseGeneratorSettings();
         final RandomState randomState = utils.randomState();
         if (settings == null || randomState == null) {
             return null;
         }
         final CachedField cached = CACHED.get();
-        if (cached != null && cached.randomState() == randomState) {
+        if (cached != null && cached.randomState() == randomState && cached.lod() == lod) {
             return cached.field();
         }
-        final SurfaceEstimateField field =
-                new SurfaceEstimateField(randomState, settings, ESTIMATE_LOD);
-        CACHED.set(new CachedField(randomState, field));
+        final var gpu = utils.gpuHeightScan();
+        final SurfaceEstimateField field = new SurfaceEstimateField(randomState, settings, lod,
+                gpu == null ? null : gpu::trySurfaceEstimateGrid);
+        CACHED.set(new CachedField(randomState, lod, field));
         return field;
     }
 
@@ -103,7 +118,7 @@ public class SurfaceEstimateWorkUnit extends WorkUnit {
         if (settings == null) {
             return List.of();
         }
-        final SurfaceEstimateField field = fieldFor(sampleUtils);
+        final SurfaceEstimateField field = fieldFor(sampleUtils, estimateLod());
         if (field == null || field.isUnavailable()) {
             // No usable estimate in this dimension (the nether's shared
             // router fills the surface slot with zero): write nothing, so the
@@ -114,7 +129,7 @@ public class SurfaceEstimateWorkUnit extends WorkUnit {
 
         final WorkResult result = new WorkResult(
                 this, QuartPos.fromBlock(0), primarySection,
-                new ArrayList<>(numChunks * numChunks * 16), List.of());
+                new BlockResultBuffer(numChunks * numChunks * 16), List.of());
 
         final int minBlockX = chunkPos.getMinBlockX();
         final int minBlockZ = chunkPos.getMinBlockZ();
@@ -133,7 +148,7 @@ public class SurfaceEstimateWorkUnit extends WorkUnit {
             for (int bz = 0; bz < spanBlocks; bz += stride) {
                 final int blockX = minBlockX + bx;
                 final int blockZ = minBlockZ + bz;
-                final float estimate = field.sampleBlock(blockX, blockZ);
+                final float estimate = field.sampleBlock(blockX, blockZ, this::isCanceled);
                 if (Float.isNaN(estimate)) {
                     continue;
                 }

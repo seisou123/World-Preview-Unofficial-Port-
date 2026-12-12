@@ -76,7 +76,11 @@
   "world_preview.settings.general.biome_terrain_shading": "Sombreamento de terreno na vista de biomas",
   "world_preview.settings.general.biome_terrain_shading.tooltip": "Multiplica as cores da vista de biomas pela iluminação solar simulada calculada a partir da camada de altura, para que o mapa mostre relevo. Usa as definições de azimute, altitude, luz ambiente e exagero do sombreamento.\n\nA altura vem de uma camada de altura amostrada quando existe; caso contrário, da estimativa de superfície (esta definição ativa essa passagem). A estimativa é um limite, não a superfície, pelo que o relevo é aproximado até uma varredura exata a substituir.\n\n§7Desligado por omissão; altera as cores do mapa de biomas.§r",
   "world_preview.settings.general.biome_terrain_shading_quality": "Qualidade do sombreamento",
-  "world_preview.settings.general.biome_terrain_shading_quality.tooltip": "Densidade com que a vista de biomas amostra a camada de altura para o sombreamento do relevo. §lMuito alta§r interpola a camada de altura para o dobro da resolução, §lAlta§r usa-a como está, §lMédia§r um em cada dois pontos e §lBaixa§r um em cada quatro; níveis mais baixos tornam o relevo mais grosseiro e reduzem o custo do sombreamento.\n\nAs cores dos biomas mantêm a resolução completa em todos os níveis.\n\n§7Só se aplica enquanto o sombreamento de terreno na vista de biomas estiver ligado.§r",
+  "world_preview.settings.general.biome_terrain_shading_quality.tooltip": "Densidade com que a vista de biomas amostra a camada de altura para o sombreamento do relevo. §lBaixa§r um em cada dois pontos, §lAlta§r usa o campo amostrado completo e §lMuito alta§r sombreia um ponto por píxel de textura com o intervalo solar mais amplo. Níveis mais baixos tornam o relevo mais grosseiro e reduzem o custo.\n\nAs cores dos biomas mantêm a resolução completa em todos os níveis; o nível Muito alta e a paleta de terreno alteram-nas.\n\n§7Só se aplica enquanto o sombreamento de terreno na vista de biomas estiver ligado.§r",
+  "world_preview.settings.general.biome_terrain_palette": "Paleta de terreno na vista de biomas",
+  "world_preview.settings.general.biome_terrain_palette.tooltip": "Substitui as cores dos biomas por uma paleta baseada na altura (profundidade da água, areia, erva, rocha, neve) e um dither por píxel, para que a vista de biomas se leia como um mapa de terreno. Ligar isto também faz a amostragem da camada de altura exata, pelo que as cores seguem elevações reais em vez da estimativa rápida; a qualidade do sombreamento controla a resolução do relevo. Independente do sombreamento de terreno na vista de biomas.
+
+§7Desligado por predefinição.§r",
   "world_preview.settings.general.biome_terrain_shading_quality.low": "Baixa",
   "world_preview.settings.general.biome_terrain_shading_quality.medium": "Média",
   "world_preview.settings.general.biome_terrain_shading_quality.high": "Alta",
@@ -92,7 +96,7 @@
   "world_preview.settings.general.frametime": "Mostrar o tempo de fotograma",
   "world_preview.settings.general.frametime.tooltip": "Mostrar o tempo de fotograma da renderização da visualização",
   "world_preview.settings.general.minimap": "Mostrar minimapa",
-  "world_preview.settings.general.minimap.tooltip": "Mostrar um pequeno mapa geral no canto da visualização, indicando a posição da área visível dentro de toda a área amostrada",
+  "world_preview.settings.general.minimap.tooltip": "Mostrar um pequeno mapa geral no canto da visualização, indicando a posição da área visível dentro de toda a área amostrada. Clique ou arraste o minimapa para ir até lá.",
   "world_preview.settings.general.statistics": "Mostrar estatísticas de geração",
   "world_preview.settings.general.statistics.tooltip": "Mostrar o progresso da amostragem em tempo real, a contagem de biomas e estruturas, o número de threads e a cobertura da camada atual",
   "world_preview.settings.general.coordinates": "Mostrar coordenadas",
