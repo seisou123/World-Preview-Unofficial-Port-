@@ -152,13 +152,7 @@ rather than finished.
 
 ## Usage
 
-> The screenshots in this section are placeholders, still to be redrawn for the current UI. The
-> notes below name the file each one will use.
-
 *World Preview* adds a `Preview` tab to the Singleplayer menu.
-
-> `img/preview-tab.png` — the Preview tab with its sidebar (Biomes / Structures / Seeds /
-> Analysis), the map, and the scale bar at the bottom-left.
 
 Opening it samples a random seed and draws a biome map. By default the Overworld is previewed,
 structures and the heightmap are off, and no noise samples are stored — all of that is
@@ -191,15 +185,10 @@ Switch from the toolbar in the preview:
 Structures are not a view of their own: once structure sampling is on, individual structure types
 are toggled from the structures list.
 
-> One per mode: `img/render-biomes.png`, `img/render-structures.png`, `img/render-heightmap.png`,
-> `img/render-y-int.png`, `img/render-noise.png`.
-
 ### Seed tools
 
 The `Seeds` button in the sidebar opens the seed hub: the seed box with Random and Save, the
 search criteria, and the results / history / favourites / saved-seeds tabs.
-
-> `img/seeds-hub.png` — the criteria panel on the left and the tabbed results panel on the right.
 
 ### World analysis
 
@@ -208,14 +197,10 @@ The `Analysis` button opens the analysis screen; it is shown by default and can 
 right-hand panel switches between a terrain profile, a height chart and a biome-share
 breakdown, next to a stats panel.
 
-> `img/analysis.png` — the analysis screen with its region controls and chart tabs.
-
 ### In-game preview
 
 For singleplayer worlds a button is added to the pause menu, so you can open the preview
 without leaving the world.
-
-> `img/ingame.png` — the preview opened from the pause menu.
 
 ---
 
