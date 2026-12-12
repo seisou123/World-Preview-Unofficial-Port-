@@ -11,7 +11,6 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.QuartPos;
 import net.minecraft.world.level.ChunkPos;
 import caeruleusTait.world.preview.backend.analysis.Region;
-import caeruleusTait.world.preview.backend.color.ColorMap;
 
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
@@ -332,6 +331,22 @@ public class PreviewStorage {
     public void getRawData4Band(int minQuartX, int minQuartZ, int stepQuart,
                                 int width, int height,
                                 int dataQuartY, int completionQuartY, long flags, short[] out) {
+        getRawData4Band(minQuartX, minQuartZ, stepQuart, width, height,
+                dataQuartY, completionQuartY, flags, out, false);
+    }
+
+    /** Block-coordinate variant for bands whose pixel spacing is not quart-aligned. */
+    public void getRawData4BandBlocks(int minBlockX, int minBlockZ, int stepBlock,
+                                     int width, int height,
+                                     int dataQuartY, int completionQuartY, long flags, short[] out) {
+        getRawData4Band(minBlockX, minBlockZ, stepBlock, width, height,
+                dataQuartY, completionQuartY, flags, out, true);
+    }
+
+    private void getRawData4Band(int minX, int minZ, int step,
+                                 int width, int height,
+                                 int dataQuartY, int completionQuartY, long flags, short[] out,
+                                 boolean blockCoordinates) {
         final int completionIndex = indexYOrNegative(QuartPos.toBlock(completionQuartY));
         if (completionIndex < 0) {
             return;
@@ -339,9 +354,11 @@ public class PreviewStorage {
         final boolean[] completed = new boolean[width * height];
         synchronized (blocks[completionIndex]) {
             for (int row = 0; row < height; row++) {
-                final int qz = minQuartZ + row * stepQuart;
+                final int sampleZ = minZ + row * step;
+                final int qz = blockCoordinates ? QuartPos.fromBlock(sampleZ) : sampleZ;
                 for (int col = 0; col < width; col++) {
-                    final int qx = minQuartX + col * stepQuart;
+                    final int sampleX = minX + col * step;
+                    final int qx = blockCoordinates ? QuartPos.fromBlock(sampleX) : sampleX;
                     final PreviewBlock block =
                             blocks[completionIndex].get(quartPosToSectionLong(qx, qz, flags));
                     if (block == null) {
@@ -357,6 +374,7 @@ public class PreviewStorage {
                     ));
                 }
             }
+
         }
         final int dataIndex = indexYOrNegative(QuartPos.toBlock(dataQuartY));
         if (dataIndex < 0) {
@@ -367,8 +385,10 @@ public class PreviewStorage {
                 if (!completed[i]) {
                     continue;
                 }
-                final int qx = minQuartX + (i % width) * stepQuart;
-                final int qz = minQuartZ + (i / width) * stepQuart;
+                final int sampleX = minX + (i % width) * step;
+                final int sampleZ = minZ + (i / width) * step;
+                final int qx = blockCoordinates ? QuartPos.fromBlock(sampleX) : sampleX;
+                final int qz = blockCoordinates ? QuartPos.fromBlock(sampleZ) : sampleZ;
                 final PreviewBlock block =
                         blocks[dataIndex].get(quartPosToSectionLong(qx, qz, flags));
                 if (block == null) {
@@ -804,89 +824,127 @@ public class PreviewStorage {
     }
 
     /**
-     * Fills a minimap NativeImage with biome colors from sampled data.
+     * Bounds of the biome cells that actually hold a sample on the given
+     * layer, in block coordinates, or {@code null} when the layer has no
+     * samples at all.
      *
-     * @param y          The block Y coordinate to sample
-     * @param sampledMinX Block X of the sampled area's left edge
-     * @param sampledMinZ Block Z of the sampled area's top edge
-     * @param sampledW   Width of the sampled area in blocks
-     * @param sampledH   Height of the sampled area in blocks
-     * @param colorMap   Map from biome ID to ARGB color
-     * @param img        The NativeImage to fill
-     * @param imgW       Width of the image
-     * @param imgH       Height of the image
+     * <p>{@link #sampledBounds(int, long)} reports the extent of the section
+     * grid, which includes cells that were never written: a layer whose
+     * sampling stopped at the edge of a section still claims that full
+     * section and leaves a wide empty margin around the data.  The minimap
+     * needs the data's own extent so the picture fills its frame instead of
+     * floating in dead space.
      */
-    public void fillMinimapImage(int y, int sampledMinX, int sampledMinZ, int sampledW, int sampledH,
-                                  int[] colorMap, com.mojang.blaze3d.platform.NativeImage img, int imgW, int imgH) {
+    public int[] minimapBounds(int y) {
         final int indexY = (y - yMin) >> Y_BLOCK_SHIFT;
-        if (indexY < 0 || indexY >= blocks.length) return;
+        if (indexY < 0 || indexY >= blocks.length) return null;
 
-        final int quartY = QuartPos.fromBlock(y);
-
+        int minX = Integer.MAX_VALUE;
+        int minZ = Integer.MAX_VALUE;
+        int maxX = Integer.MIN_VALUE;
+        int maxZ = Integer.MIN_VALUE;
         synchronized (blocks[indexY]) {
             for (var entry : blocks[indexY].long2ObjectEntrySet()) {
-                final long key = entry.getLongKey();
-                final long flags = (key >> FLAG_SHIFT) & FLAG_MASK;
-                if (flags != FLAG_BIOME) continue;
-
-                final PreviewBlock block = entry.getValue();
-                final PreviewSection[] secs = block.sectionsRaw();
-                for (PreviewSection section : secs) {
+                if (((entry.getLongKey() >> FLAG_SHIFT) & FLAG_MASK) != FLAG_BIOME) continue;
+                for (PreviewSection section : entry.getValue().sectionsRaw()) {
                     if (section == null) continue;
-
-                    final int secQuartX = section.quartX();
-                    final int secQuartZ = section.quartZ();
-
-                    // Batch optimization: merge consecutive same-color pixels
-                    // along the Z axis to reduce JNI fillRect calls.
-                    for (int qx = 0; qx < PreviewSection.SIZE; qx++) {
-                        int batchStartPy = -1;
-                        int batchEndPy = -1;
-                        int batchColor = 0;
-                        for (int qz = 0; qz < PreviewSection.SIZE; qz++) {
-                            short biomeId = section.get(qx, qz);
-                            int blockX = QuartPos.toBlock(secQuartX + qx);
-                            int blockZ = QuartPos.toBlock(secQuartZ + qz);
-                            int py = (int)((float)(blockZ - sampledMinZ) / sampledH * imgH);
-                            boolean inBounds = py >= 0 && py < imgH;
-
-                            if (biomeId < 0 || biomeId >= colorMap.length || !inBounds) {
-                                // Flush batch
-                                if (batchEndPy > batchStartPy) {
-                                    int px = (int)((float)(QuartPos.toBlock(secQuartX + qx) - sampledMinX) / sampledW * imgW);
-                                    img.fillRect(px, batchStartPy, 1, batchEndPy - batchStartPy, ColorMap.argbToAbgr(batchColor));
-                                }
-                                batchStartPy = -1;
-                                continue;
-                            }
-
-                            int color = colorMap[biomeId];
-                            int px = (int)((float)(blockX - sampledMinX) / sampledW * imgW);
-                            if (px < 0 || px >= imgW) {
-                                batchStartPy = -1;
-                                continue;
-                            }
-
-                            if (batchStartPy == -1 || color != batchColor) {
-                                // Flush previous batch
-                                if (batchEndPy > batchStartPy) {
-                                    img.fillRect(px, batchStartPy, 1, batchEndPy - batchStartPy, ColorMap.argbToAbgr(batchColor));
-                                }
-                                batchStartPy = py;
-                                batchColor = color;
-                            }
-                            batchEndPy = py + 1;
-                        }
-                        // Flush remaining batch
-                        if (batchEndPy > batchStartPy && batchStartPy >= 0) {
-                            int px = (int)((float)(QuartPos.toBlock(secQuartX + qx) - sampledMinX) / sampledW * imgW);
-                            if (px >= 0 && px < imgW) {
-                                img.fillRect(px, batchStartPy, 1, batchEndPy - batchStartPy, ColorMap.argbToAbgr(batchColor));
-                            }
+                    final int originX = QuartPos.toBlock(section.quartX());
+                    final int originZ = QuartPos.toBlock(section.quartZ());
+                    // Walk the stored lattice, not every quart: a compressed
+                    // section holds one value per stride-sized cell anyway.
+                    final int stride = PreviewSection.SIZE / section.size();
+                    for (int x = 0; x < PreviewSection.SIZE; x += stride) {
+                        for (int z = 0; z < PreviewSection.SIZE; z += stride) {
+                            if (section.get(x, z) < 0) continue;
+                            final int blockX = originX + (x << 2);
+                            final int blockZ = originZ + (z << 2);
+                            if (blockX < minX) minX = blockX;
+                            if (blockZ < minZ) minZ = blockZ;
+                            if (blockX + 4 > maxX) maxX = blockX + 4;
+                            if (blockZ + 4 > maxZ) maxZ = blockZ + 4;
                         }
                     }
                 }
             }
         }
+        return minX == Integer.MAX_VALUE ? null : new int[]{minX, minZ, maxX, maxZ};
+    }
+
+    /**
+     * Rasterises the biome layer into {@code img} covering the given block
+     * rectangle, one nearest sample per output pixel.
+     *
+     * <p>Every pixel is owned by the section that contains its centre, so the
+     * result does not depend on section storage order and does not change
+     * between frames while the same data is sampled.  The previous painter let
+     * every section that projected onto a pixel overwrite the last one in hash
+     * order, which is why biome borders looked like noise and the picture
+     * shimmered during loading.
+     *
+     * <p>Pixels without any sample keep the caller's background colour: an
+     * unsampled area reads as "not loaded yet" (dark), exactly like the main
+     * map, instead of being back-filled with a neighbour's biome.
+     *
+     * @param y          block Y of the layer to sample
+     * @param sampledMinX block X of the left edge of the mapped area
+     * @param sampledMinZ block Z of the top edge of the mapped area
+     * @param sampledW   width of the mapped area in blocks
+     * @param sampledH   height of the mapped area in blocks
+     * @param colorMap   biome id to ARGB colour
+     * @param img        image to paint into
+     * @param imgW       image width in pixels
+     * @param imgH       image height in pixels
+     */
+    public void fillMinimapImage(int y, int sampledMinX, int sampledMinZ, int sampledW, int sampledH,
+                                  int[] colorMap, com.mojang.blaze3d.platform.NativeImage img, int imgW, int imgH) {
+        if (sampledW <= 0 || sampledH <= 0 || imgW <= 0 || imgH <= 0) return;
+        final int indexY = (y - yMin) >> Y_BLOCK_SHIFT;
+        if (indexY < 0 || indexY >= blocks.length) return;
+
+        final List<PreviewSection> sections = new ArrayList<>();
+        synchronized (blocks[indexY]) {
+            for (var entry : blocks[indexY].long2ObjectEntrySet()) {
+                if (((entry.getLongKey() >> FLAG_SHIFT) & FLAG_MASK) != FLAG_BIOME) continue;
+                for (PreviewSection section : entry.getValue().sectionsRaw()) {
+                    if (section != null) sections.add(section);
+                }
+            }
+        }
+
+        final MinimapRaster raster = new MinimapRaster(imgW, imgH);
+        final int sectionBlocks = PreviewSection.SIZE << 2;
+        for (PreviewSection section : sections) {
+            final int originX = QuartPos.toBlock(section.quartX());
+            final int originZ = QuartPos.toBlock(section.quartZ());
+            // The per-pixel centre test below is what assigns ownership; these
+            // bounds only stop the loop from walking the whole image per section.
+            final int px0 = Math.max(0, pixelFloor(originX - sampledMinX, sampledW, imgW));
+            final int px1 = Math.min(imgW, pixelFloor(originX + sectionBlocks - sampledMinX, sampledW, imgW) + 1);
+            final int py0 = Math.max(0, pixelFloor(originZ - sampledMinZ, sampledH, imgH));
+            final int py1 = Math.min(imgH, pixelFloor(originZ + sectionBlocks - sampledMinZ, sampledH, imgH) + 1);
+
+            for (int py = py0; py < py1; py++) {
+                final int qz = ((sampledMinZ + pixelCenter(py, sampledH, imgH)) - originZ) >> 2;
+                if (qz < 0 || qz >= PreviewSection.SIZE) continue;
+                for (int px = px0; px < px1; px++) {
+                    final int qx = ((sampledMinX + pixelCenter(px, sampledW, imgW)) - originX) >> 2;
+                    if (qx < 0 || qx >= PreviewSection.SIZE) continue;
+                    final short biomeId = section.get(qx, qz);
+                    if (biomeId < 0 || biomeId >= colorMap.length) continue;
+                    raster.set(px, py, colorMap[biomeId]);
+                }
+            }
+        }
+        raster.writeTo(img);
+    }
+
+    /** Block offset of the centre of pixel {@code pixel} inside a block span. */
+    private static int pixelCenter(int pixel, int spanBlocks, int pixels) {
+        return (int) (((2L * pixel + 1L) * spanBlocks) / (2L * pixels));
+    }
+
+    /** Index of the pixel containing the block at {@code offset} from the origin. */
+    private static int pixelFloor(int offset, int spanBlocks, int pixels) {
+        return (int) Math.floorDiv((long) offset * pixels, (long) spanBlocks);
     }
 }

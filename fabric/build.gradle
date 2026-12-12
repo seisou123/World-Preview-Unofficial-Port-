@@ -56,6 +56,9 @@ dependencies {
 
 	modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
 
+	// Optional runtime compatibility; the config library is not bundled or required.
+	compileOnly "maven.modrinth:forge-config-api-port:NqVx7ywO" // 21.1.3, Minecraft 1.21.1
+
 	testImplementation 'org.junit.jupiter:junit-jupiter:5.11.4'
 	testRuntimeOnly 'org.junit.platform:junit-platform-launcher:1.11.4'
 }

@@ -140,6 +140,53 @@ class TerrainMapExporterFactsExportTest {
     }
 
     @Test
+    void nonFlatHeightmapDoesNotEnableContoursOnTerrainImage() throws Exception {
+        TerrainMapExporter exporter = new TerrainMapExporter(1);
+        TerrainMapExporter.BatchHeightProbe probe = new TerrainMapExporter.BatchHeightProbe() {
+            @Override
+            public void fillGrid(int originX, int originZ, int step, int width, int height, int[] out,
+                                 java.util.function.BooleanSupplier cancelled) {
+                for (int z = 0; z < height; z++) {
+                    for (int x = 0; x < width; x++) {
+                        out[z * width + x] = -32 + Math.floorMod(originX + x * step, 128)
+                                + Math.floorMod(originZ + z * step, 64);
+                    }
+                }
+            }
+
+            @Override
+            public Integer heightAt(int blockX, int blockZ) {
+                throw new AssertionError("the batch probe must supply the height channel");
+            }
+        };
+        for (int stride : new int[]{1, 2, 4}) {
+            TerrainExportSpec spec = new TerrainExportSpec(256, 16, -17, 31,
+                    false, 10, 0, true, TerrainExportColorMode.CATEGORY,
+                    TerrainExportSpec.DEFAULT_EXPORT_Y, stride);
+            TerrainMapExporter.Result result = exporter.export(spec, plainsSampler(),
+                    TerrainMapExporter.categories(null), probe, null, null, Y_MIN, Y_MAX,
+                    tempDir, "height_only_" + stride + "_", () -> false, p -> { });
+            java.awt.image.BufferedImage terrain = javax.imageio.ImageIO.read(result.pngPath().toFile());
+            Path heightPath = result.pngPath().resolveSibling(
+                    result.pngPath().getFileName().toString().replace(".png", "_height.png"));
+            java.awt.image.BufferedImage heightmap = javax.imageio.ImageIO.read(heightPath.toFile());
+            int firstGray = heightmap.getRaster().getSample(0, 0, 0);
+            boolean varied = false;
+            for (int y = 0; y < spec.imageHeight(); y++) {
+                for (int x = 0; x < spec.imageWidth(); x++) {
+                    assertEquals(TerrainCategory.PLAINS.argbColor(), terrain.getRGB(x, y),
+                            "heightmap alone must not draw contours, stride=" + stride);
+                    varied |= heightmap.getRaster().getSample(x, y, 0) != firstGray;
+                }
+            }
+            assertTrue(varied, "the regression must exercise a non-flat heightmap, stride=" + stride);
+            String metadata = Files.readString(result.metadataPath());
+            assertTrue(metadata.contains("\"exportContours\": false"));
+            assertTrue(metadata.contains("\"exportHeightmap\": true"));
+        }
+    }
+
+    @Test
     void factsHitPaintsStorageCategoryColor() throws Exception {
         // Storage id 1 -> OCEAN, while the noise sampler would say PLAINS.
         TerrainMapExporter.BiomeFacts facts = new TerrainMapExporter.BiomeFacts(

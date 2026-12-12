@@ -1,10 +1,12 @@
 {
   "required": true,
   "package": "caeruleusTait.world.preview.mixin",
+  "plugin": "caeruleusTait.world.preview.mixin.WorldPreviewMixinPlugin",
   "minVersion": "0.8",
   "compatibilityLevel": "JAVA_21",
   "mixins": [
     "ChunkGeneratorStructureStateMixin",
+    "ForgeConfigValueMixin",
     "MinecraftServerAccessor",
     "NoiseBasedAquiferMixin",
     "NoiseBasedChunkGeneratorAccessor",

@@ -162,28 +162,33 @@ public final class HillshadeRenderer {
      * @return Blended ABGR color
      */
     public static int applyShade(int baseColor, byte shade) {
-        float factor = (shade & 0xFF) / 128f; // 0.0 ~ 2.0
-        if (factor > 1f) {
-            // Brightness boost: interpolate toward white
-            float boost = (factor - 1f) * 0.3f; // Limit boost magnitude
-            int a = (baseColor >> 24) & 0xFF;
-            int b = (baseColor >> 16) & 0xFF;
-            int g = (baseColor >> 8) & 0xFF;
-            int r = baseColor & 0xFF;
-            b = Math.min(255, (int) (b + (255 - b) * boost));
-            g = Math.min(255, (int) (g + (255 - g) * boost));
-            r = Math.min(255, (int) (r + (255 - r) * boost));
-            return (a << 24) | (b << 16) | (g << 8) | r;
-        } else {
-            // Brightness attenuation: multiply directly
-            int a = (baseColor >> 24) & 0xFF;
-            int b = (baseColor >> 16) & 0xFF;
-            int g = (baseColor >> 8) & 0xFF;
-            int r = baseColor & 0xFF;
-            b = (int) (b * factor);
-            g = (int) (g * factor);
-            r = (int) (r * factor);
-            return (a << 24) | (b << 16) | (g << 8) | r;
+        final int row = (shade & 0xFF) << 8;
+        final byte[] channels = LegacyShade.CHANNELS;
+        return (baseColor & 0xFF000000)
+                | ((channels[row | ((baseColor >>> 16) & 0xFF)] & 0xFF) << 16)
+                | ((channels[row | ((baseColor >>> 8) & 0xFF)] & 0xFF) << 8)
+                | (channels[row | (baseColor & 0xFF)] & 0xFF);
+    }
+
+    /** One exact 64 KiB channel table for the fixed legacy neutral value. */
+    private static final class LegacyShade {
+        private static final byte[] CHANNELS = buildChannels();
+
+        private static byte[] buildChannels() {
+            final byte[] channels = new byte[256 * 256];
+            for (int shade = 0; shade < 256; shade++) {
+                final float factor = shade / 128f;
+                final float boost = (factor - 1f) * 0.3f;
+                for (int channel = 0; channel < 256; channel++) {
+                    // The cast follows the addition, matching the scalar
+                    // highlight expression and its float rounding exactly.
+                    final int value = factor > 1f
+                            ? Math.min(255, (int) (channel + (255 - channel) * boost))
+                            : (int) (channel * factor);
+                    channels[(shade << 8) | channel] = (byte) value;
+                }
+            }
+            return channels;
         }
     }
 

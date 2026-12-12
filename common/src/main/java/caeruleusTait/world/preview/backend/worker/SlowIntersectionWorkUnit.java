@@ -51,7 +51,7 @@ public class SlowIntersectionWorkUnit extends WorkUnit {
                             this,
                             QuartPos.fromBlock(y),
                             y == this.y ? primarySection : storage.section4(chunkPos, y, flags()),
-                            new ArrayList<>(16),
+                            new BlockResultBuffer(16),
                             List.of()
                     )
             );

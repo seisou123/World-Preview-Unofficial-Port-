@@ -48,11 +48,7 @@ public class RefineFullSampler implements ChunkSampler {
 
     @Override
     public void expandRaw(BlockPos pos, short raw, WorkResult result) {
-        result.results().add(new WorkResult.BlockResult(
-                QuartPos.fromBlock(pos.getX()),
-                QuartPos.fromBlock(pos.getZ()),
-                raw
-        ));
+        result.add(QuartPos.fromBlock(pos.getX()), QuartPos.fromBlock(pos.getZ()), raw);
     }
 
     @Override

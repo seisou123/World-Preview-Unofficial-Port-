@@ -80,7 +80,7 @@
   "world_preview.settings.general.frametime": "Показывать время кадра",
   "world_preview.settings.general.frametime.tooltip": "Показывает время кадра предпросмотра рендера",
   "world_preview.settings.general.minimap": "Показывать мини-карту",
-  "world_preview.settings.general.minimap.tooltip": "Показывать в углу предпросмотра небольшую обзорную карту с положением текущей видимой области во всей области выборки",
+  "world_preview.settings.general.minimap.tooltip": "Показывать в углу предпросмотра небольшую обзорную карту с положением текущей видимой области во всей области выборки. Нажмите или перетащите мини-карту, чтобы перейти.",
   "world_preview.settings.general.statistics": "Показывать статистику генерации",
   "world_preview.settings.general.statistics.tooltip": "Показывать в реальном времени прогресс выборки, количество биомов и структур, число потоков и покрытие текущего слоя",
   "world_preview.settings.general.coordinates": "Показывать координаты",

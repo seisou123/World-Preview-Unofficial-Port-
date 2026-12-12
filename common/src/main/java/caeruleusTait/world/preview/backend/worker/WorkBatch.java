@@ -75,7 +75,9 @@ public class WorkBatch {
 
     public void cancel() {
         isCanceled = true;
-        // Delegate cancellation to all work units via TaskGroup
+        // WorkManager fills this list after constructing the batch, so the
+        // TaskGroup's constructor-time members may not include any live units.
+        workUnits.forEach(WorkUnit::cancel);
         taskGroup.cancelAll();
     }
 
@@ -126,6 +128,9 @@ public class WorkBatch {
             List<WorkUnit> doneUnits = new ArrayList<>();
             int failures = 0;
             for (WorkUnit unit : workUnits) {
+                if (isCanceled()) {
+                    break;
+                }
                 try {
                     res.addAll(unit.work());
                     if (!unit.wasInterrupted()) {
@@ -240,13 +245,16 @@ public class WorkBatch {
             PreviewSection section = workResult.section();
             PreviewSection.AccessData offsetData = section.calcQuartOffsetData(qStartX, qStartZ, qStartX + 4, qStartZ + 4);
 
-            // Assume that one chunk always fits
-            for (var x : workResult.results()) {
-                section.set(
-                        offsetData.minX() + x.quartX() - qStartX,
-                        offsetData.minZ() + x.quartZ() - qStartZ,
-                        x.value()
-                );
+            if (workResult.results() instanceof BlockResultBuffer buffer) {
+                section.setAll(buffer, false);
+            } else {
+                for (var x : workResult.results()) {
+                    section.set(
+                            offsetData.minX() + x.quartX() - qStartX,
+                            offsetData.minZ() + x.quartZ() - qStartZ,
+                            x.value()
+                    );
+                }
             }
 
             for (Pair<ResourceLocation, StructureStart> x : workResult.structures()) {

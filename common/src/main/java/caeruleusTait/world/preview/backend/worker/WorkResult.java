@@ -15,5 +15,13 @@ public record WorkResult(
         List<com.mojang.datafixers.util.Pair<net.minecraft.resources.ResourceLocation, StructureStart>> structures
 ) {
 
+    public void add(int quartX, int quartZ, short value) {
+        if (results instanceof BlockResultBuffer buffer) {
+            buffer.add(quartX, quartZ, value);
+        } else {
+            results.add(new BlockResult(quartX, quartZ, value));
+        }
+    }
+
     public record BlockResult(int quartX, int quartZ, short value) {}
 }

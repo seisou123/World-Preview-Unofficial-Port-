@@ -222,8 +222,7 @@ final class TerrainExportGateway {
                 // -1 is the exporter's "unknown" sentinel; storage keeps
                 // Short.MIN_VALUE, so unmapped cells translate after the read.
                 java.util.Arrays.fill(out, Short.MIN_VALUE);
-                storage.getRawData4Band(net.minecraft.core.QuartPos.fromBlock(minBlockX),
-                        net.minecraft.core.QuartPos.fromBlock(minBlockZ), step >> 2, width, height,
+                storage.getRawData4BandBlocks(minBlockX, minBlockZ, step, width, height,
                         dataQuartY, completionQuartY,
                         caeruleusTait.world.preview.backend.storage.PreviewStorage.FLAG_BIOME, out);
                 for (int i = 0; i < out.length; i++) {

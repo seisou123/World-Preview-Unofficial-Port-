@@ -80,7 +80,7 @@
   "world_preview.settings.general.frametime": "Mostrar o tempo de fotograma",
   "world_preview.settings.general.frametime.tooltip": "Mostrar o tempo de fotograma da renderização da visualização",
   "world_preview.settings.general.minimap": "Mostrar minimapa",
-  "world_preview.settings.general.minimap.tooltip": "Mostrar um pequeno mapa geral no canto da visualização, indicando a posição da área visível dentro de toda a área amostrada",
+  "world_preview.settings.general.minimap.tooltip": "Mostrar um pequeno mapa geral no canto da visualização, indicando a posição da área visível dentro de toda a área amostrada. Clique ou arraste o minimapa para ir até lá.",
   "world_preview.settings.general.statistics": "Mostrar estatísticas de geração",
   "world_preview.settings.general.statistics.tooltip": "Mostrar o progresso da amostragem em tempo real, a contagem de biomas e estruturas, o número de threads e a cobertura da camada atual",
   "world_preview.settings.general.coordinates": "Mostrar coordenadas",

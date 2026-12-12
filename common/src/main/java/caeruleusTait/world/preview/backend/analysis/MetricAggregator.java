@@ -1,10 +1,10 @@
 package caeruleusTait.world.preview.backend.analysis;
 
+import it.unimi.dsi.fastutil.longs.Long2ShortOpenHashMap;
+import it.unimi.dsi.fastutil.shorts.Short2LongOpenHashMap;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.Arrays;
-import java.util.HashMap;
-import java.util.Map;
 import java.util.OptionalDouble;
 import java.util.OptionalInt;
 
@@ -13,7 +13,7 @@ public final class MetricAggregator {
 
     private final long expectedSamples;
     private final int sampleStep;
-    private final Map<Short, Long> biomeCounts = new HashMap<>();
+    private final Short2LongOpenHashMap biomeCounts = new Short2LongOpenHashMap();
     /**
      * Persistent sample grid: a new sample pairs immediately with the
      * already-present neighbors at (x±step, z) / (x, z±step), so each
@@ -21,7 +21,9 @@ public final class MetricAggregator {
      * endpoint arrives — regardless of worker completion order. Snapshots
      * never recompute slopes.
      */
-    private final Map<Long, Short> heightByPos = new HashMap<>();
+    // Missing heights are never inserted, so MIN_VALUE can distinguish an
+    // absent neighbor without boxing keys/values or a second containsKey probe.
+    private final Long2ShortOpenHashMap heightByPos = new Long2ShortOpenHashMap();
     /** Height histogram, index = height & 0xFFFF (height is a short; world heights fit easily). */
     private final int[] heightHistogram = new int[65536];
     private int histMinY = Integer.MAX_VALUE;   // smallest height seen so far
@@ -53,6 +55,7 @@ public final class MetricAggregator {
         if (sampleStep < 1) throw new IllegalArgumentException("sampleStep must be at least 1");
         this.expectedSamples = expectedSamples;
         this.sampleStep = sampleStep;
+        heightByPos.defaultReturnValue(Short.MIN_VALUE);
     }
 
     public int sampleStep() {
@@ -106,7 +109,7 @@ public final class MetricAggregator {
     public void addSample(int x, int z, short biome, short height) {
         boolean biomePresent = biome != Short.MIN_VALUE;
         boolean heightPresent = height != Short.MIN_VALUE;
-        if (biomePresent) biomeCounts.merge(biome, 1L, Long::sum);
+        if (biomePresent) biomeCounts.addTo(biome, 1L);
         if (biomePresent || heightPresent) presentSamples++;
         snapshotDirty = true;
         if (!heightPresent) return;
@@ -122,14 +125,14 @@ public final class MetricAggregator {
         // Incremental slope pairing: each undirected +x/+z grid edge is counted
         // exactly once, at whichever endpoint arrives second (all four neighbor
         // directions are checked), so results are insertion-order independent.
-        Short left = heightByPos.get(pack(x - sampleStep, z));
-        if (left != null) addEdge(left, height);
-        Short right = heightByPos.get(pack(x + sampleStep, z));
-        if (right != null) addEdge(right, height);
-        Short up = heightByPos.get(pack(x, z - sampleStep));
-        if (up != null) addEdge(up, height);
-        Short down = heightByPos.get(pack(x, z + sampleStep));
-        if (down != null) addEdge(down, height);
+        short left = heightByPos.get(pack(x - sampleStep, z));
+        if (left != Short.MIN_VALUE) addEdge(left, height);
+        short right = heightByPos.get(pack(x + sampleStep, z));
+        if (right != Short.MIN_VALUE) addEdge(right, height);
+        short up = heightByPos.get(pack(x, z - sampleStep));
+        if (up != Short.MIN_VALUE) addEdge(up, height);
+        short down = heightByPos.get(pack(x, z + sampleStep));
+        if (down != Short.MIN_VALUE) addEdge(down, height);
         heightByPos.put(pack(x, z), height);
     }
 
