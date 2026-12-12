@@ -37,6 +37,7 @@ public class GeneralSettingsPage extends AbstractSettingsPage {
     private Checkbox surfaceEstimateBiomeWidget;
     private Checkbox biomeTerrainShadingWidget;
     private AbstractSliderButton biomeTerrainShadingQualityWidget;
+    private Checkbox biomeTerrainPaletteWidget;
 
     private AbstractSliderButton isolineBandsWidget;
     private final java.util.List<AbstractSliderButton> hillshadeSliders = new java.util.ArrayList<>();
@@ -253,10 +254,15 @@ public class GeneralSettingsPage extends AbstractSettingsPage {
         // Relief detail only: the biome colours stay at full resolution.
         biomeTerrainShadingQualityWidget = addSliderRowWidget(x, y, area,
                 SETTINGS_GENERAL_BIOME_TERRAIN_SHADING_QUALITY,
-                cfg.biomeTerrainShadingQuality, 0, 3,
+                cfg.biomeTerrainShadingQuality, 1, 3,
                 SETTINGS_GENERAL_BIOME_TERRAIN_SHADING_QUALITY_TOOLTIP,
                 val -> cfg.biomeTerrainShadingQuality = val,
                 GeneralSettingsPage::biomeShadingQualityName);
+        y += rowH;
+        biomeTerrainPaletteWidget = addCheckboxRowWidget(x, y,
+                SETTINGS_GENERAL_BIOME_TERRAIN_PALETTE, cfg.biomeTerrainPalette,
+                SETTINGS_GENERAL_BIOME_TERRAIN_PALETTE_TOOLTIP,
+                val -> cfg.biomeTerrainPalette = val);
         y += rowH;
         hillshadeSliders.add(addSliderRowWidget(x, y, area,
                 Component.translatable("world_preview.settings.general.hillshade_azimuth", (int) cfg.hillshadeAzimuth),
@@ -367,6 +373,7 @@ Minecraft.getInstance().player.sendSystemMessage(resultMsg);
         cfg.enableHillshade = defaults.enableHillshade;
         cfg.biomeTerrainShading = defaults.biomeTerrainShading;
         cfg.biomeTerrainShadingQuality = defaults.biomeTerrainShadingQuality;
+        cfg.biomeTerrainPalette = defaults.biomeTerrainPalette;
         cfg.hillshadeAzimuth = defaults.hillshadeAzimuth;
         cfg.hillshadeAltitude = defaults.hillshadeAltitude;
         cfg.hillshadeAmbient = defaults.hillshadeAmbient;
@@ -392,9 +399,10 @@ Minecraft.getInstance().player.sendSystemMessage(resultMsg);
         final boolean terrainHeightAvailable = heightViewAvailable || cfg.surfaceEstimateFill;
         syncEnabled(biomeTerrainShadingWidget, terrainHeightAvailable);
         syncEnabled(biomeTerrainShadingQualityWidget,
-                cfg.biomeTerrainShading && terrainHeightAvailable);
+                (cfg.biomeTerrainShading || cfg.biomeTerrainPalette) && terrainHeightAvailable);
+        syncEnabled(biomeTerrainPaletteWidget, terrainHeightAvailable);
         final boolean hillshadeActive = (cfg.enableHillshade && heightViewAvailable)
-                || (cfg.biomeTerrainShading && terrainHeightAvailable);
+                || ((cfg.biomeTerrainShading || cfg.biomeTerrainPalette) && terrainHeightAvailable);
         for (AbstractSliderButton slider : hillshadeSliders) {
             syncEnabled(slider, hillshadeActive);
         }
@@ -402,11 +410,10 @@ Minecraft.getInstance().player.sendSystemMessage(resultMsg);
         syncEnabled(contourMinorWidget, cfg.enableContours && heightViewAvailable);
     }
 
-    /** Slider message for a quality tier: 0 = low, 1 = medium, 2 = high, 3 = ultra. */
+    /** Slider message for a quality tier: 1 = low, 2 = high, 3 = ultra. */
     private static Component biomeShadingQualityName(int quality) {
         return switch (quality) {
-            case 0 -> Component.translatable("world_preview.settings.general.biome_terrain_shading_quality.low");
-            case 1 -> Component.translatable("world_preview.settings.general.biome_terrain_shading_quality.medium");
+            case 1 -> Component.translatable("world_preview.settings.general.biome_terrain_shading_quality.low");
             case 2 -> Component.translatable("world_preview.settings.general.biome_terrain_shading_quality.high");
             default -> Component.translatable("world_preview.settings.general.biome_terrain_shading_quality.ultra");
         };

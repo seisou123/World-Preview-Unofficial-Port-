@@ -16,6 +16,10 @@ import org.jetbrains.annotations.Nullable;
 
 /**
  * Owns minimap and statistics overlays for {@link PreviewDisplay}.
+ *
+ * <p>The minimap is a navigational control, not just a badge: it shows the
+ * whole sampled area, marks the current viewport, and {@link #minimapBlockAt}
+ * turns a click on it into a world position the display can jump to.
  */
 final class PreviewDataVisualizer {
     private final Minecraft minecraft;
@@ -24,23 +28,46 @@ final class PreviewDataVisualizer {
 
     private NativeImage minimapImg;
     private DynamicTexture minimapTexture;
+    private int minimapTexW;
+    private int minimapTexH;
+
     private int[] colorMap;
     private int texWidth;
     private int texHeight;
     private double scaleBlockPos;
+
+    // Last painted minimap layout, in GUI coordinates. Hit-testing and
+    // navigation use exactly the rectangle that was drawn, so the click never
+    // lands a pixel away from the picture.
+    private boolean minimapVisible;
+    private int miniX0;
+    private int miniY0;
+    private int miniX1;
+    private int miniY1;
+    private int miniBlockMinX;
+    private int miniBlockMinZ;
+    private int miniBlockMaxX;
+    private int miniBlockMaxZ;
+    private int miniBlockY;
 
     private long minimapCacheWriteCounter = -1;
     private int minimapCacheY = Integer.MIN_VALUE;
     private int[] minimapCacheBounds;
     private boolean minimapNeedsRegenerate = true;
 
-    // (R5) Time throttle for the full-layer sampledBounds scan + minimap
+    // Time throttle for the layer-wide content-bounds scan + minimap
     // regeneration: while loading, batch completions bump the write counter
-    // several times per second, and each bump used to trigger two full-layer
-    // scans under the storage layer lock plus a full texture upload.  The
+    // several times per second, and each bump used to trigger a full-layer
+    // scan under the storage layer lock plus a full texture upload.  The
     // viewport box/crosshair drawing itself stays per frame.
     private long lastMinimapRegenerateNanos = 0;
     private static final long MINIMAP_REGENERATE_COOLDOWN_NANOS = 250_000_000L;
+
+    // The preview's top-right tool row (settings, reset, structure/cave
+    // toggles, expand) is drawn over the map at yMin..yMin+20, right-aligned
+    // like the minimap.  The card starts below it: flush against the map's top
+    // it would sit underneath the buttons.
+    private static final int TOP_TOOL_ROW_INSET = 22;
 
     // Second statistics HUD line: cached layer coverage. Kept across frames
     // and only re-scanned when the layer, the render mode or the storage
@@ -58,15 +85,11 @@ final class PreviewDataVisualizer {
     }
 
     void updateRenderContext(
-            NativeImage minimapImg,
-            DynamicTexture minimapTexture,
             int[] colorMap,
             int texWidth,
             int texHeight,
             double scaleBlockPos
     ) {
-        this.minimapImg = minimapImg;
-        this.minimapTexture = minimapTexture;
         this.colorMap = colorMap;
         this.texWidth = texWidth;
         this.texHeight = texHeight;
@@ -78,7 +101,7 @@ final class PreviewDataVisualizer {
         minimapCacheWriteCounter = -1;
         minimapCacheBounds = null;
         minimapNeedsRegenerate = true;
-        // (R5) First paint after a context change stays immediate.
+        // First paint after a context change stays immediate.
         lastMinimapRegenerateNanos = 0;
         // The coverage cache belongs to the storage that was just replaced: a
         // stale count would be reported as the new layer's progress until the
@@ -91,118 +114,215 @@ final class PreviewDataVisualizer {
         progressCacheNanos = 0;
     }
 
-    void renderMinimap(GuiGraphicsExtractor guiGraphicsExtractor, int xMin, int yMin, int xMax, int yMax, BlockPos centerPos) {
-        if (dataProvider.isUpdating()
-                || workManager.previewStorage() == null
-                || minimapImg == null
-                || minimapTexture == null
-                || colorMap == null) {
+    void close() {
+        releaseTexture();
+    }
+
+    private void releaseTexture() {
+        if (minimapTexture != null) {
+            WorldPreviewClient.unregisterTexture(minimapTexture);
+            minimapTexture.close();
+            minimapTexture = null;
+        }
+        if (minimapImg != null) {
+            minimapImg.close();
+            minimapImg = null;
+        }
+        minimapTexW = 0;
+        minimapTexH = 0;
+    }
+
+    /**
+     * Creates the minimap texture at exactly the raster size, so the blit is a
+     * 1:1 upload instead of a stretched 80x80 texture whose spare area used to
+     * read as an empty band around the picture.
+     */
+    private void ensureTexture(int width, int height) {
+        if (minimapImg != null && minimapTexW == width && minimapTexH == height) {
+            return;
+        }
+        releaseTexture();
+        minimapImg = new NativeImage(NativeImage.Format.RGBA, width, height, true);
+        minimapImg.fillRect(0, 0, width, height, 0xFF0B0B12);
+        minimapTexture = new DynamicTexture(() -> "minimap_display", minimapImg);
+        minimapTexture.upload();
+        minimapTexW = width;
+        minimapTexH = height;
+        minimapNeedsRegenerate = true;
+        lastMinimapRegenerateNanos = 0L;
+    }
+
+    /** True when the point is inside the minimap rectangle painted last frame. */
+    boolean minimapHit(double mouseX, double mouseY) {
+        return minimapVisible
+                && mouseX >= miniX0 && mouseX < miniX1
+                && mouseY >= miniY0 && mouseY < miniY1;
+    }
+
+    /**
+     * Maps a point on the minimap to the world position it represents.
+     *
+     * @return the block under the point, or {@code null} when the point is
+     *         outside the minimap or no overview is on screen
+     */
+    @Nullable
+    BlockPos minimapBlockAt(double mouseX, double mouseY) {
+        if (!minimapHit(mouseX, mouseY)) {
+            return null;
+        }
+        final int spanX = miniBlockMaxX - miniBlockMinX;
+        final int spanZ = miniBlockMaxZ - miniBlockMinZ;
+        if (spanX <= 0 || spanZ <= 0) {
+            return null;
+        }
+        final double fx = (mouseX - miniX0) / (double) (miniX1 - miniX0);
+        final double fz = (mouseY - miniY0) / (double) (miniY1 - miniY0);
+        final int blockX = Math.max(miniBlockMinX,
+                Math.min(miniBlockMaxX - 1, miniBlockMinX + (int) Math.floor(fx * spanX)));
+        final int blockZ = Math.max(miniBlockMinZ,
+                Math.min(miniBlockMaxZ - 1, miniBlockMinZ + (int) Math.floor(fz * spanZ)));
+        return new BlockPos(blockX, miniBlockY, blockZ);
+    }
+
+    void renderMinimap(GuiGraphicsExtractor guiGraphics, int xMin, int yMin, int xMax, int yMax,
+                       BlockPos centerPos, double mouseX, double mouseY) {
+        minimapVisible = false;
+        final PreviewStorage storage = workManager.previewStorage();
+        if (dataProvider.isUpdating() || storage == null || colorMap == null) {
             return;
         }
 
-        final PreviewStorage storage = workManager.previewStorage();
-        final long currentWriteCounter = storage.writeCounter();
-
         final int currentY = centerPos.getY();
-        if (minimapCacheWriteCounter != currentWriteCounter
-                || minimapCacheY != currentY
-                || minimapCacheBounds == null) {
-            // (R5) sampledBounds is a full-layer scan under the layer lock and
-            // the write counter bumps several times per second while loading,
-            // so the rescan is cooldown-limited.  The cache fields are
-            // intentionally NOT updated while suppressed so the pending change
-            // retries once the cooldown window has elapsed.
-            final long now = System.nanoTime();
-            if (now - lastMinimapRegenerateNanos >= MINIMAP_REGENERATE_COOLDOWN_NANOS) {
-                minimapCacheBounds = storage.sampledBounds(currentY);
-                minimapCacheWriteCounter = currentWriteCounter;
-                minimapCacheY = currentY;
-                minimapNeedsRegenerate = true;
-            }
-        }
+        final long currentWriteCounter = storage.writeCounter();
+        final long now = System.nanoTime();
+        final boolean cooldownElapsed = now - lastMinimapRegenerateNanos >= MINIMAP_REGENERATE_COOLDOWN_NANOS;
 
+        // The content-bounds scan is a full-layer walk under the layer lock and
+        // the write counter bumps several times per second while loading, so it
+        // is cooldown-limited.  The cache keys are intentionally NOT updated
+        // while suppressed so a pending change retries once the window passed.
+        if ((minimapCacheWriteCounter != currentWriteCounter || minimapCacheY != currentY) && cooldownElapsed) {
+            minimapCacheBounds = storage.minimapBounds(currentY);
+            minimapCacheWriteCounter = currentWriteCounter;
+            minimapCacheY = currentY;
+            minimapNeedsRegenerate = true;
+        }
         final int[] bounds = minimapCacheBounds;
-        if (bounds == null) return;
-
-        final int sampledMinX = bounds[0], sampledMinZ = bounds[1];
-        final int sampledMaxX = bounds[2], sampledMaxZ = bounds[3];
-        final int sampledW = sampledMaxX - sampledMinX;
-        final int sampledH = sampledMaxZ - sampledMinZ;
-        if (sampledW <= 0 || sampledH <= 0) return;
-
-        final int miniMaxSize = 80;
-        final float aspect = (float) sampledW / sampledH;
-        int miniW, miniH;
-        if (aspect >= 1f) {
-            miniW = miniMaxSize;
-            miniH = Math.max(1, (int) (miniMaxSize / aspect));
-        } else {
-            miniH = miniMaxSize;
-            miniW = Math.max(1, (int) (miniMaxSize * aspect));
+        if (bounds == null) {
+            return;
         }
 
-        final int pad = 4;
-        final int miniX = xMax - miniW - pad - 2;
-        final int miniY = yMin + pad + 2;
+        final int sampledMinX = bounds[0];
+        final int sampledMinZ = bounds[1];
+        final int spanX = bounds[2] - sampledMinX;
+        final int spanZ = bounds[3] - sampledMinZ;
+        if (spanX <= 0 || spanZ <= 0) {
+            return;
+        }
 
-        if (minimapNeedsRegenerate) {
-            minimapImg.fillRect(0, 0, 80, 80, 0xFF151522);
-            storage.fillMinimapImage(currentY, sampledMinX, sampledMinZ, sampledW, sampledH,
-                    colorMap, minimapImg, miniW, miniH);
+        // --- Layout: a corner card that never outgrows the preview area ---
+        final int pad = 6;
+        final int avail = Math.min(xMax - xMin, yMax - yMin);
+        int longSide = Math.round(avail * 0.40f);
+        longSide = Math.max(96, Math.min(180, longSide));
+        longSide = Math.min(longSide, avail - pad * 2 - TOP_TOOL_ROW_INSET);
+        if (longSide < 24) {
+            return;
+        }
+        final int miniW;
+        final int miniH;
+        if (spanX >= spanZ) {
+            miniW = longSide;
+            miniH = Math.max(12, Math.round((float) longSide * spanZ / spanX));
+        } else {
+            miniH = longSide;
+            miniW = Math.max(12, Math.round((float) longSide * spanX / spanZ));
+        }
+        final int miniX = xMax - pad - miniW;
+        final int miniY = yMin + pad + TOP_TOOL_ROW_INSET;
+
+        // Rasterise at twice the on-screen size: the texture is downscaled by
+        // the blit, which keeps biome borders crisp on gui scales above 1.
+        final int rasterW = miniW * 2;
+        final int rasterH = miniH * 2;
+        ensureTexture(rasterW, rasterH);
+
+        if (minimapNeedsRegenerate && cooldownElapsed) {
+            minimapImg.fillRect(0, 0, rasterW, rasterH, 0xFF0B0B12);
+            storage.fillMinimapImage(currentY, sampledMinX, sampledMinZ, spanX, spanZ,
+                    colorMap, minimapImg, rasterW, rasterH);
             minimapTexture.upload();
             minimapNeedsRegenerate = false;
-            // (R5) Start the rescan/regenerate cooldown window only after the
-            // expensive regenerate+upload actually happened.
-            lastMinimapRegenerateNanos = System.nanoTime();
+            // Start the rescan/regenerate cooldown only after the expensive
+            // regenerate + upload actually happened.
+            lastMinimapRegenerateNanos = now;
         }
 
-        guiGraphicsExtractor.fill(miniX - 2, miniY - 2, miniX + miniW + 2, miniY + miniH + 2, 0xDD0A0A12);
-        guiGraphicsExtractor.fill(miniX - 1, miniY - 1, miniX + miniW + 1, miniY + miniH + 1, 0xFF1a1a2e);
-        WorldPreviewClient.renderTexture(guiGraphicsExtractor, minimapTexture, miniX, miniY, miniX + miniW, miniY + miniH);
-        guiGraphicsExtractor.fill(miniX, miniY, miniX + miniW, miniY + 1, 0x33FFFFFF);
+        final boolean hovered = mouseX >= miniX && mouseX < miniX + miniW
+                && mouseY >= miniY && mouseY < miniY + miniH;
 
-        final int vpMinX = centerPos.getX() - (int)(texWidth * scaleBlockPos / 2.0);
-        final int vpMaxX = centerPos.getX() + (int)(texWidth * scaleBlockPos / 2.0);
-        final int vpMinZ = centerPos.getZ() - (int)(texHeight * scaleBlockPos / 2.0);
-        final int vpMaxZ = centerPos.getZ() + (int)(texHeight * scaleBlockPos / 2.0);
+        // --- Card ---
+        guiGraphics.fill(miniX + 1, miniY + 1, miniX + miniW + 3, miniY + miniH + 3, 0x38000000);
+        guiGraphics.fill(miniX - 1, miniY - 1, miniX + miniW + 1, miniY + miniH + 1,
+                hovered ? 0xFF6FCBEF : 0xFF14141F);
+        WorldPreviewClient.renderTexture(guiGraphics, minimapTexture, miniX, miniY, miniX + miniW, miniY + miniH);
+        guiGraphics.fill(miniX, miniY, miniX + miniW, miniY + 1, 0x1AFFFFFF);
 
-        final int vpX = miniX + (int)((float)(Math.max(vpMinX, sampledMinX) - sampledMinX) / sampledW * miniW);
-        final int vpX2 = miniX + (int)((float)(Math.min(vpMaxX, sampledMaxX) - sampledMinX) / sampledW * miniW);
-        final int vpY = miniY + (int)((float)(Math.max(vpMinZ, sampledMinZ) - sampledMinZ) / sampledH * miniH);
-        final int vpY2 = miniY + (int)((float)(Math.min(vpMaxZ, sampledMaxZ) - sampledMinZ) / sampledH * miniH);
+        // --- Viewport indicator: white, as the tooltip promises ---
+        final int vpMinX = centerPos.getX() - (int) (texWidth * scaleBlockPos / 2.0);
+        final int vpMaxX = centerPos.getX() + (int) (texWidth * scaleBlockPos / 2.0);
+        final int vpMinZ = centerPos.getZ() - (int) (texHeight * scaleBlockPos / 2.0);
+        final int vpMaxZ = centerPos.getZ() + (int) (texHeight * scaleBlockPos / 2.0);
 
-        final int bvX = Math.max(miniX, Math.min(vpX, miniX + miniW));
-        final int bvX2 = Math.max(miniX, Math.min(vpX2, miniX + miniW));
-        final int bvY = Math.max(miniY, Math.min(vpY, miniY + miniH));
-        final int bvY2 = Math.max(miniY, Math.min(vpY2, miniY + miniH));
+        int vx0 = miniX + (int) Math.round((double) (Math.max(vpMinX, sampledMinX) - sampledMinX) * miniW / spanX);
+        int vx1 = miniX + (int) Math.round((double) (Math.min(vpMaxX, sampledMinX + spanX) - sampledMinX) * miniW / spanX);
+        int vy0 = miniY + (int) Math.round((double) (Math.max(vpMinZ, sampledMinZ) - sampledMinZ) * miniH / spanZ);
+        int vy1 = miniY + (int) Math.round((double) (Math.min(vpMaxZ, sampledMinZ + spanZ) - sampledMinZ) * miniH / spanZ);
 
-        final int vpColor = 0xFF00DDFF;
-        if (bvX2 > bvX && bvY2 > bvY) {
-            guiGraphicsExtractor.fill(bvX, bvY, bvX2, bvY + 1, vpColor);
-            guiGraphicsExtractor.fill(bvX, bvY2 - 1, bvX2, bvY2, vpColor);
-            guiGraphicsExtractor.fill(bvX, bvY, bvX + 1, bvY2, vpColor);
-            guiGraphicsExtractor.fill(bvX2 - 1, bvY, bvX2, bvY2, vpColor);
+        vx0 = Math.max(miniX, Math.min(vx0, miniX + miniW));
+        vx1 = Math.max(miniX, Math.min(vx1, miniX + miniW));
+        vy0 = Math.max(miniY, Math.min(vy0, miniY + miniH));
+        vy1 = Math.max(miniY, Math.min(vy1, miniY + miniH));
+        // Zoomed far out the viewport is a fraction of a pixel: keep a
+        // three-pixel marker so "where am I" never disappears.
+        if (vx1 - vx0 < 3) {
+            final int cx = (vx0 + vx1) / 2;
+            vx0 = Math.max(miniX, cx - 1);
+            vx1 = Math.min(miniX + miniW, vx0 + 3);
+        }
+        if (vy1 - vy0 < 3) {
+            final int cy = (vy0 + vy1) / 2;
+            vy0 = Math.max(miniY, cy - 1);
+            vy1 = Math.min(miniY + miniH, vy0 + 3);
         }
 
-        final int crossX = Math.max(miniX, Math.min(miniX + miniW,
-                miniX + (int)((float)(centerPos.getX() - sampledMinX) / sampledW * miniW)));
-        final int crossY = Math.max(miniY, Math.min(miniY + miniH,
-                miniY + (int)((float)(centerPos.getZ() - sampledMinZ) / sampledH * miniH)));
-        final int crossColor = 0xFFFFFFFF;
-        guiGraphicsExtractor.fill(crossX - 2, crossY, crossX + 3, crossY + 1, crossColor);
-        guiGraphicsExtractor.fill(crossX, crossY - 2, crossX + 1, crossY + 3, crossColor);
+        // Dim everything outside the viewport so the current camera window
+        // reads at a glance instead of competing with the rest of the map.
+        final int dim = 0x26000000;
+        if (vy0 > miniY) guiGraphics.fill(miniX, miniY, miniX + miniW, vy0, dim);
+        if (vy1 < miniY + miniH) guiGraphics.fill(miniX, vy1, miniX + miniW, miniY + miniH, dim);
+        if (vx0 > miniX) guiGraphics.fill(miniX, vy0, vx0, vy1, dim);
+        if (vx1 < miniX + miniW) guiGraphics.fill(vx1, vy0, miniX + miniW, vy1, dim);
 
-        final String label = Component.translatable("world_preview.preview.minimap").getString();
-        final int labelW = minecraft.font.width(label);
-        final int labelX = miniX + (miniW - labelW) / 2;
-        final int labelY = miniY - minecraft.font.lineHeight - 1;
-        if (labelY >= yMin) {
-            guiGraphicsExtractor.fill(labelX - 2, labelY - 1, labelX + labelW + 2, labelY + minecraft.font.lineHeight, 0x80000000);
-            guiGraphicsExtractor.text(minecraft.font, label, labelX, labelY, 0xBBFFFFFF);
-        }
+        final int box = 0xFFFFFFFF;
+        guiGraphics.fill(vx0, vy0, vx1, vy0 + 1, box);
+        guiGraphics.fill(vx0, vy1 - 1, vx1, vy1, box);
+        guiGraphics.fill(vx0, vy0 + 1, vx0 + 1, vy1 - 1, box);
+        guiGraphics.fill(vx1 - 1, vy0 + 1, vx1, vy1 - 1, box);
+
+        minimapVisible = true;
+        miniX0 = miniX;
+        miniY0 = miniY;
+        miniX1 = miniX + miniW;
+        miniY1 = miniY + miniH;
+        miniBlockMinX = sampledMinX;
+        miniBlockMinZ = sampledMinZ;
+        miniBlockMaxX = sampledMinX + spanX;
+        miniBlockMaxZ = sampledMinZ + spanZ;
+        miniBlockY = currentY;
     }
 
-    void renderStatistics(GuiGraphicsExtractor guiGraphicsExtractor, int xMin, int yMin, int xMax, int yMax,
+    void renderStatistics(GuiGraphicsExtractor guiGraphics, int xMin, int yMin, int xMax, int yMax,
                           Short2LongMap visibleBiomes, Short2LongMap visibleStructures,
                           RenderSettings.RenderMode mode, int layerBlockY) {
         if (dataProvider.isUpdating() || !workManager.isSetup()) {
@@ -228,10 +348,10 @@ final class PreviewDataVisualizer {
         final int lines = progress == null ? 1 : 2;
         int startY = yMax - lineHeight - 5 - (lines - 1) * (lineHeight + 1);
         int startX = xMax - textW - 5;
-        guiGraphicsExtractor.fill(startX - 3, startY - 1, xMax - 2, yMax - 4, 0x80000000);
-        guiGraphicsExtractor.text(minecraft.font, stats, startX, startY, 0xFFFFFFFF);
+        guiGraphics.fill(startX - 3, startY - 1, xMax - 2, yMax - 4, 0x80000000);
+        guiGraphics.text(minecraft.font, stats, startX, startY, 0xFFFFFFFF);
         if (progress != null) {
-            guiGraphicsExtractor.text(minecraft.font, progress, startX, startY + lineHeight + 1, 0xFFAAAAAA);
+            guiGraphics.text(minecraft.font, progress, startX, startY + lineHeight + 1, 0xFFAAAAAA);
         }
     }
 

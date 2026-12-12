@@ -76,7 +76,11 @@
   "world_preview.settings.general.biome_terrain_shading": "Terrain shading on the biome view",
   "world_preview.settings.general.biome_terrain_shading.tooltip": "Multiply the biome view's colours by simulated sun illumination computed from the height channel, so the map shows relief. Uses the hillshade azimuth, altitude, ambient light and exaggeration settings.\n\nThe height comes from a sampled height layer when one is on, otherwise from the surface estimate (this setting enables that pass). The estimate is a bound, not the surface, so the relief is approximate until an exact scan replaces it.\n\n§7Off by default; changes the biome map's colours.§r",
   "world_preview.settings.general.biome_terrain_shading_quality": "Shading quality",
-  "world_preview.settings.general.biome_terrain_shading_quality.tooltip": "How densely the biome view samples the height field for its relief shading. §lUltra§r interpolates the height field to twice its resolution, §lHigh§r uses it as-is, §lMedium§r every second sample and §lLow§r every fourth one; lower tiers make the relief coarser and cut the shading cost.\n\nBiome colours keep their full resolution at every tier.\n\n§7Only applies while terrain shading on the biome view is on.§r",
+  "world_preview.settings.general.biome_terrain_shading_quality.tooltip": "How densely the biome view samples the height field for its relief shading. §lLow§r samples every second cell, §lHigh§r uses the full sampled field, and §lUltra§r shades one sample per texture pixel with the wider sun range. Lower tiers make the relief coarser and cut the shading cost.\n\nBiome colours keep their full resolution at every tier; Ultra and the terrain palette change them.\n\n§7Only applies while terrain shading on the biome view is on.§r",
+  "world_preview.settings.general.biome_terrain_palette": "Terrain palette on the biome view",
+  "world_preview.settings.general.biome_terrain_palette.tooltip": "Replace the biome colours with a height-based palette (water depth, sand, grass, rock, snow) and a per-pixel dither, so the biome view reads as a terrain map. Enabling it also samples the exact height layer, so the colours follow real elevations instead of the quick estimate; the shading quality controls the relief resolution. Independent of terrain shading on the biome view.
+
+§7Off by default.§r",
   "world_preview.settings.general.biome_terrain_shading_quality.low": "Low",
   "world_preview.settings.general.biome_terrain_shading_quality.medium": "Medium",
   "world_preview.settings.general.biome_terrain_shading_quality.high": "High",
@@ -92,7 +96,7 @@
   "world_preview.settings.general.frametime": "Show frame time",
   "world_preview.settings.general.frametime.tooltip": "Show the frame time of the preview render",
   "world_preview.settings.general.minimap": "Show minimap",
-  "world_preview.settings.general.minimap.tooltip": "Show a small overview map in the corner of the preview, indicating the current viewport position within the entire sampled area",
+  "world_preview.settings.general.minimap.tooltip": "Show a small overview map in the corner of the preview, indicating the current viewport position within the entire sampled area. Click or drag the minimap to jump there",
   "world_preview.settings.general.statistics": "Show generation statistics",
   "world_preview.settings.general.statistics.tooltip": "Show real-time sampling progress, biome/structure counts, thread count and sampled-layer coverage",
   "world_preview.settings.general.coordinates": "Show coordinates",

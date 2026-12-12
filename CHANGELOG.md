@@ -1,3 +1,42 @@
+## 1.5.8
+
+### Features
+
+- The biome view can paint a terrain map. The opt-in _Terrain palette on the biome view_ setting replaces biome colours with height-based colours — water by depth, a beach band on the land side of the shoreline, then grass, forest, rock and snow — plus a fixed 4x4 ordered dither that breaks up flat bands. It works independently of _Terrain shading on the biome view_, widens the height scan to the dimension floor so deep ocean floors are coloured, and reads the exact height layer instead of the surface estimate, which is only a lower bound and would paint most lowland as sea. On 1.21.11 and the 26.x line
+- Reworked the biome-view _Shading quality_ tiers: _Low_ samples every second height cell, _High_ uses the full sampled field, and _Ultra_ shades one sample per texture pixel with the full light range and a hypsometric tint (snow on high ground, rock on steep slopes, depth tint in water). The old every-fourth-cell tier is gone; a stored 0 migrates to Low. On 1.21.11 and the 26.x line
+- Rebuilt the preview minimap: one biome sample per pixel (no more speckle at biome borders or shimmer while loading), bounds taken from the sampled cells, a compact corner card below the tool row with a white viewport box, and the viewport jumps when clicked or dragged
+
+### Fixes
+
+- Fixed height scans at sample strides 8 and 16 advancing only the right slice and dropping the left one, so paired columns could come from different X positions. Affects the heightmap view, the noise-view terrain overlay and hover heights on 1.20.1 to 26.2
+- Fixed terrain exports whose origin is not aligned to the 4-block noise cell grid sampling shifted columns; the sampler now anchors its NoiseChunk groups on the same world cell lattice the chunk uses internally (1.20.1 to 26.2)
+- Fixed the terrain export's exact scan starting below the preliminary surface estimate, so terrain above it — amplified terrain, floating islands — could stay hidden; the scan now covers the full configured height range (1.20.1 to 26.2)
+- Fixed terrain exports drawing contour lines when the contour option was off
+- Fixed the terrain export's storage-backed biome lookup reading a single biome per export tile when the pixel spacing was below 4 blocks, which painted large single-biome rectangles in a 3-block export; the bulk read now maps every pixel through its own quart cell
+- Fixed the 1.20.1 raw climate query casting the biome source to MultiNoiseBiomeSource and bypassing the actual source; the request now queries the active source and shares its six values with it
+- Fixed canceling a WorkBatch not reaching work units added after the batch was built, and a canceled batch still starting units that were queued behind it
+- Fixed a late surface estimate overwriting columns that had already received their exact heights (1.21.11 and the 26.x line)
+- Fixed mods that read a NeoForge config value from a constructor hook while the preview builds its dummy level caching the fallback default before the server config loaded; such reads now return the default without loading or caching it. On Fabric 1.21.1 the same guard is applied when Forge Config API Port is installed, and only then
+
+### Improvements
+
+- Exact height scans, the surface estimate prefill and terrain export heights can run on the GPU on 26.2 and 26.3 when Vulkan is available, sharing the preview's device. The density graph is evaluated in float with double coordinates; columns whose density is near zero or non-finite are rechecked on the CPU with the original graph, and an unsupported graph, missing Vulkan, failed shader compilation or device loss falls back to the CPU scan
+- Non-grid-aligned export grids evaluate their 4-block corners once in a separate GPU pass, reduce heights on the device and read back only the resulting heights
+- Vulkan dispatches reuse their mapped input, output and noise-layer buffers, command buffer, descriptor pool and pipeline cache across calls; noise layers are re-uploaded only when their bytes change
+- The 26.3 CPU height scan evaluates density over Y slabs with the bulk volume API instead of one sample per block, so each interpolation cell's corners are evaluated once and lower slabs are skipped once every column has found its surface
+- Shade and channel blending uses exact precomputed byte tables, and the height field is transferred to the texture in contiguous NativeImage rows instead of one fillRect per cell; cells that the final field pass always overwrites are no longer painted twice. The legacy ABGR conversion stays at the sink on 1.20.1/1.21.1
+- Terrain export post-processing is cheaper: contour endpoints compare against exact midpoints instead of dividing floats and use precomputed blend tables; the contour component filter uses a bitmap and a primitive queue and streams large components instead of buffering them; the coordinate grid precomputes its columns; the contour pass only runs when contours are enabled
+- Raw climate values and the biome lookup share one request's six values on 1.20.1 to 26.2, but only when X, Y and Z are all 4-aligned; other points and third-party biome sources keep their original functions
+- The biome-view Ultra tier also samples the surface estimate at one quart instead of one per 16 blocks when no exact height layer is sampled (1.21.11 and the 26.x line)
+- Terrain export and surface-estimate cancellation now interrupts the running scan, and a canceled estimate region is refilled instead of being reused half-filled
+
+### Internal
+
+- Added a flat, inspectable density-function plan and a slot-based schedule on 1.21.11, 26.1.2 and 26.2 as the CPU reference for the Vulkan evaluator; node types the plan cannot express keep the vanilla compute path
+- Added an optional mixin plugin on Fabric 1.21.1 and the NeoForge config-value guard used during preview setup
+- The export height samplers validate their grids; the 1.20.1 to 26.2 sampler also accepts an injectable NoiseChunk construction/access boundary for headless tests
+- Added GPU parity suites against NoiseChunk, getBaseHeight and vanilla interpolation, plus renderer, export, estimate-cancellation and publish-order tests
+
 ## 1.5.7
 
 ### Features

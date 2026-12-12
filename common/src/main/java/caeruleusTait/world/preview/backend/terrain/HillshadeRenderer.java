@@ -37,6 +37,12 @@ public final class HillshadeRenderer {
     private final float verticalExaggeration;
     /** Slope shadow weight (0-1), controls slope influence on final brightness. */
     private final float slopeWeight;
+    /**
+     * Whether the raw illumination is tone-mapped.  The heightmap view keeps
+     * the original Reinhard curve; the Ultra biome tier turns it off so lit
+     * slopes can reach a real highlight instead of the ~1% the curve leaves.
+     */
+    private final boolean toneMap;
 
     /**
      * Pre-computed light vector L (normalized).
@@ -47,11 +53,23 @@ public final class HillshadeRenderer {
 
     public HillshadeRenderer(float azimuthDegrees, float altitudeDegrees,
                              float ambient, float verticalExaggeration, float slopeWeight) {
+        this(azimuthDegrees, altitudeDegrees, ambient, verticalExaggeration, slopeWeight, true);
+    }
+
+    /**
+     * @param toneMap {@code false} keeps the raw {@code ambient + diffuse}
+     *                range, so lit slopes can approach white.  Used by the
+     *                Ultra biome tier; the heightmap view stays tone-mapped.
+     */
+    public HillshadeRenderer(float azimuthDegrees, float altitudeDegrees,
+                             float ambient, float verticalExaggeration, float slopeWeight,
+                             boolean toneMap) {
         this.azimuthRad = (float) Math.toRadians(azimuthDegrees);
         this.altitudeRad = (float) Math.toRadians(altitudeDegrees);
         this.ambient = Math.max(0f, Math.min(1f, ambient));
         this.verticalExaggeration = Math.max(0.1f, verticalExaggeration);
         this.slopeWeight = Math.max(0f, Math.min(1f, slopeWeight));
+        this.toneMap = toneMap;
 
         float horiz = (float) Math.cos(this.altitudeRad);
         this.lightX = horiz * (float) Math.sin(this.azimuthRad);
@@ -73,7 +91,16 @@ public final class HillshadeRenderer {
      * white.
      */
     public int neutralShade() {
-        return POW_LUT[Math.min(255, (int) (reinhard(ambient + (1f - ambient) * lightY) * 255f))] & 0xFF;
+        return flatShade();
+    }
+
+    /** Brightness of a flat neighbourhood under this renderer's curve. */
+    private int flatShade() {
+        float intensity = ambient + (1f - ambient) * lightY;
+        if (toneMap) {
+            intensity = reinhard(intensity);
+        }
+        return POW_LUT[Math.min(255, (int) (intensity * 255f))] & 0xFF;
     }
 
     /**
@@ -107,7 +134,7 @@ public final class HillshadeRenderer {
         final float gradScale = verticalExaggeration / (8f * blockScale);
         // Constant brightness for fully unsampled (all-zero) neighborhoods: a
         // flat gradient yields slope factor 1 and diffuse = lightY.
-        final int flatVal = POW_LUT[Math.min(255, (int) (reinhard(ambient + (1f - ambient) * lightY) * 255f))];
+        final int flatVal = flatShade();
 
         for (int y = 0; y < height; y++) {
             final int row0 = (y > 0 ? y - 1 : 0) * width;
@@ -170,7 +197,9 @@ public final class HillshadeRenderer {
 
                 // Final brightness = ambient + diffuse * slope factor
                 float intensity = ambient + (1f - ambient) * diffuse * slopeFactor;
-                intensity = reinhard(intensity);
+                if (toneMap) {
+                    intensity = reinhard(intensity);
+                }
                 result[idx] = (byte) POW_LUT[Math.min(255, (int) (intensity * 255f))];
             }
         }
@@ -190,7 +219,52 @@ public final class HillshadeRenderer {
      * @return Blended ABGR color
      */
     public static int applyShade(int baseColor, byte shade) {
-        return applyShade(baseColor, shade, 128);
+        return LegacyShade.LUT.apply(baseColor, shade);
+    }
+
+    private static final class LegacyShade {
+        private static final ShadeLut LUT = new ShadeLut(128, false);
+    }
+
+    /**
+     * Exact channel transform for one neutral brightness and blend curve.
+     * The 256 shade rows each contain all 256 channel values, so a pixel needs
+     * three byte lookups instead of repeating the floating-point blend. Keep
+     * an instance across frames and rebuild it only when its parameters change.
+     */
+    public static final class ShadeLut {
+        private final byte[] channels = new byte[256 * 256];
+
+        public ShadeLut(int neutralShade, boolean symmetric) {
+            final float neutral = Math.max(1, neutralShade);
+            for (int shade = 0; shade < 256; shade++) {
+                final float factor = shade / neutral;
+                final float boost = symmetric
+                        ? Math.min(1f, factor - 1f) : (factor - 1f) * 0.3f;
+                for (int channel = 0; channel < 256; channel++) {
+                    final int value;
+                    if (factor <= 1f) {
+                        value = (int) (channel * factor);
+                    } else if (symmetric) {
+                        // Keep the cast before the addition: the legacy curve
+                        // below rounds after adding, which can differ by one.
+                        value = channel + (int) ((255 - channel) * boost);
+                    } else {
+                        value = Math.min(255, (int) (channel + (255 - channel) * boost));
+                    }
+                    channels[(shade << 8) | channel] = (byte) value;
+                }
+            }
+        }
+
+        /** All colour lanes share the curve; alpha is copied without blending. */
+        public int apply(int baseColor, byte shade) {
+            final int row = (shade & 0xFF) << 8;
+            return (baseColor & 0xFF000000)
+                    | ((channels[row | ((baseColor >>> 16) & 0xFF)] & 0xFF) << 16)
+                    | ((channels[row | ((baseColor >>> 8) & 0xFF)] & 0xFF) << 8)
+                    | (channels[row | (baseColor & 0xFF)] & 0xFF);
+        }
     }
 
     /**
@@ -222,6 +296,31 @@ public final class HillshadeRenderer {
             r = (int) (r * factor);
             return (a << 24) | (b << 16) | (g << 8) | r;
         }
+    }
+
+    /**
+     * Symmetric biome-view blend: shadows multiply, highlights mix toward
+     * white by the full {@code factor - 1} instead of the legacy 0.3 cap.
+     * Flat terrain (shade == neutral) is unchanged.  Channel order does not
+     * matter: all three colour lanes move toward 255 together.
+     */
+    public static int applyShadeSymmetric(int baseColor, byte shade, int neutralShade) {
+        final float factor = (shade & 0xFF) / (float) Math.max(1, neutralShade);
+        final int a = (baseColor >>> 24) & 0xFF;
+        int c1 = (baseColor >>> 16) & 0xFF;
+        int c2 = (baseColor >>> 8) & 0xFF;
+        int c3 = baseColor & 0xFF;
+        if (factor > 1f) {
+            final float boost = Math.min(1f, factor - 1f);
+            c1 += (int) ((255 - c1) * boost);
+            c2 += (int) ((255 - c2) * boost);
+            c3 += (int) ((255 - c3) * boost);
+        } else {
+            c1 = (int) (c1 * factor);
+            c2 = (int) (c2 * factor);
+            c3 = (int) (c3 * factor);
+        }
+        return (a << 24) | (c1 << 16) | (c2 << 8) | c3;
     }
 
     /** Reinhard tone map applied to the raw brightness before gamma. */

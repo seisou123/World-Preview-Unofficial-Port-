@@ -575,8 +575,14 @@ public class SampleUtils implements AutoCloseable {
                     doubleToShort(weirdness, 0.75),
             };
 
+            // Biome sampling floors all coordinates to quart blocks. Only an
+            // exactly aligned raw point can share its values without resampling.
+            final Climate.Sampler biomeSampler = ((pos.getX() | pos.getY() | pos.getZ()) & 3) == 0
+                    ? SinglePointClimateSampler.memoize(sampler, singlePointContext,
+                            temperature, humidity, continentalness, erosion, depth, weirdness)
+                    : sampler;
             final Holder<Biome> biome = biomeSource.getNoiseBiome(
-                    QuartPos.fromBlock(pos.getX()), QuartPos.fromBlock(pos.getY()), QuartPos.fromBlock(pos.getZ()), sampler);
+                    QuartPos.fromBlock(pos.getX()), QuartPos.fromBlock(pos.getY()), QuartPos.fromBlock(pos.getZ()), biomeSampler);
             return new BiomeResult(biome, noiseData);
         } else {
             return new BiomeResult(

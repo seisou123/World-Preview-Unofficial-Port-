@@ -229,6 +229,33 @@ public abstract class PreviewSection {
 
     public abstract void set(int x, int z, short biome);
 
+    /** Primitive sample access shared by worker result buffers and batch writes. */
+    public interface Samples {
+        int size();
+        int quartX(int index);
+        int quartZ(int index);
+        short value(int index);
+    }
+
+    /** Applies samples in order while acquiring the section monitor only once. */
+    public synchronized void setAll(Samples samples, boolean skipCompleted) {
+        for (int i = 0; i < samples.size(); i++) {
+            final int sampleX = samples.quartX(i);
+            final int sampleZ = samples.quartZ(i);
+            if (skipCompleted && completed.get(
+                    ((sampleX >> QUART_TO_SECTION_SHIFT) - chunkX) * SECTION_SIZE
+                            + (sampleZ >> QUART_TO_SECTION_SHIFT) - chunkZ)) {
+                continue;
+            }
+            setUnlocked(sampleX - quartX, sampleZ - quartZ, samples.value(i));
+        }
+    }
+
+    /** Called with this section's monitor held. */
+    protected void setUnlocked(int x, int z, short biome) {
+        set(x, z, biome);
+    }
+
     public abstract List<PreviewStruct> structures();
 
     public abstract void addStructure(PreviewStruct structureData);
