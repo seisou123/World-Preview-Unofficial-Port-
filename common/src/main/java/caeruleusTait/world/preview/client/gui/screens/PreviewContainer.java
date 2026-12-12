@@ -1263,10 +1263,12 @@ public class PreviewContainer implements AutoCloseable, PreviewDisplayDataProvid
         // SampleUtils (the worldgen context caches it) rather than a RandomState.
         caeruleusTait.world.preview.backend.export.NoiseHeightSampler26 heightSampler26 = null;
         try {
+            final var exportSampleUtils = worldgenContext.createSampleUtils();
             heightSampler26 = new caeruleusTait.world.preview.backend.export.NoiseHeightSampler26(
-                    worldgenContext.createSampleUtils(),
+                    exportSampleUtils,
                     worldgenContext.dimensionType().minY(),
-                    worldgenContext.dimensionType().minY() + worldgenContext.dimensionType().height() - 1);
+                    worldgenContext.dimensionType().minY() + worldgenContext.dimensionType().height() - 1,
+                    exportSampleUtils::gpuHeightScan);
         } catch (Exception e) {
             LOGGER.warn("Terrain export live height sampling unavailable; heights will be estimated", e);
         }

@@ -7,27 +7,33 @@ import caeruleusTait.world.preview.backend.WorkManager;
 import caeruleusTait.world.preview.backend.color.PreviewData;
 import caeruleusTait.world.preview.backend.sampler.ChunkSampler;
 import caeruleusTait.world.preview.backend.storage.PreviewStorage;
+import caeruleusTait.world.preview.backend.worker.gpu.GpuHeightScan26;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.QuartPos;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.state.BlockState;
-import net.minecraft.world.level.levelgen.Aquifer;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.levelgen.NoiseGeneratorSettings;
 import net.minecraft.world.level.levelgen.NoiseSettings;
 import net.minecraft.world.level.levelgen.densityfunction.DensitySampler;
 
-import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Predicate;
 
 /**
- * Fast heightmap sampling via NoiseChunk.
+ * Fast heightmap sampling via the compiled 26.3 sampler tree.
  *
  * <p>X/Z lattice follows the active {@link ChunkSampler} block stride (see
  * {@link caeruleusTait.world.preview.domain.preview.accuracy.HeightSampleSpec}).
- * Y is the first opaque column sample (OCEAN_FLOOR_WG-equivalent).
- * Slow path ({@link SlowHeightmapWorkUnit}) should use the same X/Z lattice.
+ * Y is the first opaque column sample (OCEAN_FLOOR_WG-equivalent).</p>
+ *
+ * <p>The density field is evaluated with {@code sampleVolume} over Y slabs
+ * ({@link BulkDensityScan}), not with per-block {@code sampleValue}: the
+ * compiled {@code InterpolatedFunction} sampler recomputes its eight cell
+ * corners on every non-corner {@code sampleValue} call, while the volume path
+ * evaluates each cell corner once and fills the block positions linearly.
+ * With the empty aquifer the scan only needs {@code density > 0}, so no block
+ * states or surface rules are involved.</p>
  */
 public class HeightmapWorkUnit extends WorkUnit {
     private final ChunkSampler sampler;
@@ -41,7 +47,7 @@ public class HeightmapWorkUnit extends WorkUnit {
 
     @Override
     protected List<WorkResult> doWork() {
-        final WorkResult res = new WorkResult(this, QuartPos.fromBlock(0), primarySection, new ArrayList<>(numChunks * numChunks * 4 * 4), List.of());
+        final WorkResult res = new WorkResult(this, QuartPos.fromBlock(0), primarySection, new BlockResultBuffer(numChunks * numChunks * 4 * 4), List.of());
         final NoiseGeneratorSettings noiseGeneratorSettings = sampleUtils.noiseGeneratorSettings();
         final WorldPreviewConfig config = workManager.config();
 
@@ -51,24 +57,23 @@ public class HeightmapWorkUnit extends WorkUnit {
 
         final NoiseSettings noiseSettings = noiseGeneratorSettings.noiseSettings();
         final SampleUtils.NoiseRegion region = sampleUtils.getNoiseRegion(chunkPos, numChunks, false);
-        final DensitySampler.Bound finalDensity = region.finalDensity();
-        final Aquifer aquifer = region.aquifer();
-        final BlockState defaultBlock = noiseGeneratorSettings.defaultBlock();
-        final BlockPos.MutableBlockPos mutableBlockPos = new BlockPos.MutableBlockPos();
 
         // Y-scan geometry: intersect the requested range with the noise grid's
-        // block extent.  26.3's compiled sampler tree owns the cell interpolation
+        // block extent. 26.3's compiled sampler tree owns the cell interpolation
         // and caching internally, so there is no manual cell grid to align to
         // anymore; only the effective block-Y range remains (see heightScan).
         // While the noise-view terrain overlay is on, the height channel is
         // also its terrain reference, and the overlay classifies water by
-        // comparing the surface against sea level. The configured range
-        // defaults to 32..255, which excludes deep ocean floors (below y=32):
-        // those columns would read back as unsampled and be left un-tinted,
-        // leaving holes in the middle of oceans. Widen the range down to the
-        // dimension floor for that case; the heightmap view itself still
-        // clamps its colour ramp to the configured range.
-        final boolean overlayNeedsFullColumn = config.noiseTerrainOverlay;
+        // comparing the surface against sea level. The terrain palette does
+        // the same for its bathymetry bands. The configured range defaults to
+        // 32..255, which excludes deep ocean floors (below y=32): those
+        // columns would read back as unsampled and be left un-tinted (and
+        // un-coloured by the palette), leaving holes in the middle of oceans.
+        // Widen the range down to the dimension floor for that case; the
+        // heightmap view itself still clamps its colour ramp to the
+        // configured range.
+        final boolean overlayNeedsFullColumn =
+                config.noiseTerrainOverlay || config.biomeTerrainPalette;
         final HeightScan scan = heightScan(
                 overlayNeedsFullColumn ? Math.min(config.heightmapMinY, noiseSettings.minY()) : config.heightmapMinY,
                 config.heightmapMaxY,
@@ -87,8 +92,7 @@ public class HeightmapWorkUnit extends WorkUnit {
         final int stride = Math.max(1, sampler.blockStride());
         final int ptsPerAxis = (spanBlocks + stride - 1) / stride;
 
-        // The X/Z lattice from the active ChunkSampler, flattened once; points
-        // are compacted out of the arrays as their columns find a height.
+        // The X/Z lattice from the active ChunkSampler, flattened once.
         final int[] xs = new int[ptsPerAxis * ptsPerAxis];
         final int[] zs = new int[ptsPerAxis * ptsPerAxis];
         int count = 0;
@@ -100,46 +104,57 @@ public class HeightmapWorkUnit extends WorkUnit {
             }
         }
 
-        final Predicate<BlockState> predicate = Heightmap.Types.OCEAN_FLOOR_WG.isOpaque();
-
-        // Descend block by block from the top of the effective range; a point
-        // leaves the active set as soon as its column hits an opaque state.
-        // (Aquifer here is EmptyAquifer: null density result means solid.)
-        // Cancellation is checked at the outer Y boundary only; the inner
-        // point loop cannot abort early (partial columns would corrupt the
-        // compaction below), so a spot check there would only add cost.
-        for (int y = effMaxY; y >= effMinY && count > 0 && !isCanceled(); --y) {
-            for (int idx = 0; idx < count; ++idx) {
-                float density = finalDensity.sampleValue(xs[idx], y, zs[idx]);
-                BlockState blockState = aquifer.computeSubstance(xs[idx], y, zs[idx], density);
-                if (blockState == null) {
-                    blockState = defaultBlock;
-                }
-
-                if (predicate.test(blockState)) {
-                    mutableBlockPos.set(xs[idx], 0, zs[idx]);
-                    sampler.expandRaw(mutableBlockPos, (short) (y + 1), res);
-                    // Ordered compaction: shift everything right of idx one slot left
-                    // (same element order as the previous ArrayList.remove).
-                    System.arraycopy(xs, idx + 1, xs, idx, count - idx - 1);
-                    System.arraycopy(zs, idx + 1, zs, idx, count - idx - 1);
-                    --count;
-                    --idx;
-                }
-            }
+        if (isCanceled()) {
+            return List.of(res);
         }
 
-        // Columns that stayed in the lattice never hit an opaque block (open
-        // ocean floor, terrain above heightmapMaxY).  Leaving them unwritten
-        // makes them read back the section's flood value -- some other column's
-        // real height -- which the renderer then shades as if it were sampled,
-        // producing blocky artefacts.  Publish the unsampled sentinel instead;
-        // consumers already skip values <= Short.MIN_VALUE.  Skipped when
-        // cancelled: a cancelled unit must not cement untouched columns as
-        // sampled.
-        if (count > 0 && !isCanceled()) {
+        final BlockPos.MutableBlockPos mutableBlockPos = new BlockPos.MutableBlockPos();
+        // The empty aquifer maps positive density to the default block and
+        // everything else to air. If that default block is not opaque, no
+        // column can ever resolve; publishing the sentinels keeps the exact
+        // behaviour of the old per-block loop (which tested the real state).
+        final Predicate<BlockState> opaque = Heightmap.Types.OCEAN_FLOOR_WG.isOpaque();
+        if (!opaque.test(noiseGeneratorSettings.defaultBlock())) {
             for (int idx = 0; idx < count; ++idx) {
                 mutableBlockPos.set(xs[idx], 0, zs[idx]);
+                sampler.expandRaw(mutableBlockPos, Short.MIN_VALUE, res);
+            }
+            return List.of(res);
+        }
+
+        int[] heights = null;
+        final GpuHeightScan26 gpuScan = sampleUtils.gpuHeightScan();
+        if (isCanceled()) {
+            return List.of(res);
+        }
+        if (gpuScan != null) {
+            heights = gpuScan.tryTopSolidHeights(
+                    minBlockX, minBlockZ, ptsPerAxis, stride, effMinY, effMaxY, this::isCanceled);
+        }
+        if (isCanceled()) {
+            return List.of(res);
+        }
+        if (heights == null) {
+            heights = BulkDensityScan.topSolidHeights(
+                    region.finalDensity(), minBlockX, minBlockZ, ptsPerAxis, stride,
+                    effMinY, effMaxY, this::isCanceled);
+        }
+        if (heights == null || isCanceled()) {
+            markInterrupted();
+            return List.of(res);
+        }
+
+        // Columns that never hit a positive sample (open ocean floor, terrain
+        // above heightmapMaxY) publish the unsampled sentinel instead of
+        // leaving the section's flood value behind. Skipped when cancelled: a
+        // cancelled unit must not cement untouched columns as sampled.
+        final boolean canceled = isCanceled();
+        for (int idx = 0; idx < count; ++idx) {
+            final int height = heights[idx];
+            mutableBlockPos.set(xs[idx], 0, zs[idx]);
+            if (height != Integer.MIN_VALUE) {
+                sampler.expandRaw(mutableBlockPos, (short) height, res);
+            } else if (!canceled) {
                 sampler.expandRaw(mutableBlockPos, Short.MIN_VALUE, res);
             }
         }

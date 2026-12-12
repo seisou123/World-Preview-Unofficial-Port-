@@ -50,6 +50,9 @@ class MapInteractionController {
     /** Left press landed on the scale bar's zoom slider: drags re-level the ladder. */
     private boolean zoomSliderDragging = false;
 
+    /** True while a press on the minimap is being dragged to move the viewport. */
+    private boolean minimapNavigating = false;
+
     // === Region select (analysis screen) ===
     /** One-shot mode: left drag draws a rectangle that becomes the analysis region. */
     private boolean regionSelectMode = false;
@@ -174,6 +177,7 @@ class MapInteractionController {
     void resetInteractionState() {
         clicked = false;
         zoomSliderDragging = false;
+        minimapNavigating = false;
         totalDragX = 0;
         totalDragZ = 0;
     }
@@ -183,7 +187,7 @@ class MapInteractionController {
      * raw SDL button state and end the drag when both buttons are up.
      */
     void endDragIfButtonsReleased() {
-        if (!clicked && !zoomSliderDragging) {
+        if (!clicked && !zoomSliderDragging && !minimapNavigating) {
             return;
         }
         final boolean leftPressed;
@@ -198,6 +202,7 @@ class MapInteractionController {
         if (!leftPressed && !rightPressed) {
             clicked = false;
             zoomSliderDragging = false;
+            minimapNavigating = false;
             totalDragX = 0;
             totalDragZ = 0;
         }
@@ -206,6 +211,14 @@ class MapInteractionController {
     // === Event handlers ===
 
     boolean mouseClicked(MouseButtonEvent event, boolean doubleClick) {
+        // Any press that is not on the minimap ends a minimap navigation that
+        // never saw its release; the minimap itself is a control, so a right
+        // click there must not copy the coordinates of the map underneath.
+        if (!host.minimapHit(event.x(), event.y())) {
+            minimapNavigating = false;
+        } else if (event.button() != InputConstants.MOUSE_BUTTON_LEFT) {
+            return true;
+        }
         // Scale-bar zoom slider: right clicks inside its bounds are consumed so
         // they never fall through to the coordinate-copy path below. Left
         // clicks are NOT consumed here - they must flow through to
@@ -277,6 +290,15 @@ class MapInteractionController {
     }
 
     void onClick(MouseButtonEvent event, boolean doubleClick) {
+        // Minimap: a left press jumps the viewport and starts a navigation
+        // drag. Runs first so no map mode (waypoint, spawn pin, measure,
+        // biome select) can claim the press instead.
+        if (event.button() == InputConstants.MOUSE_BUTTON_LEFT && host.minimapHit(event.x(), event.y())) {
+            minimapNavigating = true;
+            host.minimapNavigate(event.x(), event.y());
+            return;
+        }
+
         // Fix: set focus so Screen dispatches onDrag to this widget
         if (host.minecraft().gui.screen() != null) {
             host.minecraft().gui.screen().setFocused(host);
@@ -362,6 +384,12 @@ class MapInteractionController {
     }
 
     void onDrag(MouseButtonEvent event, double dragX, double dragY) {
+        if (minimapNavigating) {
+            // Absolute positioning, not incremental panning: the map follows
+            // the cursor's place on the overview.
+            host.minimapNavigate(event.x(), event.y());
+            return;
+        }
         if (zoomSliderDragged(event.x())) {
             return;
         }
@@ -389,6 +417,11 @@ class MapInteractionController {
     }
 
     void onRelease(MouseButtonEvent event) {
+        if (minimapNavigating) {
+            minimapNavigating = false;
+            host.minimapNavigate(event.x(), event.y());
+            return;
+        }
         // Region select finalize: commit the box to the callback (when the
         // drag covered more than a single block) and clear the drag state.
         // Runs before the !clicked guard because the region press path never

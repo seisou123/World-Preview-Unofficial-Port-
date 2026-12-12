@@ -31,7 +31,7 @@ public class FullQuartSampler implements ChunkSampler {
     public void expandRaw(BlockPos pos, short raw, WorkResult result) {
         final int quartX = QuartPos.fromBlock(pos.getX());
         final int quartZ = QuartPos.fromBlock(pos.getZ());
-        result.results().add(new WorkResult.BlockResult(quartX, quartZ, raw));
+        result.add(quartX, quartZ, raw);
     }
 
     @Override

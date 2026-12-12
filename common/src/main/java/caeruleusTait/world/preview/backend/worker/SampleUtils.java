@@ -10,6 +10,7 @@ import caeruleusTait.world.preview.backend.runtime.PreviewRuntimeCache;
 import caeruleusTait.world.preview.backend.storage.PreviewLevel;
 import caeruleusTait.world.preview.backend.stubs.DummyMinecraftServer;
 import caeruleusTait.world.preview.backend.stubs.DummyServerLevelData;
+import caeruleusTait.world.preview.backend.worker.gpu.GpuHeightScan26;
 import caeruleusTait.world.preview.backend.stubs.EmptyAquifer;
 import caeruleusTait.world.preview.backend.stubs.IntersectionAquifer;
 import caeruleusTait.world.preview.compat.LithostitchedCompat;
@@ -109,6 +110,9 @@ public class SampleUtils implements AutoCloseable {
     /** First dummy ServerLevel created only to fire constructor mixins; closed in close(). */
     private final ServerLevel mixinBootstrapLevel;
     private final WorldPreviewConfig cfg;
+    /** Lazily created GPU height scanner; null when unavailable. */
+    private GpuHeightScan26 gpuHeightScan;
+    private boolean gpuHeightScanTried;
     /** Executors created by this SampleUtils (dummy-server path); shut down in close(). */
     private final List<ExecutorService> ownedExecutors = new ArrayList<>();
     /**
@@ -733,6 +737,18 @@ public class SampleUtils implements AutoCloseable {
         return randomState;
     }
 
+    /**
+     * GPU height scanner for this world, or null when Vulkan/this graph is not
+     * supported. Creation is attempted at most once per SampleUtils instance.
+     */
+    public synchronized @Nullable GpuHeightScan26 gpuHeightScan() {
+        if (!gpuHeightScanTried) {
+            gpuHeightScanTried = true;
+            gpuHeightScan = GpuHeightScan26.create(this);
+        }
+        return gpuHeightScan;
+    }
+
     /** Shared template manager (server-provided or dummy-path instance). */
     public StructureTemplateManager structureTemplateManager() {
         return structureTemplateManager;
@@ -760,6 +776,17 @@ public class SampleUtils implements AutoCloseable {
     @Override
     public void close() throws Exception {
         Exception closeError = null;
+
+        final GpuHeightScan26 gpuScan;
+        synchronized (this) {
+            // Closing is terminal, including when lazy initialization has not run yet.
+            gpuHeightScanTried = true;
+            gpuScan = this.gpuHeightScan;
+            this.gpuHeightScan = null;
+        }
+        if (gpuScan != null) {
+            gpuScan.close();
+        }
 
         // Shut down executors we created (dummy-server path).
         for (ExecutorService executor : ownedExecutors) {

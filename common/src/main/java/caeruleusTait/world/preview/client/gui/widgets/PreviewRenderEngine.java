@@ -10,6 +10,7 @@ import caeruleusTait.world.preview.backend.terrain.ContourRenderer;
 import caeruleusTait.world.preview.backend.terrain.HillshadeRenderer;
 import caeruleusTait.world.preview.backend.terrain.NoiseIsolines;
 import caeruleusTait.world.preview.backend.terrain.NoiseTerrainOverlay;
+import caeruleusTait.world.preview.backend.terrain.TerrainPalette;
 import caeruleusTait.world.preview.client.WorldPreviewClient;
 import caeruleusTait.world.preview.client.gui.PreviewDisplayDataProvider;
 import caeruleusTait.world.preview.domain.preview.accuracy.ViewportMapping;
@@ -85,7 +86,13 @@ class PreviewRenderEngine {
     private float hillshadeAltitude = Float.NaN;
     private float hillshadeAmbient = Float.NaN;
     private float hillshadeExaggeration = Float.NaN;
+    /** Whether the cached renderer belongs to the Ultra (wide-range) tier. */
+    private boolean hillshadeUltraCache;
     private byte[] hillshadeBuffer;
+    private HillshadeRenderer.ShadeLut shadeLut;
+    private int shadeLutNeutral = -1;
+    private boolean shadeLutSymmetric;
+    private final NativeImagePixelSink pixelSink = new NativeImagePixelSink();
     // Reduced-quality biome shading: the hillshade is computed on a coarser
     // grid and expanded back, so the biome colours stay at full resolution.
     private short[] shadingHeightBuffer;
@@ -104,8 +111,6 @@ class PreviewRenderEngine {
     private Short2LongMap visibleStructures;
     private NativeImage previewImg;
     private DynamicTexture previewTexture;
-    private NativeImage minimapImg;
-    private DynamicTexture minimapTexture;
     private long[] workingVisibleBiomes;
     private long[] workingVisibleStructures;
     private int[] colorMap;
@@ -143,17 +148,87 @@ class PreviewRenderEngine {
     // repainted only when its value version moved.  The cache is keyed by
     // section identity and dropped whenever the viewport, the render mode, the
     // textures or the color mapping changes.
-    private final java.util.IdentityHashMap<PreviewSection, Long> rasterVersions = new java.util.IdentityHashMap<>();
+    private final java.util.IdentityHashMap<PreviewSection, RasterVersion> rasterVersions = new java.util.IdentityHashMap<>();
+    private final DependencyVersions visibleDependencies = new DependencyVersions();
+    private final DependencyVersions pendingDependencies = new DependencyVersions();
     private RasterSignature lastRasterSignature = null;
+    private RasterSignature pendingRasterSignature = null;
+    private boolean[] structureVisibility = new boolean[0];
+    private boolean lastSampleStructures;
+    private boolean lastHideAllStructures;
     private boolean fullRasterDue = true;
     private boolean forceFullRaster = true;
     private boolean partialRasterUsed = false;
+    private boolean textureChanged;
+    private boolean rasterWorkDue;
+
+    private record RasterVersion(PreviewSection heightSection, long dataVersion, long heightVersion) {
+        boolean matches(RenderHelper helper) {
+            return heightSection == helper.heightSection()
+                    && dataVersion == helper.dataSection().writeVersion()
+                    && (heightSection == null || heightVersion == heightSection.writeVersion());
+        }
+    }
+
+    /** Versions taken before reading any pixels, counts or structure snapshots. */
+    static final class DependencyVersions {
+        private final java.util.IdentityHashMap<PreviewSection, Long> versions = new java.util.IdentityHashMap<>();
+
+        void capture(List<RenderHelper> helpers) {
+            versions.clear();
+            for (RenderHelper helper : helpers) {
+                capture(helper.dataSection());
+                capture(helper.heightSection());
+                capture(helper.structureSection());
+            }
+        }
+
+        private void capture(PreviewSection section) {
+            if (section != null && !versions.containsKey(section)) {
+                versions.put(section, section.writeVersion());
+            }
+        }
+
+        boolean changed(List<RenderHelper> helpers) {
+            for (RenderHelper helper : helpers) {
+                if (changed(helper.dataSection()) || changed(helper.heightSection())
+                        || changed(helper.structureSection())) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private boolean changed(PreviewSection section) {
+            if (section == null) return false;
+            Long version = versions.get(section);
+            return version == null || version.longValue() != section.writeVersion();
+        }
+
+        void copyFrom(DependencyVersions source) {
+            versions.clear();
+            versions.putAll(source.versions);
+        }
+
+        void clear() {
+            versions.clear();
+        }
+    }
 
     private record RasterSignature(
             int centerX, int centerY, int centerZ,
             int texWidth, int texHeight,
             int quartExpand, int quartStride,
-            RenderSettings.RenderMode mode
+            RenderSettings.RenderMode mode,
+            PreviewStorage storage, int yMin, int seaLevel, boolean waterSea,
+            short selectedBiomeId, boolean highlightCaves,
+            boolean noiseTerrainOverlay, boolean noiseIsolines, int noiseIsolineBands,
+            boolean biomeTerrainShading, boolean biomeTerrainPalette, int biomeTerrainShadingQuality,
+            boolean sampleHeightmap, boolean surfaceEstimateFill,
+            boolean enableHillshade, float hillshadeAzimuth, float hillshadeAltitude,
+            float hillshadeAmbient, float hillshadeExaggeration,
+            boolean enableContours, int contourInterval, boolean contourMinorLines,
+            String colorMap, boolean perNoiseTypeGradients
     ) {}
 
     PreviewRenderEngine(PreviewDisplay host) {
@@ -166,8 +241,6 @@ class PreviewRenderEngine {
 
     // === Textures ===
 
-    NativeImage minimapImg() { return minimapImg; }
-    DynamicTexture minimapTexture() { return minimapTexture; }
     int[] colorMap() { return colorMap; }
     Short2LongMap visibleBiomes() { return visibleBiomes; }
     Short2LongMap visibleStructures() { return visibleStructures; }
@@ -185,10 +258,6 @@ class PreviewRenderEngine {
         // most GPU drivers — the root cause of the "black screen until drag" bug.
         previewImg.fillRect(0, 0, texWidth, texHeight, 0xFF000000);
         previewTexture.upload();
-        minimapImg = new NativeImage(NativeImage.Format.RGBA, 80, 80, true);
-        minimapTexture = new DynamicTexture(() -> "minimap_display", minimapImg);
-        minimapImg.fillRect(0, 0, 80, 80, 0xFF000000);
-        minimapTexture.upload();
     }
 
     /**
@@ -199,9 +268,93 @@ class PreviewRenderEngine {
      */
     void invalidateRasterCache() {
         rasterVersions.clear();
+        visibleDependencies.clear();
+        pendingDependencies.clear();
         lastRasterSignature = null;
+        pendingRasterSignature = null;
         forceFullRaster = true;
         partialRasterUsed = false;
+    }
+
+    private RasterSignature rasterSignature() {
+        final RenderSettings settings = host.renderSettings();
+        final WorldPreviewConfig config = host.config();
+        final BlockPos center = host.center();
+        return new RasterSignature(
+                center.getX(), center.getY(), center.getZ(),
+                host.getTexWidth(), host.getTexHeight(),
+                settings.quartExpand(), settings.quartStride(), settings.mode,
+                host.workManager().previewStorage(), host.dataProvider().yMin(),
+                host.workManager().seaLevel(), host.workManager().hasWaterSea(),
+                host.selectedBiomeId(), host.highlightCaves(),
+                config.noiseTerrainOverlay, config.noiseIsolines, config.noiseIsolineBands,
+                config.biomeTerrainShading, config.biomeTerrainPalette, config.biomeTerrainShadingQuality,
+                config.sampleHeightmap, config.surfaceEstimateFill,
+                config.enableHillshade, config.hillshadeAzimuth, config.hillshadeAltitude,
+                config.hillshadeAmbient, config.hillshadeExaggeration,
+                config.enableContours, config.contourInterval, config.contourMinorLines,
+                config.colorMap, config.usePerNoiseTypeGradients
+        );
+    }
+
+    /** Compare in place: the unchanged per-frame probe allocates nothing. */
+    private boolean rasterSignatureMatches() {
+        final RasterSignature signature = lastRasterSignature;
+        if (signature == null) return false;
+        final RenderSettings settings = host.renderSettings();
+        final WorldPreviewConfig config = host.config();
+        final BlockPos center = host.center();
+        return signature.centerX == center.getX() && signature.centerY == center.getY()
+                && signature.centerZ == center.getZ()
+                && signature.texWidth == host.getTexWidth() && signature.texHeight == host.getTexHeight()
+                && signature.quartExpand == settings.quartExpand() && signature.quartStride == settings.quartStride()
+                && signature.mode == settings.mode && signature.storage == host.workManager().previewStorage()
+                && signature.yMin == host.dataProvider().yMin() && signature.seaLevel == host.workManager().seaLevel()
+                && signature.waterSea == host.workManager().hasWaterSea()
+                && signature.selectedBiomeId == host.selectedBiomeId() && signature.highlightCaves == host.highlightCaves()
+                && signature.noiseTerrainOverlay == config.noiseTerrainOverlay
+                && signature.noiseIsolines == config.noiseIsolines && signature.noiseIsolineBands == config.noiseIsolineBands
+                && signature.biomeTerrainShading == config.biomeTerrainShading
+                && signature.biomeTerrainPalette == config.biomeTerrainPalette
+                && signature.biomeTerrainShadingQuality == config.biomeTerrainShadingQuality
+                && signature.sampleHeightmap == config.sampleHeightmap && signature.surfaceEstimateFill == config.surfaceEstimateFill
+                && signature.enableHillshade == config.enableHillshade
+                && Float.floatToIntBits(signature.hillshadeAzimuth) == Float.floatToIntBits(config.hillshadeAzimuth)
+                && Float.floatToIntBits(signature.hillshadeAltitude) == Float.floatToIntBits(config.hillshadeAltitude)
+                && Float.floatToIntBits(signature.hillshadeAmbient) == Float.floatToIntBits(config.hillshadeAmbient)
+                && Float.floatToIntBits(signature.hillshadeExaggeration) == Float.floatToIntBits(config.hillshadeExaggeration)
+                && signature.enableContours == config.enableContours && signature.contourInterval == config.contourInterval
+                && signature.contourMinorLines == config.contourMinorLines
+                && java.util.Objects.equals(signature.colorMap, config.colorMap)
+                && signature.perNoiseTypeGradients == config.usePerNoiseTypeGradients;
+    }
+
+    /** View/settings changes must bypass the visible-version fast path. */
+    boolean renderStateChanged() {
+        if (forceFullRaster || !rasterSignatureMatches()
+                || lastSampleStructures != host.config().sampleStructures
+                || lastHideAllStructures != host.renderSettings().hideAllStructures) {
+            return true;
+        }
+        final int count = structureRenderInfoMap == null ? 0 : structureRenderInfoMap.length;
+        if (structureVisibility.length != count) return true;
+        for (int i = 0; i < count; i++) {
+            if (structureVisibility[i] != structureRenderInfoMap[i].show()) return true;
+        }
+        return false;
+    }
+
+    boolean visibleDependenciesChanged(List<RenderHelper> helpers) {
+        return visibleDependencies.changed(helpers);
+    }
+
+    /** Capture before rasterization and overlay traversal, never after them. */
+    void captureRenderDependencies(List<RenderHelper> helpers) {
+        pendingDependencies.capture(helpers);
+    }
+
+    boolean textureChanged() {
+        return textureChanged;
     }
 
     /**
@@ -216,44 +369,52 @@ class PreviewRenderEngine {
      *
      * @return true when the pass must repaint everything
      */
-    boolean beginRaster() {
+    boolean beginRaster(List<RenderHelper> renderData) {
         final RenderSettings settings = host.renderSettings();
-        final BlockPos center = host.center();
-        final RasterSignature signature = new RasterSignature(
-                center.getX(), center.getY(), center.getZ(),
-                host.getTexWidth(), host.getTexHeight(),
-                settings.quartExpand(), settings.quartStride(), settings.mode
-        );
-        // Hillshade and contour post-processing read the whole height field,
-        // including cells of unchanged sections, so partial passes cannot
-        // produce a correct image for them.
+        pendingRasterSignature = rasterSignature();
+        final boolean pixelsChanged = rasterDependenciesChanged(renderData);
+        // A changed height field still requires a full post-process, but a
+        // structure-only update must not re-shade or upload the unchanged map.
         final boolean full = forceFullRaster
-                || lastRasterSignature == null
-                || !signature.equals(lastRasterSignature)
-                || (settings.mode == RenderSettings.RenderMode.HEIGHTMAP
+                || !pendingRasterSignature.equals(lastRasterSignature)
+                || (pixelsChanged && ((settings.mode == RenderSettings.RenderMode.HEIGHTMAP
                         && (host.config().enableHillshade || host.config().enableContours))
-                // Biome shading post-processes the whole height field, so a
-                // partial pass would shade a frame built from stale neighbours.
-                || (settings.mode == RenderSettings.RenderMode.BIOMES
-                        && biomeShadingEnabled());
+                        || (settings.mode == RenderSettings.RenderMode.BIOMES && biomeShadingEnabled())));
         fullRasterDue = full;
+        rasterWorkDue = full || pixelsChanged;
+        textureChanged = false;
         if (full) {
             rasterVersions.clear();
             beginFrameCounts();
+        } else {
+            // Structures are traversed in full even when the base raster is
+            // partial. Recount them independently so late structures publish
+            // counts without waiting for another biome value or the idle pass.
+            Arrays.fill(workingVisibleStructures, 0L);
+            biomeCountsDirty = true;
         }
         return full;
     }
 
-    /** Commits a heavy raster pass: records the viewport signature and clears the force flag. */
+    private boolean rasterDependenciesChanged(List<RenderHelper> renderData) {
+        for (RenderHelper helper : renderData) {
+            RasterVersion version = rasterVersions.get(helper.dataSection());
+            if (version == null || !version.matches(helper)) return true;
+        }
+        return false;
+    }
+
+    /** Commits only the state captured before raster/overlay reads. */
     void finishRaster() {
-        final RenderSettings settings = host.renderSettings();
-        final BlockPos center = host.center();
-        lastRasterSignature = new RasterSignature(
-                center.getX(), center.getY(), center.getZ(),
-                host.getTexWidth(), host.getTexHeight(),
-                settings.quartExpand(), settings.quartStride(), settings.mode
-        );
-        partialRasterUsed = !fullRasterDue;
+        lastRasterSignature = pendingRasterSignature;
+        visibleDependencies.copyFrom(pendingDependencies);
+        lastSampleStructures = host.config().sampleStructures;
+        lastHideAllStructures = host.renderSettings().hideAllStructures;
+        final int count = structureRenderInfoMap == null ? 0 : structureRenderInfoMap.length;
+        if (structureVisibility.length != count) structureVisibility = new boolean[count];
+        for (int i = 0; i < count; i++) structureVisibility[i] = structureRenderInfoMap[i].show();
+        partialRasterUsed |= !fullRasterDue && textureChanged;
+        if (fullRasterDue) partialRasterUsed = false;
         fullRasterDue = false;
         forceFullRaster = false;
     }
@@ -267,7 +428,7 @@ class PreviewRenderEngine {
      */
     private boolean biomeShadingEnabled() {
         final WorldPreviewConfig config = host.config();
-        return config.biomeTerrainShading
+        return (config.biomeTerrainShading || config.biomeTerrainPalette)
                 && (config.sampleHeightmap || config.noiseTerrainOverlay || config.surfaceEstimateFill);
     }
 
@@ -427,15 +588,6 @@ class PreviewRenderEngine {
             previewImg.close();
             previewImg = null;
         }
-        if (minimapTexture != null) {
-            WorldPreviewClient.unregisterTexture(minimapTexture);
-            minimapTexture.close();
-            minimapTexture = null;
-        }
-        if (minimapImg != null) {
-            minimapImg.close();
-            minimapImg = null;
-        }
     }
 
     void close() {
@@ -498,7 +650,7 @@ class PreviewRenderEngine {
 
     // === Coordinate mapping ===
 
-    private ViewportMapping currentMapping() {
+    ViewportMapping currentMapping() {
         BlockPos c = host.center();
         return new ViewportMapping(
                 c.getX(),
@@ -614,7 +766,8 @@ class PreviewRenderEngine {
     void beginFrameCounts() {
         Arrays.fill(workingVisibleBiomes, (short) 0);
         Arrays.fill(workingVisibleStructures, (short) 0);
-        biomeCountsDirty = false;
+        // Empty/new viewports must also clear previously published counts.
+        biomeCountsDirty = true;
     }
 
     void updateTexture(List<RenderHelper> renderData) {
@@ -628,6 +781,12 @@ class PreviewRenderEngine {
         final int quartStride = renderSettings.quartStride();
 
         if (renderData.isEmpty()) {
+            return;
+        }
+        // No sampled pixel dependency moved: overlays/counts may still need a
+        // pass, but allocating/resetting the height field or uploading would
+        // repeat the previous image (including all shading work).
+        if (!rasterWorkDue) {
             return;
         }
 
@@ -696,9 +855,8 @@ class PreviewRenderEngine {
         final boolean fullRaster = fullRasterDue;
         for (RenderHelper r : renderData) {
             final PreviewSection dataSection = r.dataSection();
-            final Long paintedVersion = rasterVersions.get(dataSection);
-            if (!fullRaster && paintedVersion != null
-                    && paintedVersion.longValue() == dataSection.writeVersion()) {
+            final RasterVersion paintedVersion = rasterVersions.get(dataSection);
+            if (!fullRaster && paintedVersion != null && paintedVersion.matches(r)) {
                 // No value changed in this section since it was painted:
                 // keep its pixels (the viewport mapping is stable, otherwise
                 // beginRaster() forced a full pass).
@@ -711,6 +869,8 @@ class PreviewRenderEngine {
             // read of the version also publishes every store that preceded
             // the bump, so the pixels painted here are self-consistent.)
             final long versionAtPaintStart = dataSection.writeVersion();
+            final long heightVersionAtPaintStart = r.heightSection() == null ? 0 : r.heightSection().writeVersion();
+            textureChanged = true;
 
             for (int x = r.accessData().minX(); x < r.accessData().maxX(); x += quartStride) {
                 int texZ = r.sectionStartTexZ();
@@ -725,6 +885,7 @@ class PreviewRenderEngine {
                     // Read the biome data
                     short rawData = r.dataSection().get(x, z);
                     int color = 0xFF000000;
+                    boolean deferredPaint = false;
                     switch (renderSettings.mode) {
                         case BIOMES -> {
                             if (rawData >= 0 && rawData < colorMap.length) {
@@ -747,6 +908,8 @@ class PreviewRenderEngine {
                                     // the post-process leaves those cells unshaded.
                                     heightFieldBuffer[hfIdx] = rawHeight == Short.MIN_VALUE
                                             ? Short.MIN_VALUE : (short) Math.max(0, rawHeight - yMin);
+                                    deferredPaint = canDeferBasePaint(color, texX, texZ, hfExpand,
+                                            heightFieldWidth, heightFieldHeight);
                                 }
                             }
                         }
@@ -764,6 +927,8 @@ class PreviewRenderEngine {
                                         int hfHeight = Math.max(0, idx);
                                         heightFieldBuffer[hfIdx] = (short) hfHeight;
                                         heightFieldColors[hfIdx] = color;
+                                        deferredPaint = canDeferBasePaint(color, texX, texZ, hfExpand,
+                                                heightFieldWidth, heightFieldHeight);
                                     }
                                 }
                             }
@@ -822,8 +987,16 @@ class PreviewRenderEngine {
                     int w = Math.min(texWidth - texX, quartExpand);
                     int h = Math.min(texHeight - texZ, quartExpand);
 
-                    // Extend current batch if same color and same pixel size
-                    if (batchActive && color == batchColor && w == quartExpand && h == quartExpand) {
+                    // A covered, alpha-bearing field cell is written by the
+                    // final pass even when its height is still unknown. End any
+                    // pending base run here so it cannot cross a deferred cell.
+                    if (deferredPaint) {
+                        if (batchActive && batchEndZ > batchStartZ) {
+                            int batchH = Math.min(texHeight - batchStartZ, batchEndZ - batchStartZ);
+                            previewImg.fillRect(texX, batchStartZ, quartExpand, batchH, batchColor);
+                        }
+                        batchActive = false;
+                    } else if (batchActive && color == batchColor && w == quartExpand && h == quartExpand) {
                         batchEndZ += quartExpand;
                     } else {
                         // Flush previous batch
@@ -851,12 +1024,26 @@ class PreviewRenderEngine {
             // Mark the section as painted at the version read before the
             // pass.  A worker that wrote during the pass bumps it again and
             // the next pass repaints this section.
-            rasterVersions.put(dataSection, versionAtPaintStart);
+            rasterVersions.put(dataSection, new RasterVersion(r.heightSection(),
+                    versionAtPaintStart, heightVersionAtPaintStart));
         }
         if (heightFieldBuffer != null && heightFieldWidth > 0 && heightFieldHeight > 0) {
             applyHeightmapPostProcessing(quartExpand, texWidth, texHeight);
         }
 
+    }
+
+    /**
+     * Initial pixels may be omitted only when the final field pass covers the
+     * exact cell. A nonzero alpha guarantees shading cannot turn its colour
+     * into the zero value skipped by that pass. Zero-alpha colours therefore
+     * keep the original base write, as do small fields and texture-edge strips.
+     */
+    static boolean canDeferBasePaint(int color, int texX, int texY, int expand,
+                                     int fieldWidth, int fieldHeight) {
+        return expand > 0 && (color & 0xFF000000) != 0 && fieldWidth >= 2 && fieldHeight >= 2
+                && texX >= 0 && texY >= 0 && texX % expand == 0 && texY % expand == 0
+                && texX / expand < fieldWidth && texY / expand < fieldHeight;
     }
 
     /**
@@ -953,19 +1140,30 @@ class PreviewRenderEngine {
         if (fw < 2 || fh < 2) return;
 
         byte[] shadeBuffer = null;
+        final boolean ultra = biomeShading && config.biomeTerrainShadingQuality >= 3;
+        final boolean palette = biomeShading && config.biomeTerrainPalette
+                && host.workManager().hasWaterSea();
+        final boolean wideShade = ultra || palette;
         if (applyHillshade) {
             if (hillshadeRenderer == null
                     || hillshadeAzimuth != config.hillshadeAzimuth
                     || hillshadeAltitude != config.hillshadeAltitude
                     || hillshadeAmbient != config.hillshadeAmbient
-                    || hillshadeExaggeration != config.hillshadeExaggeration) {
+                    || hillshadeExaggeration != config.hillshadeExaggeration
+                    || hillshadeUltraCache != wideShade) {
+                // Ultra and the terrain palette keep the raw illumination range
+                // (no Reinhard compression) and let steep slopes keep more of
+                // their light: the heightmap view's tone-mapped 0.5 slope
+                // weight left lit slopes only ~1% brighter than flat ground.
                 hillshadeRenderer = new HillshadeRenderer(
                         config.hillshadeAzimuth, config.hillshadeAltitude,
-                        config.hillshadeAmbient, config.hillshadeExaggeration, 0.5f);
+                        config.hillshadeAmbient, config.hillshadeExaggeration,
+                        wideShade ? 0.2f : 0.5f, !wideShade);
                 hillshadeAzimuth = config.hillshadeAzimuth;
                 hillshadeAltitude = config.hillshadeAltitude;
                 hillshadeAmbient = config.hillshadeAmbient;
                 hillshadeExaggeration = config.hillshadeExaggeration;
+                hillshadeUltraCache = wideShade;
             }
             // Quality tiers change only the shading grid: the biome colours
             // stay at full raster resolution, and the relief is either
@@ -973,11 +1171,27 @@ class PreviewRenderEngine {
             // expanded again (Medium/Low) before the blend.
             final int qualityFactor = biomeShading
                     ? Math.max(1, config.biomeTerrainShadingGridFactor()) : 1;
-            int supersample = biomeShading
-                    ? Math.max(1, config.biomeTerrainShadingSupersample()) : 1;
-            if (supersample > 1
+            int supersample = 1;
+            if (biomeShading) {
+                // Ultra must reach the texture's own resolution: a fixed 2x
+                // only halves a 4-pixel quart cell and still reads as a
+                // 4-pixel staircase.  quartExpand is the number of texels one
+                // height cell covers, so it is exactly the factor needed.
+                supersample = ultra
+                        ? Math.max(1, quartExpand)
+                        : Math.max(1, config.biomeTerrainShadingSupersample(quartExpand));
+                if (palette) {
+                    // The palette evaluates its colour once per height cell and
+                    // expands that colour over the whole cell, so the shade is
+                    // box-filtered back to the same grid anyway.  A full Ultra
+                    // supersample buys only a smoother cell value at 16x the
+                    // hillshade cost; 2x keeps cliffs soft at a quarter of it.
+                    supersample = Math.min(2, supersample);
+                }
+            }
+            while (supersample > 1
                     && (long) fw * fh * supersample * supersample > MAX_SUPERSAMPLED_CELLS) {
-                supersample = 1;
+                supersample >>= 1;
             }
             if (supersample > 1) {
                 shadeBuffer = renderSupersampledShade(supersample, fw, fh, quartExpand);
@@ -998,6 +1212,18 @@ class PreviewRenderEngine {
         }
 
         if (shadeBuffer != null) {
+            final int yMin = host.dataProvider().yMin();
+            final int seaLevel = host.workManager().seaLevel();
+            final int quartStride = Math.max(1, host.renderSettings().quartStride());
+            final float cellBlocks = 4f * quartStride;
+            final boolean ultraTint = ultra && !palette && host.workManager().hasWaterSea();
+            final int neutral = biomeShading ? hillshadeRenderer.neutralShade() : 128;
+            if (shadeLut == null || shadeLutNeutral != neutral || shadeLutSymmetric != wideShade) {
+                shadeLut = new HillshadeRenderer.ShadeLut(neutral, wideShade);
+                shadeLutNeutral = neutral;
+                shadeLutSymmetric = wideShade;
+            }
+            final HillshadeRenderer.ShadeLut blend = shadeLut;
             for (int fy = 0; fy < fh; fy++) {
                 for (int fx = 0; fx < fw; fx++) {
                     int idx = fy * fw + fx;
@@ -1008,10 +1234,14 @@ class PreviewRenderEngine {
                     // biome colour instead of shading against a missing
                     // neighbour.
                     if (biomeShading && heightFieldBuffer[idx] == Short.MIN_VALUE) continue;
-                    int shade = shadeBuffer[idx] & 0xFF;
-                    heightFieldColors[idx] = biomeShading
-                            ? HillshadeRenderer.applyShade(baseColor, (byte) shade, hillshadeRenderer.neutralShade())
-                            : HillshadeRenderer.applyShade(baseColor, (byte) shade);
+                    if (palette) {
+                        final float slope = heightSlope(heightFieldBuffer, fx, fy, fw, fh, cellBlocks);
+                        baseColor = TerrainPalette.color(heightFieldBuffer[idx] + yMin, slope, seaLevel);
+                    } else if (ultraTint) {
+                        baseColor = applyUltraTerrainTint(baseColor, heightFieldBuffer,
+                                fx, fy, fw, fh, yMin, seaLevel, cellBlocks);
+                    }
+                    heightFieldColors[idx] = blend.apply(baseColor, shadeBuffer[idx]);
                 }
             }
         }
@@ -1032,41 +1262,94 @@ class PreviewRenderEngine {
             contourRenderer.render(heightFieldBuffer, heightFieldColors, fw, fh);
         }
 
-        // (C3) Write the post-processed colors back to the texture via
-        // horizontal run merging: consecutive full-width cells of the same
-        // non-zero color in a row collapse into a single fillRect (pixel-for-
-        // pixel identical output, far fewer JNI calls than one call per
-        // quart sample).  Transparent cells are still skipped, and a trailing
-        // partial-width column (texture size not a multiple of quartExpand)
-        // is drawn separately exactly as before.
-        final int fullFw = Math.min(fw, texWidth / quartExpand);
-        for (int fy = 0; fy < fh; fy++) {
-            final int py = fy * quartExpand;
-            final int h = Math.min(quartExpand, texHeight - py);
-            if (h <= 0) continue;
-            final int rowBase = fy * fw;
-            int runStart = -1;
-            int runColor = 0;
-            for (int fx = 0; fx <= fullFw; fx++) {
-                final int color = fx < fullFw ? heightFieldColors[rowBase + fx] : 0;
-                if (fx == fullFw || color == 0x00000000 || color != runColor) {
-                    if (runStart >= 0 && fx > runStart) {
-                        previewImg.fillRect(runStart * quartExpand, py,
-                                (fx - runStart) * quartExpand, h, runColor);
-                    }
-                    runStart = (fx < fullFw && color != 0x00000000) ? fx : -1;
-                    runColor = color;
-                }
-            }
-            if (fullFw < fw) {
-                final int color = heightFieldColors[rowBase + fullFw];
-                if (color != 0x00000000) {
-                    final int px = fullFw * quartExpand;
-                    final int w = Math.min(quartExpand, texWidth - px);
-                    if (w > 0) previewImg.fillRect(px, py, w, h, color);
-                }
+        // Generate contiguous rows once and transfer each visible nonzero run
+        // in bulk. The sink keeps skipped zero cells and texture-edge strips,
+        // and dithers in texture coordinates before converting ARGB to RGBA.
+        pixelSink.write(previewImg, heightFieldColors, fw, fh, quartExpand, palette);
+    }
+
+    /**
+     * Hypsometric tint for the Ultra tier: snow above the snow line, rock on
+     * steep slopes, deep blue below sea level.  This is what gives the biome
+     * view a readable terrain silhouette without switching to the heightmap
+     * palette; it is applied before the illumination so shaded snow still
+     * darkens like the rest of the map.
+     */
+    private int applyUltraTerrainTint(int color, short[] heights, int fx, int fy,
+                                      int fw, int fh, int yMin, int seaLevel, float cellBlocks) {
+        final int rel = heights[fy * fw + fx];
+        if (rel == Short.MIN_VALUE) {
+            return color;
+        }
+        final int worldY = rel + yMin;
+        final float slope = heightSlope(heights, fx, fy, fw, fh, cellBlocks);
+
+        final float snow = smoothstep(seaLevel + 55f, seaLevel + 95f, worldY);
+        final float rock = smoothstep(0.55f, 1.25f, slope) * (1f - snow * 0.65f);
+        final float wet = worldY < seaLevel
+                ? smoothstep(0f, 30f, seaLevel - worldY) : 0f;
+        if (snow <= 0f && rock <= 0f && wet <= 0f) {
+            return color;
+        }
+
+        int out = color;
+        if (wet > 0f) {
+            out = blendArgb(out, 0xFF1E3A66, wet * 0.60f);
+        }
+        if (rock > 0f) {
+            out = blendArgb(out, 0xFF8C8C90, rock * 0.55f);
+        }
+        if (snow > 0f) {
+            out = blendArgb(out, 0xFFF4F8FC, snow * 0.85f);
+        }
+        return out;
+    }
+
+    /** Central-difference surface gradient in blocks per block, 0 at holes. */
+    private static float heightSlope(short[] heights, int fx, int fy,
+                                     int fw, int fh, float cellBlocks) {
+        final int xm = Math.max(0, fx - 1);
+        final int xp = Math.min(fw - 1, fx + 1);
+        final int ym = Math.max(0, fy - 1);
+        final int yp = Math.min(fh - 1, fy + 1);
+        float dx = 0f;
+        float dz = 0f;
+        if (xp > xm) {
+            final short a = heights[fy * fw + xm];
+            final short b = heights[fy * fw + xp];
+            if (a != Short.MIN_VALUE && b != Short.MIN_VALUE) {
+                dx = (b - a) / ((xp - xm) * cellBlocks);
             }
         }
+        if (yp > ym) {
+            final short a = heights[ym * fw + fx];
+            final short b = heights[yp * fw + fx];
+            if (a != Short.MIN_VALUE && b != Short.MIN_VALUE) {
+                dz = (b - a) / ((yp - ym) * cellBlocks);
+            }
+        }
+        return (float) Math.sqrt(dx * dx + dz * dz);
+    }
+
+    /** Straight alpha blend; the three colour lanes are moved independently. */
+    private static int blendArgb(int base, int overlay, float t) {
+        if (t <= 0f) {
+            return base;
+        }
+        final float k = Math.min(1f, t);
+        final int a = (base >>> 24) & 0xFF;
+        final int c1 = (int) (((base >>> 16) & 0xFF) + (((overlay >>> 16) & 0xFF) - ((base >>> 16) & 0xFF)) * k);
+        final int c2 = (int) (((base >>> 8) & 0xFF) + (((overlay >>> 8) & 0xFF) - ((base >>> 8) & 0xFF)) * k);
+        final int c3 = (int) ((base & 0xFF) + ((overlay & 0xFF) - (base & 0xFF)) * k);
+        return (a << 24) | (c1 << 16) | (c2 << 8) | c3;
+    }
+
+    private static float smoothstep(float edge0, float edge1, float x) {
+        if (edge1 <= edge0) {
+            return x < edge0 ? 0f : 1f;
+        }
+        final float t = Math.max(0f, Math.min(1f, (x - edge0) / (edge1 - edge0)));
+        return t * t * (3f - 2f * t);
     }
 
     /**
@@ -1277,10 +1560,9 @@ class PreviewRenderEngine {
                     continue;
                 }
 
-                // Count only on full passes: partial raster passes keep the
-                // previous aggregates (repainting a section would double-count
-                // it), and skip frames must not accumulate at all.
-                if (fullRasterDue && id >= 0 && id < workingVisibleStructures.length) {
+                // Every heavy pass clears and recounts structures independently
+                // of the base map; cached frames never accumulate counts.
+                if (updateHoverGrid && id >= 0 && id < workingVisibleStructures.length) {
                     workingVisibleStructures[id] += 1;
                 }
 

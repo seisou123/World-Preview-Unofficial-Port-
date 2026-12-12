@@ -30,6 +30,11 @@ public class PreviewSectionFull extends PreviewSection {
 
     @Override
     public synchronized void set(int x, int z, short biome) {
+        setUnlocked(x, z, biome);
+    }
+
+    @Override
+    protected void setUnlocked(int x, int z, short biome) {
         data[x * SIZE + z] = biome;
     }
 

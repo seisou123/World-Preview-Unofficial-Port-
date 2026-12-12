@@ -89,7 +89,7 @@ public class IntersectionWorkUnit extends WorkUnit {
                             this,
                             QuartPos.fromBlock(y),
                             y == this.y ? primarySection : storage.section4(chunkPos, y, flags()),
-                            new ArrayList<>(numChunks * numChunks * 4 * 4),
+                            new BlockResultBuffer(numChunks * numChunks * 4 * 4),
                             List.of()
                     )
             );

@@ -2,6 +2,7 @@
 // See CHANGES.md for details.
 package caeruleusTait.world.preview.backend.worker;
 
+import caeruleusTait.world.preview.backend.FillLevel;
 import caeruleusTait.world.preview.backend.color.PreviewData;
 import caeruleusTait.world.preview.backend.storage.PreviewSection;
 import caeruleusTait.world.preview.domain.preview.accuracy.StructureAnchor;
@@ -75,7 +76,9 @@ public class WorkBatch {
 
     public void cancel() {
         isCanceled = true;
-        // Delegate cancellation to all work units via TaskGroup
+        // WorkManager fills this list after constructing the batch, so the
+        // TaskGroup's constructor-time members may not include any live units.
+        workUnits.forEach(WorkUnit::cancel);
         taskGroup.cancelAll();
     }
 
@@ -126,6 +129,9 @@ public class WorkBatch {
             List<WorkUnit> doneUnits = new ArrayList<>();
             int failures = 0;
             for (WorkUnit unit : workUnits) {
+                if (isCanceled()) {
+                    break;
+                }
                 try {
                     res.addAll(unit.work());
                     if (!unit.wasInterrupted()) {
@@ -238,15 +244,33 @@ public class WorkBatch {
             final int qStartZ = QuartPos.fromSection(chunkPos.z());
 
             PreviewSection section = workResult.section();
+            final boolean substitute = workResult.workUnit().isSubstituteSampling();
+            // Called under completedSynchro, together with exact completion.
+            // Region height units record completion at their shared anchor;
+            // that bit protects the whole region, not just its first chunk.
+            if (substitute && section.isCompletedAtLeast(chunkPos, FillLevel.FULL)) {
+                continue;
+            }
             PreviewSection.AccessData offsetData = section.calcQuartOffsetData(qStartX, qStartZ, qStartX + 4, qStartZ + 4);
 
-            // Assume that one chunk always fits
-            for (var x : workResult.results()) {
-                section.set(
-                        offsetData.minX() + x.quartX() - qStartX,
-                        offsetData.minZ() + x.quartZ() - qStartZ,
-                        x.value()
-                );
+            if (workResult.results() instanceof BlockResultBuffer buffer) {
+                section.setAll(buffer, substitute);
+            } else {
+                for (var x : workResult.results()) {
+                    // A region can also cover individually completed chunks. Check
+                    // each cell's chunk so a late estimate only fills unfinished
+                    // areas. Staged marks alone must still allow finer estimates.
+                    if (substitute && section.isCompletedAtLeast(new ChunkPos(
+                            x.quartX() >> PreviewSection.QUART_TO_SECTION_SHIFT,
+                            x.quartZ() >> PreviewSection.QUART_TO_SECTION_SHIFT), FillLevel.FULL)) {
+                        continue;
+                    }
+                    section.set(
+                            offsetData.minX() + x.quartX() - qStartX,
+                            offsetData.minZ() + x.quartZ() - qStartZ,
+                            x.value()
+                    );
+                }
             }
 
             for (Pair<Identifier, StructureStart> x : workResult.structures()) {

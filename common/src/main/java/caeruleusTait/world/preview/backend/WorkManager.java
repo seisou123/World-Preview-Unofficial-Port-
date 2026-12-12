@@ -1451,13 +1451,20 @@ public class WorkManager {
 
         // Height map. Also sampled when the noise-view terrain overlay is on:
         // the overlay needs the surface height of every visible column even if
-        // the user never opened the heightmap view.
-        final boolean wantHeightLayer = config.sampleHeightmap || config.noiseTerrainOverlay;
+        // the user never opened the heightmap view.  The terrain palette reads
+        // absolute elevation for its land/water split and colour bands, so it
+        // asks for the exact scan as well: the router estimate is a lower bound
+        // (terrain sits above it, by about a dozen blocks on average), so on
+        // its own it drops most lowland below sea level and paints forests as
+        // water.  The estimate still prefills the frame while this scan runs.
+        final boolean wantHeightLayer = config.sampleHeightmap || config.noiseTerrainOverlay
+                || config.biomeTerrainPalette;
         // The biome view does not draw the height layer, but its hover,
         // measure and coordinate readouts read it; this opt-in keeps the cheap
         // estimate running when no exact height pass would.
         final boolean wantBiomeEstimate = config.surfaceEstimateFill
-                && (config.surfaceEstimateBiomeView || config.biomeTerrainShading);
+                && (config.surfaceEstimateBiomeView || config.biomeTerrainShading
+                        || config.biomeTerrainPalette);
         final boolean wantHeightChunks = wantHeightLayer || wantBiomeEstimate;
         if (wantHeightChunks && heightmapSupported && shouldContinueQueuing(epochSnapshot) && sampleUtils.noiseGeneratorSettings() != null && !deferDetailLayers) {
             LongSet queuedChunks = new LongOpenHashSet(chunks.size());

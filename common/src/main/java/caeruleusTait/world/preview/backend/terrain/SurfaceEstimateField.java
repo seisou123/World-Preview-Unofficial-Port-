@@ -33,6 +33,14 @@ import net.minecraft.world.level.levelgen.densityfunction.SamplerContext;
  */
 public final class SurfaceEstimateField {
 
+    @FunctionalInterface
+    public interface GridSampler {
+        float[] sample(int minX, int minZ, int width, int height, int stride,
+                       java.util.function.BooleanSupplier canceled);
+    }
+
+    private static final java.util.function.BooleanSupplier NEVER_CANCELED = () -> false;
+
     /** Quarts per region side. 128 quads = 512x512 blocks, the natural export tile. */
     public static final int REGION_QUARTS = 128;
 
@@ -49,6 +57,7 @@ public final class SurfaceEstimateField {
     private SamplerContext context;
     private DensitySampler.Bound bound;
     private boolean unavailable;
+    private final GridSampler gridSampler;
 
     /**
      * @param randomState world random state (carries the seed)
@@ -56,6 +65,12 @@ public final class SurfaceEstimateField {
      * @param lod         quads between samples; 1 = every quart, 4 = every 16 blocks
      */
     public SurfaceEstimateField(RandomState randomState, NoiseGeneratorSettings settings, int lod) {
+        this(randomState, settings, lod, null);
+    }
+
+    public SurfaceEstimateField(RandomState randomState, NoiseGeneratorSettings settings, int lod,
+                                 GridSampler gridSampler) {
+        this.gridSampler = gridSampler;
         this.randomState = randomState;
         this.router = settings.noiseRouter();
         this.lod = Math.max(1, Math.min(REGION_QUARTS, lod));
@@ -73,13 +88,15 @@ public final class SurfaceEstimateField {
      * {@link #UNKNOWN} when this dimension exposes no estimate.
      */
     public float sampleQuart(int quartX, int quartZ) {
-        if (unavailable) {
-            return UNKNOWN;
-        }
+        return sampleQuart(quartX, quartZ, NEVER_CANCELED);
+    }
+
+    public float sampleQuart(int quartX, int quartZ, java.util.function.BooleanSupplier canceled) {
+        if (unavailable || canceled.getAsBoolean()) return UNKNOWN;
         final int rx = Math.floorDiv(quartX, REGION_QUARTS);
         final int rz = Math.floorDiv(quartZ, REGION_QUARTS);
         if (rx != regionX || rz != regionZ) {
-            if (!fillRegion(rx, rz)) {
+            if (!fillRegion(rx, rz, canceled)) {
                 return UNKNOWN;
             }
         }
@@ -103,24 +120,53 @@ public final class SurfaceEstimateField {
         return sampleQuart(blockX >> 2, blockZ >> 2);
     }
 
-    private boolean fillRegion(int rx, int rz) {
-        if (bound == null && !createBound()) {
-            return false;
-        }
+    public float sampleBlock(int blockX, int blockZ, java.util.function.BooleanSupplier canceled) {
+        return sampleQuart(blockX >> 2, blockZ >> 2, canceled);
+    }
+
+    private boolean fillRegion(int rx, int rz, java.util.function.BooleanSupplier canceled) {
+        if (bound == null && !createBound()) return false;
         final int baseQuartX = rx * REGION_QUARTS;
         final int baseQuartZ = rz * REGION_QUARTS;
-        float max = -Float.MAX_VALUE;
-        for (int z = 0; z < gridSize; z++) {
-            final int quartZ = baseQuartZ + z * lod;
-            final int rowOffset = z * gridSize;
-            for (int x = 0; x < gridSize; x++) {
-                final float value = bound.sampleValue((baseQuartX + x * lod) << 2, 0, quartZ << 2);
-                regionGrid[rowOffset + x] = value;
-                if (value > max) {
-                    max = value;
+        // A failed refill must never leave the previous region key pointing at
+        // a partially overwritten array. Only complete, finite grids are cached.
+        regionX = Integer.MIN_VALUE;
+        regionZ = Integer.MIN_VALUE;
+        float[] computed = null;
+        if (gridSampler != null) {
+            try {
+                computed = gridSampler.sample(baseQuartX << 2, baseQuartZ << 2,
+                        gridSize, gridSize, lod << 2, canceled);
+            } catch (java.util.concurrent.CancellationException e) {
+                return false;
+            } catch (RuntimeException ignored) {
+                // Unsupported compute paths preserve the compiled CPU sampler.
+            }
+        }
+        if (canceled.getAsBoolean()) return false;
+        boolean useGrid = computed != null && computed.length == regionGrid.length;
+        if (useGrid) {
+            for (float value : computed) {
+                if (!Float.isFinite(value)) {
+                    useGrid = false;
+                    break;
                 }
             }
         }
+        float max = -Float.MAX_VALUE;
+        for (int z = 0; z < gridSize; z++) {
+            if (canceled.getAsBoolean()) return false;
+            final int quartZ = baseQuartZ + z * lod;
+            final int rowOffset = z * gridSize;
+            for (int x = 0; x < gridSize; x++) {
+                final float value = useGrid ? computed[rowOffset + x]
+                        : bound.sampleValue((baseQuartX + x * lod) << 2, 0, quartZ << 2);
+                if (!Float.isFinite(value)) return false;
+                regionGrid[rowOffset + x] = value;
+                if (value > max) max = value;
+            }
+        }
+        if (canceled.getAsBoolean()) return false;
         // Some presets (the shared noNewCaves router used by the nether, the
         // caves preset and floating islands) fill the surface slot with
         // zero(), so a non-positive reading means "no estimate", not

@@ -79,7 +79,7 @@ class SurfaceEstimateFieldTest {
             for (int qx = 0; qx < 24; qx++) {
                 float expected = reference.sampleValue(qx << 2, 0, qz << 2);
                 float actual = field.sampleQuart(qx, qz);
-                if (Math.abs(expected - actual) > 1e-4f) {
+                if (Float.floatToRawIntBits(expected) != Float.floatToRawIntBits(actual)) {
                     mismatches++;
                 }
             }
@@ -120,11 +120,70 @@ class SurfaceEstimateFieldTest {
         assertEquals(first, again, 0f, "the region cache must return the same value");
         // Crossing out of the region and back rebuilds it; the value must survive.
         field.sampleQuart(REGION_FAR_QUART, 20);
-        assertEquals(first, field.sampleQuart(10, 20), 1e-4f,
-                "a rebuilt region must reproduce the same estimate");
+        assertEquals(Float.floatToRawIntBits(first), Float.floatToRawIntBits(field.sampleQuart(10, 20)),
+                "a rebuilt region must reproduce the same estimate bits");
     }
 
     private static final int REGION_FAR_QUART = SurfaceEstimateField.REGION_QUARTS * 3;
+
+    @Test
+    void optionalGridProviderPreservesEveryLodAndCpuFallback() {
+        final var state = RandomState.create(lookup.lookupOrThrow(Registries.NOISE), SEED, overworld);
+        final var reference = state.samplersWithContext(SamplerContext.builder().enableCaches().build())
+                .get(overworld.noiseRouter().chunkSurfaceLevel());
+        for (int lod : new int[]{1, 4}) {
+            for (int mode = 0; mode < 4; mode++) {
+                final int response = mode;
+                final java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
+                final SurfaceEstimateField field = new SurfaceEstimateField(state, overworld, lod,
+                        (x, z, width, height, stride, canceled) -> {
+                            calls.incrementAndGet();
+                            if (response == 1) return null;
+                            if (response == 2) return new float[3];
+                            final float[] values = new float[width * height];
+                            for (int i = 0; i < values.length; i++) {
+                                values[i] = reference.sampleValue(x + i % width * stride, 0,
+                                        z + i / width * stride);
+                            }
+                            if (response == 3) values[values.length / 2] = Float.NaN;
+                            return values;
+                        });
+                final SurfaceEstimateField cpu = new SurfaceEstimateField(state, overworld, lod);
+                for (int[] point : new int[][]{{-129, -127}, {-128, -128}, {-1, -1}, {0, 0}, {127, 127},
+                        {128, 128}, {129, 129}, {256, -129}, {0, 0}}) {
+                    assertEquals(Float.floatToRawIntBits(cpu.sampleQuart(point[0], point[1])),
+                            Float.floatToRawIntBits(field.sampleQuart(point[0], point[1])),
+                            "provider/fallback bits lod=" + lod + " mode=" + mode);
+                }
+                assertTrue(calls.get() > 0);
+            }
+        }
+    }
+
+    @Test
+    void canceledRefillInvalidatesPreviousRegionAndNeverCachesHalfGrid() {
+        final var state = RandomState.create(lookup.lookupOrThrow(Registries.NOISE), SEED, overworld);
+        final java.util.concurrent.atomic.AtomicInteger requests = new java.util.concurrent.atomic.AtomicInteger();
+        final java.util.concurrent.atomic.AtomicBoolean enabled = new java.util.concurrent.atomic.AtomicBoolean();
+        final SurfaceEstimateField field = new SurfaceEstimateField(state, overworld, 4,
+                (x, z, width, height, stride, canceled) -> {
+                    requests.incrementAndGet();
+                    return null;
+                });
+        final float first = field.sampleQuart(1, 1);
+        final java.util.concurrent.atomic.AtomicInteger checks = new java.util.concurrent.atomic.AtomicInteger();
+        enabled.set(true);
+        final float interrupted = field.sampleQuart(129, 1, () -> enabled.get() && checks.incrementAndGet() >= 5);
+        assertTrue(Float.isNaN(interrupted));
+        assertFalse(field.isUnavailable(), "cancellation must not disable future regions");
+        enabled.set(false);
+        assertEquals(Float.floatToRawIntBits(first), Float.floatToRawIntBits(field.sampleQuart(1, 1)),
+                "the previous region must be rebuilt after an interrupted refill");
+        assertEquals(3, requests.get(), "old region cache key must be invalidated before a refill starts");
+        final SurfaceEstimateField cpu = new SurfaceEstimateField(state, overworld, 4);
+        assertEquals(Float.floatToRawIntBits(cpu.sampleQuart(129, 1)),
+                Float.floatToRawIntBits(field.sampleQuart(129, 1)), "the canceled region retries completely");
+    }
 
     @Test
     void routerWithoutSurfaceEstimateReportsUnknown() {
