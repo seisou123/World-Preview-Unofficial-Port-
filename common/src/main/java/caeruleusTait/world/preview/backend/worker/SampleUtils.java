@@ -41,7 +41,6 @@ import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.BiomeManager;
 import net.minecraft.world.level.biome.BiomeSource;
 import net.minecraft.world.level.biome.Climate;
-import net.minecraft.world.level.biome.MultiNoiseBiomeSource;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.chunk.ChunkGenerator;
 import net.minecraft.world.level.GameRules;
@@ -564,7 +563,11 @@ public class SampleUtils implements AutoCloseable {
     }
 
     public boolean hasRawNoiseInfo() {
-        return cfg.storeNoiseSamples && biomeSource instanceof MultiNoiseBiomeSource;
+        // The noise sampler exists for every NoiseBasedChunkGenerator; biome
+        // lookups go through the actual source (which may be a mod wrapper such
+        // as Lithostitched's InjectorBiomeSource), so the raw noise view must
+        // not depend on the source being a plain MultiNoiseBiomeSource.
+        return cfg.storeNoiseSamples && chunkGenerator instanceof NoiseBasedChunkGenerator;
     }
 
     public BiomeResult doSample(BlockPos pos) {
@@ -587,9 +590,14 @@ public class SampleUtils implements AutoCloseable {
                     doubleToShort(weirdness, 0.75),
             };
 
-            final var targetPoint = Climate.target((float) temperature, (float) humidity, (float) continentalness, (float) erosion, (float) depth, (float) weirdness);
-            final MultiNoiseBiomeSource noiseBiomeSource = (MultiNoiseBiomeSource) biomeSource;
-            final Holder<Biome> biome = noiseBiomeSource.getNoiseBiome(targetPoint);
+            // Biome sampling floors all coordinates to quart blocks. Only an
+            // exactly aligned raw point can share its values without resampling.
+            final Climate.Sampler biomeSampler = ((pos.getX() | pos.getY() | pos.getZ()) & 3) == 0
+                    ? SinglePointClimateSampler.memoize(sampler, singlePointContext,
+                            temperature, humidity, continentalness, erosion, depth, weirdness)
+                    : sampler;
+            final Holder<Biome> biome = biomeSource.getNoiseBiome(
+                    QuartPos.fromBlock(pos.getX()), QuartPos.fromBlock(pos.getY()), QuartPos.fromBlock(pos.getZ()), biomeSampler);
             return new BiomeResult(biome, noiseData);
         } else {
             return new BiomeResult(

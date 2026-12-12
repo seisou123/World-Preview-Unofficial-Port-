@@ -80,7 +80,7 @@
   "world_preview.settings.general.frametime": "显示帧时间",
   "world_preview.settings.general.frametime.tooltip": "显示预览渲染的帧时间",
   "world_preview.settings.general.minimap": "显示小地图",
-  "world_preview.settings.general.minimap.tooltip": "在预览角落显示一个小型概览地图，标示当前视野在整个采样区域中的位置",
+  "world_preview.settings.general.minimap.tooltip": "在预览角落显示一个小型概览地图，标示当前视野在整个采样区域中的位置；点击或拖拽小地图可直接跳转视野",
   "world_preview.settings.general.statistics": "显示生成统计",
   "world_preview.settings.general.statistics.tooltip": "实时显示采样进度、生物群系/结构数量、线程数和当前层覆盖率",
   "world_preview.settings.general.coordinates": "显示坐标",

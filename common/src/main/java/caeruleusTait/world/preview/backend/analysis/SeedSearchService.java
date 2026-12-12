@@ -320,6 +320,11 @@ public class SeedSearchService implements AutoCloseable {
                     // Sampled successfully but no hit, reset consecutive failure count
                     task.consecutiveFailures.set(0);
                 }
+            } catch (CancellationException e) {
+                // An incomplete structure scan is cancellation, never a miss
+                // or a sampling failure that consumes the failure budget.
+                cancelled.set(true);
+                return;
             } catch (Exception e) {
                 LOGGER.warn("Seed {} threw exception during sampling, skipping", candidateSeed, e);
                 if (task.consecutiveFailures.incrementAndGet() >= MAX_CONSECUTIVE_FAILURES) {
@@ -421,7 +426,7 @@ public class SeedSearchService implements AutoCloseable {
                     if (criterionScore == null) return null;
                     contributions[i] = criterionScore;
                 } else if (criterion instanceof SearchCriterion.Structure structure) {
-                    StructureEvaluation evaluation = evaluateStructure(structure, request, sampler);
+                    StructureEvaluation evaluation = evaluateStructure(structure, request, sampler, task.cancelled::get);
                     if (evaluation == null) return null;
                     contributions[i] = evaluation.score();
                     structurePos = evaluation.position();
@@ -597,12 +602,13 @@ public class SeedSearchService implements AutoCloseable {
      */
     @Nullable
     private static StructureEvaluation evaluateStructure(SearchCriterion.Structure criterion, SeedSearchRequest request,
-                                                         BiomeSampler sampler) throws Exception {
+                                                         BiomeSampler sampler, BooleanSupplier cancelled) throws Exception {
         if (!(sampler instanceof StructureProbe probe)) {
             LOGGER.warn("Structure criterion {} ignored: sampler does not support structure probing", criterion.structure());
             return null;
         }
-        BlockPos found = probe.nearestStructure(Set.of(criterion.structure()), request.center(), criterion.maxDistanceBlocks());
+        BlockPos found = probe.nearestStructure(Set.of(criterion.structure()), request.center(),
+                criterion.maxDistanceBlocks(), cancelled);
         if (found == null) {
             return null;
         }
@@ -867,6 +873,24 @@ public class SeedSearchService implements AutoCloseable {
          * @return the structure's locate position, or {@code null} when none is in range
          */
         @Nullable BlockPos nearestStructure(Set<ResourceLocation> structures, BlockPos anchor, int maxDistanceBlocks) throws Exception;
+
+        /**
+         * Cancellable overload. Implementations with a long-running scan should
+         * also poll within the scan. Cancellation throws rather than returning
+         * a partial result; legacy probes retain their existing entry point.
+         */
+        @Nullable
+        default BlockPos nearestStructure(Set<ResourceLocation> structures, BlockPos anchor, int maxDistanceBlocks,
+                                          BooleanSupplier cancelled) throws Exception {
+            if (cancelled.getAsBoolean() || Thread.currentThread().isInterrupted()) {
+                throw new CancellationException("structure probe cancelled");
+            }
+            BlockPos found = nearestStructure(structures, anchor, maxDistanceBlocks);
+            if (cancelled.getAsBoolean() || Thread.currentThread().isInterrupted()) {
+                throw new CancellationException("structure probe cancelled");
+            }
+            return found;
+        }
     }
 
     /**

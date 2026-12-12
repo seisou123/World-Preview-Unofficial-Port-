@@ -83,6 +83,55 @@ class PreviewDisplayRenderSkipTest {
         assertTrue(t.shouldRerender(false, true, 5, CENTER, true));
     }
 
+    @Test
+    void invisibleStorageWritesDoNotTriggerHeavyWork() {
+        PreviewRenderThrottle t = new PreviewRenderThrottle();
+        t.markTextureUploaded();
+        t.markRendered(CENTER, 5);
+        for (long counter = 6; counter < 100; counter++) {
+            assertFalse(t.shouldRerender(false, true, counter, CENTER, true, false, false));
+        }
+        assertTrue(t.initialDataReceived());
+    }
+
+    @Test
+    void visibleVersionChangesRemainPendingEvenWhenGlobalCounterIsUnchanged() {
+        PreviewRenderThrottle t = new PreviewRenderThrottle();
+        t.markTextureUploaded();
+        t.markRendered(CENTER, 5);
+        t.setWriteRenderCoalesceNanos(0);
+        assertTrue(t.shouldRerender(false, true, 5, CENTER, true, true, false));
+        t.markRendered(CENTER, 5);
+        assertTrue(t.shouldRerender(false, true, 5, CENTER, true, true, false));
+        assertFalse(t.shouldRerender(false, true, 5, CENTER, true, false, false));
+    }
+
+    @Test
+    void settingsAndFinalCountRefreshBypassWriteCoalescing() {
+        PreviewRenderThrottle t = new PreviewRenderThrottle();
+        t.markTextureUploaded();
+        t.markRendered(CENTER, 5);
+        t.setWriteRenderCoalesceNanos(Long.MAX_VALUE);
+        assertTrue(t.shouldRerender(false, true, 5, CENTER, true, false, true));
+        assertTrue(t.shouldRerender(false, true, 5, CENTER.offset(16, 0, 0), true, false, false));
+        assertTrue(t.shouldRerender(false, true, 5, CENTER, false, false, false));
+    }
+
+    @Test
+    void deferredVisibleChangeIsNotConsumedByUnrelatedWrites() {
+        PreviewRenderThrottle t = new PreviewRenderThrottle();
+        t.markTextureUploaded();
+        t.markRendered(CENTER, 5);
+        t.setWriteRenderCoalesceNanos(0);
+        assertTrue(t.shouldRerender(false, true, 5, CENTER, true, true, false));
+        t.markRendered(CENTER, 5);
+        t.setWriteRenderCoalesceNanos(Long.MAX_VALUE);
+        assertFalse(t.shouldRerender(false, true, 6, CENTER, true, true, false));
+        assertFalse(t.shouldRerender(false, true, 7, CENTER, true, true, false));
+        t.setWriteRenderCoalesceNanos(0);
+        assertTrue(t.shouldRerender(false, true, 7, CENTER, true, true, false));
+    }
+
     // === Tests for needsInitialQueue flag ===
 
     @Test

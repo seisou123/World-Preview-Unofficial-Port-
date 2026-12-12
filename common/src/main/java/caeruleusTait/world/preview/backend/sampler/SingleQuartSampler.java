@@ -25,7 +25,7 @@ public class SingleQuartSampler implements ChunkSampler {
 
         for (int x = 0; x < 16 / QuartPos.SIZE; x++) {
             for (int z = 0; z < 16 / QuartPos.SIZE; z++) {
-                result.results().add(new WorkResult.BlockResult(quartX + x, quartZ + z, raw));
+                result.add(quartX + x, quartZ + z, raw);
             }
         }
     }

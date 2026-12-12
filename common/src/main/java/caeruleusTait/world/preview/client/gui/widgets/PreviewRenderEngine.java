@@ -80,6 +80,7 @@ class PreviewRenderEngine {
     private float hillshadeAmbient = Float.NaN;
     private float hillshadeExaggeration = Float.NaN;
     private byte[] hillshadeBuffer;
+    private final NativeImagePixelSink pixelSink = new NativeImagePixelSink();
     // Cached contour state: rebuilt only when the config parameters change.
     // ContourRenderer is stateless (all fields final, render() side-effect-free
     // apart from blending into the caller's color buffer), so the instance can
@@ -93,8 +94,6 @@ class PreviewRenderEngine {
     private Short2LongMap visibleStructures;
     private NativeImage previewImg;
     private DynamicTexture previewTexture;
-    private NativeImage minimapImg;
-    private DynamicTexture minimapTexture;
     private long[] workingVisibleBiomes;
     private long[] workingVisibleStructures;
     private int[] colorMap;
@@ -132,17 +131,86 @@ class PreviewRenderEngine {
     // repainted only when its value version moved.  The cache is keyed by
     // section identity and dropped whenever the viewport, the render mode, the
     // textures or the color mapping changes.
-    private final java.util.IdentityHashMap<PreviewSection, Long> rasterVersions = new java.util.IdentityHashMap<>();
+    private final java.util.IdentityHashMap<PreviewSection, RasterVersion> rasterVersions = new java.util.IdentityHashMap<>();
+    private final DependencyVersions visibleDependencies = new DependencyVersions();
+    private final DependencyVersions pendingDependencies = new DependencyVersions();
     private RasterSignature lastRasterSignature = null;
+    private RasterSignature pendingRasterSignature = null;
+    private boolean[] structureVisibility = new boolean[0];
+    private boolean lastSampleStructures;
+    private boolean lastHideAllStructures;
     private boolean fullRasterDue = true;
     private boolean forceFullRaster = true;
     private boolean partialRasterUsed = false;
+    private boolean textureChanged;
+    private boolean rasterWorkDue;
+
+    private record RasterVersion(PreviewSection heightSection, long dataVersion, long heightVersion) {
+        boolean matches(RenderHelper helper) {
+            return heightSection == helper.heightSection()
+                    && dataVersion == helper.dataSection().writeVersion()
+                    && (heightSection == null || heightVersion == heightSection.writeVersion());
+        }
+    }
+
+    /** Versions taken before reading any pixels, counts or structure snapshots. */
+    static final class DependencyVersions {
+        private final java.util.IdentityHashMap<PreviewSection, Long> versions = new java.util.IdentityHashMap<>();
+
+        void capture(List<RenderHelper> helpers) {
+            versions.clear();
+            for (RenderHelper helper : helpers) {
+                capture(helper.dataSection());
+                capture(helper.heightSection());
+                capture(helper.structureSection());
+            }
+        }
+
+        private void capture(PreviewSection section) {
+            if (section != null && !versions.containsKey(section)) {
+                versions.put(section, section.writeVersion());
+            }
+        }
+
+        boolean changed(List<RenderHelper> helpers) {
+            for (RenderHelper helper : helpers) {
+                if (changed(helper.dataSection()) || changed(helper.heightSection())
+                        || changed(helper.structureSection())) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private boolean changed(PreviewSection section) {
+            if (section == null) return false;
+            Long version = versions.get(section);
+            return version == null || version.longValue() != section.writeVersion();
+        }
+
+        void copyFrom(DependencyVersions source) {
+            versions.clear();
+            versions.putAll(source.versions);
+        }
+
+        void clear() {
+            versions.clear();
+        }
+    }
 
     private record RasterSignature(
             int centerX, int centerY, int centerZ,
             int texWidth, int texHeight,
             int quartExpand, int quartStride,
-            RenderSettings.RenderMode mode
+            RenderSettings.RenderMode mode,
+            PreviewStorage storage, int yMin, int seaLevel, boolean waterSea,
+            short selectedBiomeId, boolean highlightCaves,
+            boolean noiseTerrainOverlay, boolean noiseIsolines, int noiseIsolineBands,
+            boolean sampleHeightmap,
+            boolean enableHillshade, float hillshadeAzimuth, float hillshadeAltitude,
+            float hillshadeAmbient, float hillshadeExaggeration,
+            boolean enableContours, int contourInterval, boolean contourMinorLines,
+            String colorMap, boolean perNoiseTypeGradients
     ) {}
 
     PreviewRenderEngine(PreviewDisplay host) {
@@ -155,8 +223,6 @@ class PreviewRenderEngine {
 
     // === Textures ===
 
-    NativeImage minimapImg() { return minimapImg; }
-    DynamicTexture minimapTexture() { return minimapTexture; }
     int[] colorMap() { return colorMap; }
     Short2LongMap visibleBiomes() { return visibleBiomes; }
     Short2LongMap visibleStructures() { return visibleStructures; }
@@ -174,10 +240,6 @@ class PreviewRenderEngine {
         // most GPU drivers — the root cause of the "black screen until drag" bug.
         previewImg.fillRect(0, 0, texWidth, texHeight, 0xFF000000);
         previewTexture.upload();
-        minimapImg = new NativeImage(NativeImage.Format.RGBA, 80, 80, true);
-        minimapTexture = new DynamicTexture(minimapImg);
-        minimapImg.fillRect(0, 0, 80, 80, 0xFF000000);
-        minimapTexture.upload();
     }
 
     /**
@@ -188,9 +250,89 @@ class PreviewRenderEngine {
      */
     void invalidateRasterCache() {
         rasterVersions.clear();
+        visibleDependencies.clear();
+        pendingDependencies.clear();
         lastRasterSignature = null;
+        pendingRasterSignature = null;
         forceFullRaster = true;
         partialRasterUsed = false;
+    }
+
+    private RasterSignature rasterSignature() {
+        final RenderSettings settings = host.renderSettings();
+        final WorldPreviewConfig config = host.config();
+        final BlockPos center = host.center();
+        return new RasterSignature(
+                center.getX(), center.getY(), center.getZ(),
+                host.getTexWidth(), host.getTexHeight(),
+                settings.quartExpand(), settings.quartStride(), settings.mode,
+                host.workManager().previewStorage(), host.dataProvider().yMin(),
+                host.workManager().seaLevel(), host.workManager().hasWaterSea(),
+                host.selectedBiomeId(), host.highlightCaves(),
+                config.noiseTerrainOverlay, config.noiseIsolines, config.noiseIsolineBands,
+                config.sampleHeightmap,
+                config.enableHillshade, config.hillshadeAzimuth, config.hillshadeAltitude,
+                config.hillshadeAmbient, config.hillshadeExaggeration,
+                config.enableContours, config.contourInterval, config.contourMinorLines,
+                config.colorMap, config.usePerNoiseTypeGradients
+        );
+    }
+
+    /** Compare in place: the unchanged per-frame probe allocates nothing. */
+    private boolean rasterSignatureMatches() {
+        final RasterSignature signature = lastRasterSignature;
+        if (signature == null) return false;
+        final RenderSettings settings = host.renderSettings();
+        final WorldPreviewConfig config = host.config();
+        final BlockPos center = host.center();
+        return signature.centerX == center.getX() && signature.centerY == center.getY()
+                && signature.centerZ == center.getZ()
+                && signature.texWidth == host.getTexWidth() && signature.texHeight == host.getTexHeight()
+                && signature.quartExpand == settings.quartExpand() && signature.quartStride == settings.quartStride()
+                && signature.mode == settings.mode && signature.storage == host.workManager().previewStorage()
+                && signature.yMin == host.dataProvider().yMin() && signature.seaLevel == host.workManager().seaLevel()
+                && signature.waterSea == host.workManager().hasWaterSea()
+                && signature.selectedBiomeId == host.selectedBiomeId() && signature.highlightCaves == host.highlightCaves()
+                && signature.noiseTerrainOverlay == config.noiseTerrainOverlay
+                && signature.noiseIsolines == config.noiseIsolines && signature.noiseIsolineBands == config.noiseIsolineBands
+                && signature.sampleHeightmap == config.sampleHeightmap
+                && signature.enableHillshade == config.enableHillshade
+                && Float.floatToIntBits(signature.hillshadeAzimuth) == Float.floatToIntBits(config.hillshadeAzimuth)
+                && Float.floatToIntBits(signature.hillshadeAltitude) == Float.floatToIntBits(config.hillshadeAltitude)
+                && Float.floatToIntBits(signature.hillshadeAmbient) == Float.floatToIntBits(config.hillshadeAmbient)
+                && Float.floatToIntBits(signature.hillshadeExaggeration) == Float.floatToIntBits(config.hillshadeExaggeration)
+                && signature.enableContours == config.enableContours && signature.contourInterval == config.contourInterval
+                && signature.contourMinorLines == config.contourMinorLines
+                && java.util.Objects.equals(signature.colorMap, config.colorMap)
+                && signature.perNoiseTypeGradients == config.usePerNoiseTypeGradients;
+    }
+
+    /** View/settings changes must bypass the visible-version fast path. */
+    boolean renderStateChanged() {
+        if (forceFullRaster || !rasterSignatureMatches()
+                || lastSampleStructures != host.config().sampleStructures
+                || lastHideAllStructures != host.renderSettings().hideAllStructures) {
+            return true;
+        }
+        final int count = structureRenderInfoMap == null ? 0 : structureRenderInfoMap.length;
+        if (structureVisibility.length != count) return true;
+        for (int i = 0; i < count; i++) {
+            if (structureVisibility[i] != structureRenderInfoMap[i].show()) return true;
+        }
+        return false;
+    }
+
+    boolean visibleDependenciesChanged(List<RenderHelper> helpers) {
+        return visibleDependencies.changed(helpers);
+    }
+
+    /** Capture before rasterization and overlay traversal, never after them. */
+    void captureRenderDependencies(List<RenderHelper> helpers) {
+        pendingDependencies.capture(helpers);
+    }
+
+    boolean textureChanged() {
+        return textureChanged;
     }
 
     /**
@@ -205,40 +347,51 @@ class PreviewRenderEngine {
      *
      * @return true when the pass must repaint everything
      */
-    boolean beginRaster() {
+    boolean beginRaster(List<RenderHelper> renderData) {
         final RenderSettings settings = host.renderSettings();
-        final BlockPos center = host.center();
-        final RasterSignature signature = new RasterSignature(
-                center.getX(), center.getY(), center.getZ(),
-                host.getTexWidth(), host.getTexHeight(),
-                settings.quartExpand(), settings.quartStride(), settings.mode
-        );
-        // Hillshade and contour post-processing read the whole height field,
-        // including cells of unchanged sections, so partial passes cannot
-        // produce a correct image for them.
+        pendingRasterSignature = rasterSignature();
+        final boolean pixelsChanged = rasterDependenciesChanged(renderData);
+        // A changed height field still requires a full post-process, but a
+        // structure-only update must not re-shade or upload the unchanged map.
         final boolean full = forceFullRaster
-                || lastRasterSignature == null
-                || !signature.equals(lastRasterSignature)
-                || (settings.mode == RenderSettings.RenderMode.HEIGHTMAP
+                || !pendingRasterSignature.equals(lastRasterSignature)
+                || (pixelsChanged && settings.mode == RenderSettings.RenderMode.HEIGHTMAP
                         && (host.config().enableHillshade || host.config().enableContours));
         fullRasterDue = full;
+        rasterWorkDue = full || pixelsChanged;
+        textureChanged = false;
         if (full) {
             rasterVersions.clear();
             beginFrameCounts();
+        } else {
+            // Structures are traversed in full even when the base raster is
+            // partial. Recount them independently so late structures publish
+            // counts without waiting for another biome value or the idle pass.
+            Arrays.fill(workingVisibleStructures, 0L);
+            biomeCountsDirty = true;
         }
         return full;
     }
 
-    /** Commits a heavy raster pass: records the viewport signature and clears the force flag. */
+    private boolean rasterDependenciesChanged(List<RenderHelper> renderData) {
+        for (RenderHelper helper : renderData) {
+            RasterVersion version = rasterVersions.get(helper.dataSection());
+            if (version == null || !version.matches(helper)) return true;
+        }
+        return false;
+    }
+
+    /** Commits only the state captured before raster/overlay reads. */
     void finishRaster() {
-        final RenderSettings settings = host.renderSettings();
-        final BlockPos center = host.center();
-        lastRasterSignature = new RasterSignature(
-                center.getX(), center.getY(), center.getZ(),
-                host.getTexWidth(), host.getTexHeight(),
-                settings.quartExpand(), settings.quartStride(), settings.mode
-        );
-        partialRasterUsed = !fullRasterDue;
+        lastRasterSignature = pendingRasterSignature;
+        visibleDependencies.copyFrom(pendingDependencies);
+        lastSampleStructures = host.config().sampleStructures;
+        lastHideAllStructures = host.renderSettings().hideAllStructures;
+        final int count = structureRenderInfoMap == null ? 0 : structureRenderInfoMap.length;
+        if (structureVisibility.length != count) structureVisibility = new boolean[count];
+        for (int i = 0; i < count; i++) structureVisibility[i] = structureRenderInfoMap[i].show();
+        partialRasterUsed |= !fullRasterDue && textureChanged;
+        if (fullRasterDue) partialRasterUsed = false;
         fullRasterDue = false;
         forceFullRaster = false;
     }
@@ -399,15 +552,6 @@ class PreviewRenderEngine {
             previewImg.close();
             previewImg = null;
         }
-        if (minimapTexture != null) {
-            WorldPreviewClient.unregisterTexture(minimapTexture);
-            minimapTexture.close();
-            minimapTexture = null;
-        }
-        if (minimapImg != null) {
-            minimapImg.close();
-            minimapImg = null;
-        }
     }
 
     void close() {
@@ -470,7 +614,7 @@ class PreviewRenderEngine {
 
     // === Coordinate mapping ===
 
-    private ViewportMapping currentMapping() {
+    ViewportMapping currentMapping() {
         BlockPos c = host.center();
         return new ViewportMapping(
                 c.getX(),
@@ -581,7 +725,8 @@ class PreviewRenderEngine {
     void beginFrameCounts() {
         Arrays.fill(workingVisibleBiomes, (short) 0);
         Arrays.fill(workingVisibleStructures, (short) 0);
-        biomeCountsDirty = false;
+        // Empty/new viewports must also clear previously published counts.
+        biomeCountsDirty = true;
     }
 
     void updateTexture(List<RenderHelper> renderData) {
@@ -595,6 +740,12 @@ class PreviewRenderEngine {
         final int quartStride = renderSettings.quartStride();
 
         if (renderData.isEmpty()) {
+            return;
+        }
+        // No sampled pixel dependency moved: overlays/counts may still need a
+        // pass, but allocating/resetting the height field or uploading would
+        // repeat the previous image (including all shading work).
+        if (!rasterWorkDue) {
             return;
         }
 
@@ -660,9 +811,8 @@ class PreviewRenderEngine {
         final boolean fullRaster = fullRasterDue;
         for (RenderHelper r : renderData) {
             final PreviewSection dataSection = r.dataSection();
-            final Long paintedVersion = rasterVersions.get(dataSection);
-            if (!fullRaster && paintedVersion != null
-                    && paintedVersion.longValue() == dataSection.writeVersion()) {
+            final RasterVersion paintedVersion = rasterVersions.get(dataSection);
+            if (!fullRaster && paintedVersion != null && paintedVersion.matches(r)) {
                 // No value changed in this section since it was painted:
                 // keep its pixels (the viewport mapping is stable, otherwise
                 // beginRaster() forced a full pass).
@@ -675,6 +825,8 @@ class PreviewRenderEngine {
             // read of the version also publishes every store that preceded
             // the bump, so the pixels painted here are self-consistent.)
             final long versionAtPaintStart = dataSection.writeVersion();
+            final long heightVersionAtPaintStart = r.heightSection() == null ? 0 : r.heightSection().writeVersion();
+            textureChanged = true;
 
             for (int x = r.accessData().minX(); x < r.accessData().maxX(); x += quartStride) {
                 int texZ = r.sectionStartTexZ();
@@ -689,6 +841,7 @@ class PreviewRenderEngine {
                     // Read the biome data
                     short rawData = r.dataSection().get(x, z);
                     int color = 0xFF000000;
+                    boolean deferredPaint = false;
                     switch (renderSettings.mode) {
                         case BIOMES -> {
                             if (rawData >= 0 && rawData < colorMap.length) {
@@ -717,6 +870,8 @@ class PreviewRenderEngine {
                                         int hfHeight = Math.max(0, idx);
                                         heightFieldBuffer[hfIdx] = (short) hfHeight;
                                         heightFieldColors[hfIdx] = color;
+                                        deferredPaint = canDeferBasePaint(color, texX, texZ, hfExpand,
+                                                heightFieldWidth, heightFieldHeight);
                                     }
                                 }
                             }
@@ -775,8 +930,15 @@ class PreviewRenderEngine {
                     int w = Math.min(texWidth - texX, quartExpand);
                     int h = Math.min(texHeight - texZ, quartExpand);
 
-                    // Extend current batch if same color and same pixel size
-                    if (batchActive && color == batchColor && w == quartExpand && h == quartExpand) {
+                    // The final field pass overwrites these alpha-bearing cells.
+                    // End the current base run so it cannot cross a deferred cell.
+                    if (deferredPaint) {
+                        if (batchActive && batchEndZ > batchStartZ) {
+                            int batchH = Math.min(texHeight - batchStartZ, batchEndZ - batchStartZ);
+                            previewImg.fillRect(texX, batchStartZ, quartExpand, batchH, ColorMap.argbToAbgr(batchColor));
+                        }
+                        batchActive = false;
+                    } else if (batchActive && color == batchColor && w == quartExpand && h == quartExpand) {
                         batchEndZ += quartExpand;
                     } else {
                         // Flush previous batch
@@ -804,12 +966,26 @@ class PreviewRenderEngine {
             // Mark the section as painted at the version read before the
             // pass.  A worker that wrote during the pass bumps it again and
             // the next pass repaints this section.
-            rasterVersions.put(dataSection, versionAtPaintStart);
+            rasterVersions.put(dataSection, new RasterVersion(r.heightSection(),
+                    versionAtPaintStart, heightVersionAtPaintStart));
         }
         if (heightFieldBuffer != null && heightFieldWidth > 0 && heightFieldHeight > 0) {
             applyHeightmapPostProcessing(quartExpand, texWidth, texHeight);
         }
 
+    }
+
+    /**
+     * Initial pixels may be omitted only when the final field pass covers the
+     * exact cell. A nonzero alpha guarantees shading cannot turn its colour
+     * into the zero value skipped by that pass. Zero-alpha colours therefore
+     * keep the original base write, as do small fields and texture-edge strips.
+     */
+    static boolean canDeferBasePaint(int color, int texX, int texY, int expand,
+                                     int fieldWidth, int fieldHeight) {
+        return expand > 0 && (color & 0xFF000000) != 0 && fieldWidth >= 2 && fieldHeight >= 2
+                && texX >= 0 && texY >= 0 && texX % expand == 0 && texY % expand == 0
+                && texX / expand < fieldWidth && texY / expand < fieldHeight;
     }
 
     /**
@@ -955,41 +1131,8 @@ class PreviewRenderEngine {
             contourRenderer.render(heightFieldBuffer, heightFieldColors, fw, fh);
         }
 
-        // (C3) Write the post-processed colors back to the texture via
-        // horizontal run merging: consecutive full-width cells of the same
-        // non-zero color in a row collapse into a single fillRect (pixel-for-
-        // pixel identical output, far fewer JNI calls than one call per
-        // quart sample).  Transparent cells are still skipped, and a trailing
-        // partial-width column (texture size not a multiple of quartExpand)
-        // is drawn separately exactly as before.
-        final int fullFw = Math.min(fw, texWidth / quartExpand);
-        for (int fy = 0; fy < fh; fy++) {
-            final int py = fy * quartExpand;
-            final int h = Math.min(quartExpand, texHeight - py);
-            if (h <= 0) continue;
-            final int rowBase = fy * fw;
-            int runStart = -1;
-            int runColor = 0;
-            for (int fx = 0; fx <= fullFw; fx++) {
-                final int color = fx < fullFw ? heightFieldColors[rowBase + fx] : 0;
-                if (fx == fullFw || color == 0x00000000 || color != runColor) {
-                    if (runStart >= 0 && fx > runStart) {
-                        previewImg.fillRect(runStart * quartExpand, py,
-                                (fx - runStart) * quartExpand, h, ColorMap.argbToAbgr(runColor));
-                    }
-                    runStart = (fx < fullFw && color != 0x00000000) ? fx : -1;
-                    runColor = color;
-                }
-            }
-            if (fullFw < fw) {
-                final int color = heightFieldColors[rowBase + fullFw];
-                if (color != 0x00000000) {
-                    final int px = fullFw * quartExpand;
-                    final int w = Math.min(quartExpand, texWidth - px);
-                    if (w > 0) previewImg.fillRect(px, py, w, h, ColorMap.argbToAbgr(color));
-                }
-            }
-        }
+        // Keep the legacy ABGR API at the sink; the field remains ARGB.
+        pixelSink.write(previewImg, heightFieldColors, fw, fh, quartExpand);
     }
 
     // === Overlays ===
@@ -1053,10 +1196,9 @@ class PreviewRenderEngine {
                     continue;
                 }
 
-                // Count only on full passes: partial raster passes keep the
-                // previous aggregates (repainting a section would double-count
-                // it), and skip frames must not accumulate at all.
-                if (fullRasterDue && id >= 0 && id < workingVisibleStructures.length) {
+                // Every heavy pass clears and recounts structures independently
+                // of the base map; cached frames never accumulate counts.
+                if (updateHoverGrid && id >= 0 && id < workingVisibleStructures.length) {
                     workingVisibleStructures[id] += 1;
                 }
 

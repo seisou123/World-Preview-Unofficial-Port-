@@ -132,7 +132,7 @@ public class PreviewDisplay extends AbstractWidget implements AutoCloseable, cae
     /** Updates the block-per-pixel scale and re-wires the minimap after a zoom change. */
     void applyZoomToVisualizer() {
         scaleBlockPos = renderSettings.toScaleSpec().blockScale();
-        dataVisualizer.updateRenderContext(engine.minimapImg(), engine.minimapTexture(), engine.colorMap(), texWidth, texHeight, scaleBlockPos);
+        dataVisualizer.updateRenderContext(engine.colorMap(), texWidth, texHeight, scaleBlockPos);
     }
 
     void resetQueuedRange() {
@@ -364,6 +364,7 @@ public class PreviewDisplay extends AbstractWidget implements AutoCloseable, cae
     private long cachedHeavyRuns = -1;
 
     private List<PreviewRenderEngine.RenderHelper> cachedRenderData = null;
+    private long lastHoverWriteCounter = -1;
 
     private final PreviewRenderEngine engine = new PreviewRenderEngine(this);
 
@@ -381,7 +382,7 @@ public class PreviewDisplay extends AbstractWidget implements AutoCloseable, cae
     public void resizeImage() {
         engine.createDisplayTextures(texWidth, texHeight);
         scaleBlockPos = renderSettings.toScaleSpec().blockScale();
-        dataVisualizer.updateRenderContext(engine.minimapImg(), engine.minimapTexture(), engine.colorMap(), texWidth, texHeight, scaleBlockPos);
+        dataVisualizer.updateRenderContext(engine.colorMap(), texWidth, texHeight, scaleBlockPos);
         hoverInspector.resizeGrid(texWidth, texHeight);
         // A new texture was created and uploaded with black, but the actual
         // biome data has not been rendered into it yet.  Mark it so the next
@@ -451,11 +452,53 @@ resizeImage();
         throttle.invalidateAll();
 
         engine.reloadData();
-        dataVisualizer.updateRenderContext(engine.minimapImg(), engine.minimapTexture(), engine.colorMap(), texWidth, texHeight, scaleBlockPos);
+        dataVisualizer.updateRenderContext(engine.colorMap(), texWidth, texHeight, scaleBlockPos);
     }
 
     public void close() {
         engine.close();
+        dataVisualizer.close();
+    }
+
+    /** Current mouse position in GUI coordinates (used by overlays that react to hover). */
+    private double currentMouseX() {
+        return (minecraft.mouseHandler.xpos() * minecraft.getWindow().getGuiScaledWidth())
+                / minecraft.getWindow().getScreenWidth();
+    }
+
+    private double currentMouseY() {
+        return (minecraft.mouseHandler.ypos() * minecraft.getWindow().getGuiScaledHeight())
+                / minecraft.getWindow().getScreenHeight();
+    }
+
+    /** True when the point lands on the minimap card painted last frame. */
+    boolean minimapHit(double mouseX, double mouseY) {
+        return config.showMinimap && dataVisualizer.minimapHit(mouseX, mouseY);
+    }
+
+    /**
+     * Moves the viewport to the place a minimap click points at.
+     *
+     * <p>The target is quantised to the minimap pixel (the overview spans
+     * thousands of blocks, so one pixel is many blocks): a drag therefore
+     * issues at most one centre change per overview pixel instead of one per
+     * mouse event.  Sampling itself re-queues through the normal per-frame
+     * path, which already collapses rapid updates.
+     */
+    void minimapNavigate(double mouseX, double mouseY) {
+        final BlockPos target = dataVisualizer.minimapBlockAt(mouseX, mouseY);
+        if (target == null) {
+            return;
+        }
+        final BlockPos current = renderSettings.center();
+        if (target.getX() == current.getX() && target.getZ() == current.getZ()) {
+            return;
+        }
+        renderSettings.setCenter(new BlockPos(target.getX(), current.getY(), target.getZ()));
+        // Only the queue guard is dropped: the centre change alone already
+        // makes the next frame a heavy render, so forcing a cache drop here
+        // would re-rasterise on every mouse event of a minimap drag.
+        resetQueuedRange();
     }
 
     public BlockPos center() {
@@ -557,12 +600,29 @@ resizeImage();
                 final BlockPos currentCenter = center();
                 final PreviewStorage storage = workManager.previewStorage();
                 final long currentWriteCounter = storage != null ? storage.writeCounter() : 0;
+                // Hover reads biome, height and noise channels even when they
+                // do not affect this mode's pixels. Refresh a stationary mouse
+                // on any storage publication without forcing raster/upload.
+                if (currentWriteCounter != lastHoverWriteCounter) {
+                    hoverInspector.invalidateQueryCache();
+                    lastHoverWriteCounter = currentWriteCounter;
+                }
+                // Partial biome counts must catch up when sampling settles,
+                // even if the final publication happened during the last pass.
+                if (engine.partialRasterUsed() && !isDragging() && workManager.isIdle()) {
+                    engine.requestFullRaster();
+                }
+                final boolean renderStateChanged = engine.renderStateChanged();
+                final boolean visibleDependenciesChanged = cachedRenderData != null
+                        && engine.visibleDependenciesChanged(cachedRenderData);
                 final boolean needRerender = throttle.shouldRerender(
                         dragThrottleSkipHeavy,
                         storage != null,
                         currentWriteCounter,
                         currentCenter,
-                        cachedRenderData != null);
+                        cachedRenderData != null,
+                        visibleDependenciesChanged,
+                        renderStateChanged);
 
                 if (!needRerender) {
                     // (R8) A live frame ran: the next loading/failure screen
@@ -587,21 +647,27 @@ resizeImage();
                     blackStateUploaded = false;
 
                     final long heavyStartNanos = throttle.beginHeavyRender();
-                    // Decides full vs incremental repaint and resets the
-                    // visible-count aggregates only for full passes.
-                    engine.beginRaster();
+                    // Stable viewports reuse section references. Snapshot all
+                    // dependencies before any raster/count/structure reads so
+                    // a concurrent worker publication stays pending next frame.
+                    final List<PreviewRenderEngine.RenderHelper> renderData = cachedRenderData == null || renderStateChanged
+                            ? engine.generateRenderData() : cachedRenderData;
+                    engine.captureRenderDependencies(renderData);
+                    engine.beginRaster(renderData);
                     hoverInspector.clearGridEntries();
                     // Structure hover grid was rebuilt; force tooltip re-query.
                     // (C4) The grid feeds the tooltip content itself, so drop
                     // both hover cache levels (query cache + resolved tooltip).
                     hoverInspector.invalidateAll();
-                    final List<PreviewRenderEngine.RenderHelper> renderData = engine.generateRenderData();
                     cachedRenderData = renderData;
                     engine.updateTexture(renderData);
 
-                    // Upload the modified NativeImage data to the GPU texture.
-                    engine.uploadMainTexture();
-                    throttle.markTextureUploaded();
+                    // A structure-only pass changes overlays and counts, not
+                    // the NativeImage. Do not upload the identical base map.
+                    if (engine.textureChanged()) {
+                        engine.uploadMainTexture();
+                        throttle.markTextureUploaded();
+                    }
                     // Only commit the render as done once the heavy path has
                     // actually produced and uploaded the texture; committing
                     // before generation would let a failed pass be recorded as
@@ -649,7 +715,11 @@ resizeImage();
                         .getScreenWidth();
                 double mouseZ = (minecraft.mouseHandler.ypos() * minecraft.getWindow().getGuiScaledHeight()) / minecraft.getWindow()
                         .getScreenHeight();
-                hoverInspector.updateTooltip(guiGraphics, mouseX, mouseZ);
+                // The minimap is a control, not map content: hovering it must
+                // not pop the biome/structure tooltip of the map underneath.
+                if (!dataVisualizer.minimapHit(mouseX, mouseZ)) {
+                    hoverInspector.updateTooltip(guiGraphics, mouseX, mouseZ);
+                }
             }
         }
 
@@ -818,7 +888,8 @@ resizeImage();
         // === Minimap ===
         // Shows the full sampled area with a white box indicating the current viewport.
         if (config.showMinimap) {
-            dataVisualizer.renderMinimap(guiGraphics, xMin, yMin, xMax, yMax, centerPos);
+            dataVisualizer.renderMinimap(guiGraphics, xMin, yMin, xMax, yMax, centerPos,
+                    currentMouseX(), currentMouseY());
         }
 
         // === Generation statistics ===

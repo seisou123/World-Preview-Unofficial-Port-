@@ -3,7 +3,14 @@ package caeruleusTait.world.preview.backend.export;
 import caeruleusTait.world.preview.backend.terrain.ContourRenderer;
 import org.junit.jupiter.api.Test;
 
+import java.util.Arrays;
+import java.util.Random;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -22,6 +29,47 @@ class TerrainExportStrideContourTest {
     private static final int GRID = SIZE / STRIDE;
     private static final int BASE = 0xFF20908C;
     private static final int INTERVAL = 20;
+
+    /** Independent allocation-heavy reference for 8-connected component filtering. */
+    private static void referenceKeepLargeComponents(int[] contoured, int[] target, int width, int height,
+                                                     int maxPixels) {
+        int size = width * height;
+        boolean[] drawn = new boolean[size];
+        for (int i = 0; i < size; i++) drawn[i] = contoured[i] != target[i];
+        boolean[] seen = new boolean[size];
+        int[] queue = new int[size];
+        int[] members = new int[size];
+        for (int start = 0; start < size; start++) {
+            if (seen[start] || !drawn[start]) continue;
+            seen[start] = true;
+            int head = 0;
+            int tail = 0;
+            int count = 0;
+            queue[tail++] = start;
+            while (head < tail) {
+                int idx = queue[head++];
+                members[count++] = idx;
+                int x = idx % width;
+                int y = idx / width;
+                for (int dy = -1; dy <= 1; dy++) {
+                    int ny = y + dy;
+                    if (ny < 0 || ny >= height) continue;
+                    for (int dx = -1; dx <= 1; dx++) {
+                        int nx = x + dx;
+                        if (nx < 0 || nx >= width) continue;
+                        int next = ny * width + nx;
+                        if (!seen[next] && drawn[next]) {
+                            seen[next] = true;
+                            queue[tail++] = next;
+                        }
+                    }
+                }
+            }
+            if (count > maxPixels) {
+                for (int i = 0; i < count; i++) target[members[i]] = contoured[members[i]];
+            }
+        }
+    }
 
     /** Bilinear + round, the same arithmetic {@code interpolateCoarse} uses. */
     private static short[] interpolate(int[] coarse) {
@@ -128,6 +176,103 @@ class TerrainExportStrideContourTest {
             }
         }
         assertEquals(0, kept, "nothing is copied back when all components are small");
+    }
+
+    @Test
+    void componentFilterKeepsDiagonalConnectionsAcrossMaskWords() {
+        int width = 65;
+        int[] target = new int[width * width];
+        Arrays.fill(target, BASE);
+        int[] contoured = target.clone();
+        for (int i = 0; i < width; i++) contoured[i * width + i] = 0xFF8B4513;
+        int[] unchanged = contoured.clone();
+        TerrainMapExporter.copyLargeContourComponents(contoured, target, width, width, 64, () -> false);
+        assertArrayEquals(contoured, target, "65 diagonally connected pixels survive as one component");
+        assertArrayEquals(unchanged, contoured, "the source overlay stays read-only");
+    }
+
+    @Test
+    void componentFilterKeepsAComponentOnlyWhenStrictlyLarger() {
+        int width = 65;
+        int[] target = new int[width * 3];
+        Arrays.fill(target, BASE);
+        int[] contoured = target.clone();
+        Arrays.fill(contoured, 0, 64, 0xFF8B4513);
+        Arrays.fill(contoured, width * 2, width * 3, 0xFF8B4513);
+        TerrainMapExporter.copyLargeContourComponents(contoured, target, width, 3, 64, () -> false);
+        for (int x = 0; x < width; x++) {
+            assertEquals(BASE, target[x], "exactly 64 pixels are dropped");
+            assertEquals(BASE, target[width + x], "separating row stays unchanged");
+            assertEquals(0xFF8B4513, target[width * 2 + x], "65 pixels survive threshold 64");
+        }
+    }
+
+    @Test
+    void componentFilterMatchesIndependentReferenceOnRandomFields() {
+        Random random = new Random(0x6EED);
+        int[] thresholds = {0, 1, 63, 64, 65, 4096};
+        for (int sample = 0; sample < 120; sample++) {
+            int width = 1 + random.nextInt(47);
+            int height = 1 + random.nextInt(43);
+            int[] base = new int[width * height];
+            int[] contoured = new int[base.length];
+            for (int i = 0; i < base.length; i++) {
+                base[i] = random.nextInt();
+                contoured[i] = random.nextInt(4) == 0 ? random.nextInt() : base[i];
+            }
+            int threshold = thresholds[sample % thresholds.length];
+            int[] expected = base.clone();
+            int[] actual = base.clone();
+            referenceKeepLargeComponents(contoured, expected, width, height, threshold);
+            TerrainMapExporter.copyLargeContourComponents(contoured, actual, width, height, threshold, () -> false);
+            assertArrayEquals(expected, actual, "random sample=" + sample);
+        }
+    }
+
+    @Test
+    void componentFilterTreatsEveryIntColorAsDataAndGrowsTheFrontier() {
+        int width = 257;
+        int height = 257;
+        int[] base = new int[width * height];
+        int[] contoured = new int[base.length];
+        int[] specialColors = {0, Integer.MIN_VALUE, Integer.MAX_VALUE, -1, 0x00FFFFFF, 0xFF000000};
+        for (int i = 0; i < base.length; i++) {
+            base[i] = specialColors[i % specialColors.length];
+            contoured[i] = specialColors[(i + 1) % specialColors.length];
+        }
+        int[] source = contoured.clone();
+        TerrainMapExporter.copyLargeContourComponents(contoured, base, width, height, 64, () -> false);
+        assertArrayEquals(source, base, "streaming a large component must keep every color without sentinel values");
+        assertArrayEquals(source, contoured, "growing the frontier must not modify the source");
+    }
+
+    @Test
+    void componentFilterDoesNotConnectAcrossRowEdges() {
+        int width = 65;
+        int[] target = new int[width * 2];
+        Arrays.fill(target, BASE);
+        int[] contoured = target.clone();
+        contoured[width - 1] = 0xFF8B4513;
+        contoured[width] = 0xFF8B4513;
+        TerrainMapExporter.copyLargeContourComponents(contoured, target, width, 2, 1, () -> false);
+        int[] expected = new int[target.length];
+        Arrays.fill(expected, BASE);
+        assertArrayEquals(expected, target, "end and start of different rows are not neighbours");
+    }
+
+    @Test
+    void componentFilterCancellationIsObservedInsideLargeComponent() {
+        int width = 512;
+        int height = 512;
+        int[] target = new int[width * height];
+        int[] contoured = target.clone();
+        Arrays.fill(contoured, 0xFF8B4513);
+        AtomicInteger checks = new AtomicInteger();
+        assertThrows(CancellationException.class, () ->
+                TerrainMapExporter.copyLargeContourComponents(contoured, target, width, height, 64,
+                        () -> checks.incrementAndGet() > 7));
+        assertEquals(0xFF8B4513, target[0], "cancellation occurs after traversal started copying");
+        assertEquals(0, target[target.length - 1], "the large component stops before completion");
     }
 
     @Test

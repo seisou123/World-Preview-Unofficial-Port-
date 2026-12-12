@@ -28,6 +28,9 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
+import java.util.function.BiPredicate;
+import java.util.function.BooleanSupplier;
 
 /**
  * Lightweight per-seed sampler backing the seed search service.
@@ -162,6 +165,14 @@ public final class LightweightSeedSampler implements SeedSearchService.BiomeSamp
     @Override
     @Nullable
     public BlockPos nearestStructure(Set<ResourceLocation> structures, BlockPos anchor, int maxDistanceBlocks) {
+        return nearestStructure(structures, anchor, maxDistanceBlocks, () -> false);
+    }
+
+    @Override
+    @Nullable
+    public BlockPos nearestStructure(Set<ResourceLocation> structures, BlockPos anchor, int maxDistanceBlocks,
+                                     BooleanSupplier cancelled) {
+        checkCancelled(cancelled);
         if (templateManager == null) {
             return null;
         }
@@ -180,14 +191,25 @@ public final class LightweightSeedSampler implements SeedSearchService.BiomeSamp
                 }
             }
         }
+        checkCancelled(cancelled);
         if (byPlacement.isEmpty()) {
             return null;
         }
 
-        // Outward rings of placement-grid cells around the anchor chunk. A
-        // ring-k cell sits roughly spacing*k*16 blocks away, so enough rings
-        // cover maxDistanceBlocks; border-only iteration matches vanilla and
-        // avoids re-testing inner cells.
+        return scanPlacements(byPlacement, seed, anchor, maxDistanceBlocks, cancelled,
+                (holder, chunkPos) -> isValidAt(holder.value(), chunkPos));
+    }
+
+    /**
+     * Placement-only traversal, shared with headless correctness/performance
+     * fixtures. Keeps ring, placement, n/o and holder order unchanged: this
+     * probe returns the first in-range valid candidate in that order.
+     */
+    @Nullable
+    static <T> BlockPos scanPlacements(Map<RandomSpreadStructurePlacement, Set<T>> byPlacement,
+                                      long seed, BlockPos anchor, int maxDistanceBlocks,
+                                      BooleanSupplier cancelled, BiPredicate<T, ChunkPos> validAt) {
+        checkCancelled(cancelled);
         int maxRings = 0;
         for (RandomSpreadStructurePlacement placement : byPlacement.keySet()) {
             int spacing = Math.max(1, placement.spacing());
@@ -200,26 +222,34 @@ public final class LightweightSeedSampler implements SeedSearchService.BiomeSamp
         long maxDistanceSq = (long) maxDistanceBlocks * maxDistanceBlocks;
 
         for (int ring = 0; ring <= maxRings; ring++) {
-            for (Map.Entry<RandomSpreadStructurePlacement, Set<Holder<Structure>>> entry : byPlacement.entrySet()) {
+            for (Map.Entry<RandomSpreadStructurePlacement, Set<T>> entry : byPlacement.entrySet()) {
                 RandomSpreadStructurePlacement placement = entry.getKey();
                 int spacing = Math.max(1, placement.spacing());
                 for (int n = -ring; n <= ring; n++) {
-                    boolean borderN = n == -ring || n == ring;
-                    for (int o = -ring; o <= ring; o++) {
-                        boolean borderO = o == -ring || o == ring;
-                        if (!borderN && !borderO) {
-                            continue;
-                        }
+                    // The first/last n rows visit every o. Interior rows visit
+                    // only their two endpoints, in the same order as the old
+                    // square loop with its border filter. ring=0 visits once.
+                    int oStep = n == -ring || n == ring ? 1 : ring * 2;
+                    for (int o = -ring; o <= ring; o += oStep) {
+                        checkCancelled(cancelled);
                         ChunkPos chunkPos = placement.getPotentialStructureChunk(
                                 seed, anchorChunkX + spacing * n, anchorChunkZ + spacing * o);
-                        for (Holder<Structure> holder : entry.getValue()) {
-                            if (!isValidAt(holder.value(), chunkPos)) {
-                                continue;
-                            }
-                            BlockPos locatePos = placement.getLocatePos(chunkPos);
-                            long dx = (long) locatePos.getX() - anchor.getX();
-                            long dz = (long) locatePos.getZ() - anchor.getZ();
-                            if (dx * dx + dz * dz <= maxDistanceSq) {
+                        // Locate position depends only on the placement and
+                        // chunk. No structure in this cell can return a hit
+                        // outside the radius, so skip worldgen validation.
+                        BlockPos locatePos = placement.getLocatePos(chunkPos);
+                        long dx = (long) locatePos.getX() - anchor.getX();
+                        long dz = (long) locatePos.getZ() - anchor.getZ();
+                        if (dx * dx + dz * dz > maxDistanceSq) {
+                            continue;
+                        }
+                        for (T holder : entry.getValue()) {
+                            checkCancelled(cancelled);
+                            boolean valid = validAt.test(holder, chunkPos);
+                            // A cancellation during validation must not be
+                            // published as either a hit or a definite miss.
+                            checkCancelled(cancelled);
+                            if (valid) {
                                 return locatePos;
                             }
                         }
@@ -227,7 +257,14 @@ public final class LightweightSeedSampler implements SeedSearchService.BiomeSamp
                 }
             }
         }
+        checkCancelled(cancelled);
         return null;
+    }
+
+    private static void checkCancelled(BooleanSupplier cancelled) {
+        if (cancelled.getAsBoolean() || Thread.currentThread().isInterrupted()) {
+            throw new CancellationException("structure probe cancelled");
+        }
     }
 
     @Override

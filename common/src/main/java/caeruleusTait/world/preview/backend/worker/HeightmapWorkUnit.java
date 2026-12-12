@@ -18,7 +18,6 @@ import net.minecraft.world.level.levelgen.NoiseChunk;
 import net.minecraft.world.level.levelgen.NoiseGeneratorSettings;
 import net.minecraft.world.level.levelgen.NoiseSettings;
 
-import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Predicate;
 
@@ -42,7 +41,7 @@ public class HeightmapWorkUnit extends WorkUnit {
 
     @Override
     protected List<WorkResult> doWork() {
-        final WorkResult res = new WorkResult(this, QuartPos.fromBlock(0), primarySection, new ArrayList<>(numChunks * numChunks * 4 * 4), List.of());
+        final WorkResult res = new WorkResult(this, QuartPos.fromBlock(0), primarySection, new BlockResultBuffer(numChunks * numChunks * 4 * 4), List.of());
         final NoiseGeneratorSettings noiseGeneratorSettings = sampleUtils.noiseGeneratorSettings();
         final WorldPreviewConfig config = workManager.config();
 
@@ -105,7 +104,7 @@ public class HeightmapWorkUnit extends WorkUnit {
         try {
             // Iterate over cell X Z Y
             for(int cellX = 0; cellX < cellCountXZ && !isCanceled(); cellX += cellStrideXZ) {
-                noiseChunk.advanceCellX(cellX);
+                advanceCellX(noiseChunk, cellX, cellStrideXZ);
 
                 for(int cellZ = 0; cellZ < cellCountXZ && !isCanceled(); cellZ += cellStrideXZ) {
 
@@ -182,6 +181,16 @@ public class HeightmapWorkUnit extends WorkUnit {
         }
 
         return List.of(res);
+    }
+
+    static void advanceCellX(NoiseChunk noiseChunk, int cellX, int cellStrideXZ) {
+        if (cellX > 0 && cellStrideXZ > 1) {
+            // advanceCellX fills only the right slice. After skipping cells,
+            // replace the previous right slice with this cell's left boundary.
+            noiseChunk.advanceCellX(cellX - 1);
+            noiseChunk.swapSlices();
+        }
+        noiseChunk.advanceCellX(cellX);
     }
 
     /**

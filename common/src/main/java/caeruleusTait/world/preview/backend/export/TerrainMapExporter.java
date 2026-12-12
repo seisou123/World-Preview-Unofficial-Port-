@@ -586,7 +586,7 @@ public final class TerrainMapExporter {
                 collected++;
             }
             checkCancelled(cancelled);
-            if (heights != null) {
+            if (spec.exportContours() && heights != null) {
                 if (spec.heightSampleStride() > 1) {
                     // Interpolated heights: render onto a copy and keep only
                     // contour components that connect into larger structures.
@@ -690,56 +690,82 @@ public final class TerrainMapExporter {
      * {@code target} holds the pre-contour colors, so a pixel differs between
      * the two exactly where the overlay drew. Small isolated components --
      * the interpolation rings and crosses of the stride modes -- are dropped;
-     * anything tied into the larger contour network is kept. Cancellation is
-     * checked per row of the component scan.
+     * anything tied into the larger contour network is kept. The changed mask
+     * is captured before any writes; streaming a large component back cannot
+     * hide its unvisited neighbours. Cancellation also covers a single large
+     * component, rather than only the scan between components.
      */
     static void copyLargeContourComponents(int[] contoured, int[] target, int width, int height,
                                            int maxPixels, BooleanSupplier cancelled) {
         final int size = width * height;
-        boolean[] drawn = new boolean[size];
+        checkCancelled(cancelled);
+        long[] drawn = new long[(int) ((size + 63L) >>> 6)];
         for (int i = 0; i < size; i++) {
-            drawn[i] = contoured[i] != target[i];
+            if ((i & 0xFFFF) == 0) checkCancelled(cancelled);
+            if (contoured[i] != target[i]) drawn[i >>> 6] |= 1L << i;
         }
-        boolean[] seen = new boolean[size];
-        java.util.ArrayDeque<Integer> queue = new java.util.ArrayDeque<>();
-        java.util.ArrayList<Integer> members = new java.util.ArrayList<>();
-        for (int start = 0; start < size; start++) {
-            if (seen[start] || !drawn[start]) {
-                continue;
-            }
-            queue.add(start);
-            seen[start] = true;
-            members.clear();
-            while (!queue.isEmpty()) {
-                int idx = queue.poll();
-                members.add(idx);
-                int x = idx % width;
-                int y = idx / width;
-                for (int dy = -1; dy <= 1; dy++) {
-                    int ny = y + dy;
-                    if (ny < 0 || ny >= height) {
-                        continue;
+        long[] seen = new long[drawn.length];
+        // Only the frontier needs a queue. Keep the first maxPixels members
+        // until the component crosses the strict threshold, then stream writes.
+        int[] queue = new int[256];
+        int[] small = new int[Math.min(size, Math.max(0, maxPixels))];
+        int processed = 0;
+        for (int word = 0; word < drawn.length; word++) {
+            if ((word & 0x3FF) == 0) checkCancelled(cancelled);
+            long pending = drawn[word] & ~seen[word];
+            while (pending != 0) {
+                int start = (word << 6) + Long.numberOfTrailingZeros(pending);
+                seen[word] |= 1L << start;
+                int head = 0;
+                int tail = 1;
+                int queued = 1;
+                int count = 0;
+                boolean large = maxPixels < 0;
+                queue[0] = start;
+                while (queued > 0) {
+                    int idx = queue[head];
+                    head = (head + 1) & (queue.length - 1);
+                    queued--;
+                    if ((processed++ & 0xFFFF) == 0) checkCancelled(cancelled);
+                    if (large) {
+                        target[idx] = contoured[idx];
+                    } else if (count < maxPixels) {
+                        small[count++] = idx;
+                    } else {
+                        // count == maxPixels, so this is the first pixel above
+                        // the threshold. Previously buffered pixels now survive.
+                        for (int i = 0; i < count; i++) target[small[i]] = contoured[small[i]];
+                        target[idx] = contoured[idx];
+                        large = true;
                     }
-                    for (int dx = -1; dx <= 1; dx++) {
-                        int nx = x + dx;
-                        if (nx < 0 || nx >= width) {
-                            continue;
-                        }
-                        int n = ny * width + nx;
-                        if (!seen[n] && drawn[n]) {
-                            seen[n] = true;
-                            queue.add(n);
+                    int x = idx % width;
+                    int row = idx - x;
+                    int left = Math.max(0, x - 1);
+                    int right = Math.min(width - 1, x + 1);
+                    int firstRow = row >= width ? row - width : row;
+                    int lastRow = row < size - width ? row + width : row;
+                    for (int neighbourRow = firstRow; neighbourRow <= lastRow; neighbourRow += width) {
+                        for (int n = neighbourRow + left; n <= neighbourRow + right; n++) {
+                            int nWord = n >>> 6;
+                            long bit = 1L << n;
+                            if ((drawn[nWord] & ~seen[nWord] & bit) == 0) continue;
+                            seen[nWord] |= bit;
+                            if (queued == queue.length) {
+                                int[] grown = new int[queue.length << 1];
+                                int first = queue.length - head;
+                                System.arraycopy(queue, head, grown, 0, first);
+                                System.arraycopy(queue, 0, grown, first, head);
+                                head = 0;
+                                tail = queued;
+                                queue = grown;
+                            }
+                            queue[tail] = n;
+                            tail = (tail + 1) & (queue.length - 1);
+                            queued++;
                         }
                     }
                 }
-            }
-            if (members.size() > maxPixels) {
-                for (int i = 0; i < members.size(); i++) {
-                    target[members.get(i)] = contoured[members.get(i)];
-                }
-            }
-            if ((start & 0xFFFF) == 0) {
-                checkCancelled(cancelled);
+                pending = drawn[word] & ~seen[word];
             }
         }
     }
@@ -1091,24 +1117,39 @@ public final class TerrainMapExporter {
     }
 
     /** Composite each grid pixel once, including line intersections, onto opaque terrain. */
-    private static void drawGridOverlay(int[] colors, TerrainExportSpec spec, int width, int height,
-                                        BooleanSupplier cancelled) {
+    static void drawGridOverlay(int[] colors, TerrainExportSpec spec, int width, int height,
+                                BooleanSupplier cancelled) {
+        checkCancelled(cancelled);
         int bpp = spec.blocksPerPixel();
         int interval = spec.gridIntervalBlocks();
-        int inverseAlpha = 255 - (GRID_COLOR >>> 24);
+        int[] columns = new int[width];
+        int columnCount = 0;
+        for (int x = 0; x < width; x++) {
+            // Keep the original int arithmetic, including wraparound near the
+            // coordinate limits, and floorMod's behaviour at negative origins.
+            if (Math.floorMod(spec.minBlockX() + x * bpp, interval) < bpp) columns[columnCount++] = x;
+        }
         for (int y = 0; y < height; y++) {
             checkCancelled(cancelled);
-            boolean horizontal = Math.floorMod(spec.minBlockZ() + y * bpp, interval) < bpp;
-            for (int x = 0; x < width; x++) {
-                if (horizontal || Math.floorMod(spec.minBlockX() + x * bpp, interval) < bpp) {
-                    int color = colors[y * width + x];
-                    int r = ((color >>> 16) & 255) * inverseAlpha / 255;
-                    int g = ((color >>> 8) & 255) * inverseAlpha / 255;
-                    int b = (color & 255) * inverseAlpha / 255;
-                    colors[y * width + x] = 0xFF000000 | (r << 16) | (g << 8) | b;
+            int row = y * width;
+            if (Math.floorMod(spec.minBlockZ() + y * bpp, interval) < bpp) {
+                // Intersections are included here and never blended twice.
+                for (int x = 0; x < width; x++) colors[row + x] = gridColor(colors[row + x]);
+            } else {
+                for (int i = 0; i < columnCount; i++) {
+                    int idx = row + columns[i];
+                    colors[idx] = gridColor(colors[idx]);
                 }
             }
         }
+    }
+
+    private static int gridColor(int color) {
+        final int inverseAlpha = 255 - (GRID_COLOR >>> 24);
+        int r = ((color >>> 16) & 255) * inverseAlpha / 255;
+        int g = ((color >>> 8) & 255) * inverseAlpha / 255;
+        int b = (color & 255) * inverseAlpha / 255;
+        return 0xFF000000 | (r << 16) | (g << 8) | b;
     }
 
     private static TileResult await(Future<TileResult> future) throws Exception {

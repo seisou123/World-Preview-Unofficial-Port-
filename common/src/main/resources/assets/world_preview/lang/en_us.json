@@ -80,7 +80,7 @@
   "world_preview.settings.general.frametime": "Show frame time",
   "world_preview.settings.general.frametime.tooltip": "Show the frame time of the preview render",
   "world_preview.settings.general.minimap": "Show minimap",
-  "world_preview.settings.general.minimap.tooltip": "Show a small overview map in the corner of the preview, indicating the current viewport position within the entire sampled area",
+  "world_preview.settings.general.minimap.tooltip": "Show a small overview map in the corner of the preview, indicating the current viewport position within the entire sampled area. Click or drag the minimap to jump there",
   "world_preview.settings.general.statistics": "Show generation statistics",
   "world_preview.settings.general.statistics.tooltip": "Show real-time sampling progress, biome/structure counts, thread count and sampled-layer coverage",
   "world_preview.settings.general.coordinates": "Show coordinates",
