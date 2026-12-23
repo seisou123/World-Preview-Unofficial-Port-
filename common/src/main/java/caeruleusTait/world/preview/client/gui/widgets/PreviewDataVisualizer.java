@@ -3,13 +3,15 @@ package caeruleusTait.world.preview.client.gui.widgets;
 import caeruleusTait.world.preview.RenderSettings;
 import caeruleusTait.world.preview.backend.WorkManager;
 import caeruleusTait.world.preview.backend.storage.PreviewStorage;
+import caeruleusTait.world.preview.backend.storage.MinimapSnapshot;
 import caeruleusTait.world.preview.client.WorldPreviewClient;
 import caeruleusTait.world.preview.client.gui.PreviewDisplayDataProvider;
 import com.mojang.blaze3d.platform.NativeImage;
+import com.mojang.blaze3d.systems.RenderSystem;
 import it.unimi.dsi.fastutil.shorts.Short2LongMap;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
-import net.minecraft.client.renderer.texture.DynamicTexture;
+import net.minecraft.client.renderer.texture.TextureResources;
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.Component;
 import org.jetbrains.annotations.Nullable;
@@ -27,7 +29,7 @@ final class PreviewDataVisualizer {
     private final WorkManager workManager;
 
     private NativeImage minimapImg;
-    private DynamicTexture minimapTexture;
+    private TextureResources minimapTexture;
     private int minimapTexW;
     private int minimapTexH;
 
@@ -50,16 +52,21 @@ final class PreviewDataVisualizer {
     private int miniBlockMaxZ;
     private int miniBlockY;
 
+    private PreviewStorage minimapCacheStorage;
     private long minimapCacheWriteCounter = -1;
     private int minimapCacheY = Integer.MIN_VALUE;
     private int[] minimapCacheBounds;
+    private MinimapSnapshot minimapSnapshot;
+    private MinimapSnapshot uploadedMinimapSnapshot;
+    private int uploadedMinimapY = Integer.MIN_VALUE;
     private boolean minimapNeedsRegenerate = true;
+    private boolean minimapRetrySnapshot;
+    private boolean minimapChecked;
+    private long lastMinimapCheckNanos;
 
-    // Time throttle for the layer-wide content-bounds scan + minimap
-    // regeneration: while loading, batch completions bump the write counter
-    // several times per second, and each bump used to trigger a full-layer
-    // scan under the storage layer lock plus a full texture upload.  The
-    // viewport box/crosshair drawing itself stays per frame.
+    // Time throttle for bounds refresh + minimap regeneration. Storage now
+    // reuses unchanged section bounds, but rasterisation and texture upload
+    // still stay cooldown-limited. Viewport/crosshair drawing stays per frame.
     private long lastMinimapRegenerateNanos = 0;
     private static final long MINIMAP_REGENERATE_COOLDOWN_NANOS = 250_000_000L;
 
@@ -98,9 +105,14 @@ final class PreviewDataVisualizer {
     }
 
     void invalidateCache() {
+        minimapCacheStorage = null;
         minimapCacheWriteCounter = -1;
         minimapCacheBounds = null;
+        minimapSnapshot = null;
+        uploadedMinimapSnapshot = null;
         minimapNeedsRegenerate = true;
+        minimapRetrySnapshot = false;
+        minimapChecked = false;
         // First paint after a context change stays immediate.
         lastMinimapRegenerateNanos = 0;
         // The coverage cache belongs to the storage that was just replaced: a
@@ -115,21 +127,21 @@ final class PreviewDataVisualizer {
     }
 
     void close() {
-        releaseTexture();
+        caeruleusTait.world.preview.client.gui.ResourceCleanup.runAll(this::releaseTexture, this::invalidateCache);
     }
 
     private void releaseTexture() {
-        if (minimapTexture != null) {
-            WorldPreviewClient.unregisterTexture(minimapTexture);
-            minimapTexture.close();
-            minimapTexture = null;
-        }
-        if (minimapImg != null) {
-            minimapImg.close();
-            minimapImg = null;
-        }
+        final TextureResources texture = minimapTexture;
+        final NativeImage image = minimapImg;
+        minimapTexture = null;
+        minimapImg = null;
         minimapTexW = 0;
         minimapTexH = 0;
+        // Detach first, then attempt both independent closes. A failed close
+        // must not retain resources or prevent the image/cache from being freed.
+        caeruleusTait.world.preview.client.gui.ResourceCleanup.runAll(
+                () -> { if (texture != null) texture.close(); },
+                () -> { if (image != null) image.close(); });
     }
 
     /**
@@ -138,16 +150,20 @@ final class PreviewDataVisualizer {
      * read as an empty band around the picture.
      */
     private void ensureTexture(int width, int height) {
-        if (minimapImg != null && minimapTexW == width && minimapTexH == height) {
+        if (minimapTexture != null && minimapTexW == width && minimapTexH == height) {
             return;
         }
         releaseTexture();
         minimapImg = new NativeImage(NativeImage.Format.RGBA, width, height, true);
         minimapImg.fillRect(0, 0, width, height, 0xFF0B0B12);
-        minimapTexture = new DynamicTexture(() -> "minimap_display", minimapImg);
-        minimapTexture.upload();
+        minimapTexture = TextureResources.from2dImage(() -> "minimap_display", minimapImg);
         minimapTexW = width;
         minimapTexH = height;
+        minimapTextureRecreated();
+    }
+
+    /** Also used by the headless seam: even identical content must populate a new texture. */
+    void minimapTextureRecreated() {
         minimapNeedsRegenerate = true;
         lastMinimapRegenerateNanos = 0L;
     }
@@ -184,6 +200,59 @@ final class PreviewDataVisualizer {
         return new BlockPos(blockX, miniBlockY, blockZ);
     }
 
+    /** Refresh only the bounds keys; the caller supplies the cooldown decision. */
+    int[] refreshMinimapBounds(PreviewStorage storage, int currentY, boolean cooldownElapsed) {
+        if (cooldownElapsed) refreshMinimapSnapshot(storage, currentY, false, 0L);
+        return minimapCacheBounds;
+    }
+
+    private void refreshMinimapSnapshot(PreviewStorage storage, int currentY, boolean recordAttempt, long now) {
+        // Sample once before taking the snapshot so a later notification remains pending.
+        final long currentWriteCounter = storage.writeCounter();
+        if (minimapCacheStorage == storage && minimapCacheY == currentY
+                && minimapCacheWriteCounter == currentWriteCounter && !minimapRetrySnapshot) return;
+
+        // Throttle actual attempts, including ones that find no visible change.
+        // A clean idle frame must not delay the next publication.
+        if (recordAttempt) {
+            minimapChecked = true;
+            lastMinimapCheckNanos = now;
+        }
+        minimapSnapshot = storage.minimapSnapshot(currentY);
+        minimapCacheBounds = minimapSnapshot.bounds();
+        minimapCacheStorage = storage;
+        minimapCacheWriteCounter = currentWriteCounter;
+        minimapCacheY = currentY;
+        minimapRetrySnapshot = !minimapSnapshot.versionsStillCurrent();
+        minimapNeedsRegenerate |= minimapRetrySnapshot || uploadedMinimapY != currentY
+                || !minimapSnapshot.sameContent(uploadedMinimapSnapshot);
+    }
+
+    /** Snapshot attempts are rate limited independently of raster/upload. */
+    int[] checkMinimapBounds(PreviewStorage storage, int currentY, long now) {
+        if (!minimapChecked || now - lastMinimapCheckNanos >= MINIMAP_REGENERATE_COOLDOWN_NANOS) {
+            refreshMinimapSnapshot(storage, currentY, true, now);
+        }
+        return minimapCacheBounds;
+    }
+
+    /** Narrow headless seam: only a successful raster AND upload commits the captured dependency stamp. */
+    boolean regenerateMinimap(long now, Runnable raster, Runnable upload) {
+        if (!minimapNeedsRegenerate || minimapSnapshot == null || minimapCacheBounds == null
+                || (lastMinimapRegenerateNanos != 0
+                && now - lastMinimapRegenerateNanos < MINIMAP_REGENERATE_COOLDOWN_NANOS)) return false;
+        final MinimapSnapshot painted = minimapSnapshot;
+        final int paintedY = minimapCacheY;
+        raster.run();
+        upload.run();
+        uploadedMinimapSnapshot = painted;
+        uploadedMinimapY = paintedY;
+        lastMinimapRegenerateNanos = now;
+        minimapRetrySnapshot = !painted.versionsStillCurrent();
+        minimapNeedsRegenerate = minimapRetrySnapshot;
+        return true;
+    }
+
     void renderMinimap(GuiGraphicsExtractor guiGraphics, int xMin, int yMin, int xMax, int yMax,
                        BlockPos centerPos, double mouseX, double mouseY) {
         minimapVisible = false;
@@ -193,21 +262,8 @@ final class PreviewDataVisualizer {
         }
 
         final int currentY = centerPos.getY();
-        final long currentWriteCounter = storage.writeCounter();
         final long now = System.nanoTime();
-        final boolean cooldownElapsed = now - lastMinimapRegenerateNanos >= MINIMAP_REGENERATE_COOLDOWN_NANOS;
-
-        // The content-bounds scan is a full-layer walk under the layer lock and
-        // the write counter bumps several times per second while loading, so it
-        // is cooldown-limited.  The cache keys are intentionally NOT updated
-        // while suppressed so a pending change retries once the window passed.
-        if ((minimapCacheWriteCounter != currentWriteCounter || minimapCacheY != currentY) && cooldownElapsed) {
-            minimapCacheBounds = storage.minimapBounds(currentY);
-            minimapCacheWriteCounter = currentWriteCounter;
-            minimapCacheY = currentY;
-            minimapNeedsRegenerate = true;
-        }
-        final int[] bounds = minimapCacheBounds;
+        final int[] bounds = checkMinimapBounds(storage, currentY, now);
         if (bounds == null) {
             return;
         }
@@ -247,15 +303,15 @@ final class PreviewDataVisualizer {
         final int rasterH = miniH * 2;
         ensureTexture(rasterW, rasterH);
 
-        if (minimapNeedsRegenerate && cooldownElapsed) {
-            minimapImg.fillRect(0, 0, rasterW, rasterH, 0xFF0B0B12);
-            storage.fillMinimapImage(currentY, sampledMinX, sampledMinZ, spanX, spanZ,
-                    colorMap, minimapImg, rasterW, rasterH);
-            minimapTexture.upload();
-            minimapNeedsRegenerate = false;
-            // Start the rescan/regenerate cooldown only after the expensive
-            // regenerate + upload actually happened.
-            lastMinimapRegenerateNanos = now;
+        // While a storage/Y change is cooldown-suppressed, keep showing the
+        // previous image; never commit its old stamp against the new layer.
+        if (minimapNeedsRegenerate && minimapCacheStorage == storage && minimapCacheY == currentY) {
+            regenerateMinimap(now, () -> {
+                minimapImg.fillRect(0, 0, rasterW, rasterH, 0xFF0B0B12);
+                storage.fillMinimapImage(currentY, sampledMinX, sampledMinZ, spanX, spanZ,
+                        colorMap, minimapImg, rasterW, rasterH);
+            }, () -> minimapImg.writeToGpuTexture(
+                    RenderSystem.getDevice().createCommandEncoder(), minimapTexture.texture()));
         }
 
         final boolean hovered = mouseX >= miniX && mouseX < miniX + miniW

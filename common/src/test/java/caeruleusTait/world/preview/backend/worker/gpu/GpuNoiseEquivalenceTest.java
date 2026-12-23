@@ -67,7 +67,7 @@ class GpuNoiseEquivalenceTest {
             Assumptions.assumeTrue(gpu.supportsFloat64(), "device has no shaderFloat64");
             System.out.println("GPU noise check on " + gpu.deviceName());
 
-            final RandomState state = RandomState.create(
+            final RandomState state = RandomState.createForTesting(
                     lookup.lookupOrThrow(Registries.NOISE), SEED, overworld);
             for (var key : List.of(Noises.TEMPERATURE, Noises.CONTINENTALNESS)) {
                 final Noise noise = state.getOrCreateNoise(key);

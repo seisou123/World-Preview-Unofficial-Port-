@@ -35,7 +35,8 @@ public class DummyMinecraftServer extends MinecraftServer {
             Services services,
             LevelLoadListener levelLoadListener
     ) {
-        super(thread, levelStorageAccess, packRepository, worldStem, Optional.empty(), proxy, dataFixer, services, levelLoadListener, false, new NotificationManager());
+        super(thread, levelStorageAccess, packRepository, worldStem, Optional.empty(), proxy, dataFixer,
+                services, levelLoadListener, false, new NotificationManager(), DEFAULT_MIN_REKEY_TIME_MS);
         this.setSingleplayerProfile(new GameProfile(UUID.randomUUID(), "world-preview"));
         this.setDemo(false);
         this.setPlayerList(new DummyPlayerList(this, this.registries(), this.playerDataStorage));

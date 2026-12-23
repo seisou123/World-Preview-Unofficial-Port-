@@ -52,7 +52,7 @@ public class IntersectionWorkUnit extends WorkUnit {
         final SampleUtils.NoiseRegion region = sampleUtils.getNoiseRegion(chunkPos, numChunks, true);
         final DensitySampler.Bound finalDensity = region.finalDensity();
         final Aquifer aquifer = region.aquifer();
-        final BlockState defaultBlock = noiseGeneratorSettings.defaultBlock();
+        final BlockState defaultBlock = SampleUtils.previewSolidBlock(noiseGeneratorSettings);
         final BlockPos.MutableBlockPos mutableBlockPos = new BlockPos.MutableBlockPos();
 
         final int yMin = noiseSettings.minY();

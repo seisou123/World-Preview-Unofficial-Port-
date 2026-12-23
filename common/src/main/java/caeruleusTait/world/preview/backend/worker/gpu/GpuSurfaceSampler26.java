@@ -3,7 +3,6 @@
 package caeruleusTait.world.preview.backend.worker.gpu;
 
 import caeruleusTait.world.preview.WorldPreview;
-import net.minecraft.util.Mth;
 import net.minecraft.world.level.levelgen.NoiseGeneratorSettings;
 import net.minecraft.world.level.levelgen.RandomState;
 import net.minecraft.world.level.levelgen.densityfunction.DensityFunction;
@@ -13,7 +12,7 @@ import net.minecraft.world.level.levelgen.densityfunction.DensityVolume;
 import net.minecraft.world.level.levelgen.densityfunction.SamplerContext;
 import net.minecraft.world.level.levelgen.densityfunction.ScopedDensityBuffer;
 import net.minecraft.world.level.levelgen.densityfunction.op.CacheFunction;
-import net.minecraft.world.level.levelgen.densityfunction.op.InterpolatedFunction;
+import net.minecraft.world.level.levelgen.densityfunction.op.upscale.UpscaleFunction;
 
 import java.util.List;
 import java.util.concurrent.CancellationException;
@@ -50,7 +49,7 @@ final class GpuSurfaceSampler26 {
             while (root.kind == DensityGraph26.Kind.IDENTITY) root = root.in.getFirst();
             DensityFunction original = unwrap(function);
             if (root.kind == DensityGraph26.Kind.INTERPOLATED) {
-                if (root.i0 != 16 || root.i1 != 1 || !(original instanceof InterpolatedFunction interpolation)) {
+                if (root.i0 != 16 || root.i1 != 1 || !(original instanceof UpscaleFunction interpolation)) {
                     return null;
                 }
                 // sampleValue uses point arithmetic at exact cell corners and
@@ -70,7 +69,7 @@ final class GpuSurfaceSampler26 {
     }
 
     float[] tryGrid(int minX, int minZ, int width, int height, int stride, BooleanSupplier canceled) {
-        if (failed || canceled.getAsBoolean() || width <= 0 || height <= 0 || stride <= 0
+        if (failed || !GpuPolicy.enabled() || canceled.getAsBoolean() || width <= 0 || height <= 0 || stride <= 0
                 || (long) width * height > 1_048_576
                 || (long) (width - 1) * stride > Integer.MAX_VALUE
                 || (long) (height - 1) * stride > Integer.MAX_VALUE
@@ -88,10 +87,9 @@ final class GpuSurfaceSampler26 {
             if (cw > 1_048_576 || ch > 1_048_576 || cw * ch > 1_048_576) return null;
             final int cornerWidth = (int) cw;
             final int count = (int) (cw * ch);
-            final byte[] layers = kernel.layerBytes().length == 0 ? new byte[1080] : kernel.layerBytes();
             final float[] raw = gpu.dispatchGridWithLayers(kernel.glsl(),
                     new double[]{count, startX, startZ, cornerWidth, cell == 0 ? stride : cell}, count,
-                    Math.multiplyExact(count, roots * 2), layers, canceled);
+                    Math.multiplyExact(count, roots * 2), kernel.layerBytes(), canceled);
             DensitySampler.Bound bound = null;
             for (int i = 0; i < count; i++) {
                 if ((i & 63) == 0 && canceled.getAsBoolean()) return null;
@@ -135,8 +133,10 @@ final class GpuSurfaceSampler26 {
                     final float b = raw[base + roots * 2];
                     final float c = raw[base + cornerWidth * roots * 2];
                     final float d = raw[base + (cornerWidth + 1) * roots * 2];
-                    result[i] = Mth.lerp3(dx / (float) cell, 0.0F, dz / (float) cell,
-                            a, b, a, b, c, d, c, d);
+                    final float alphaX = dx / (float) cell;
+                    result[i] = DensityGraph26.weightedLinear(dz / (float) cell,
+                            DensityGraph26.weightedLinear(alphaX, a, b),
+                            DensityGraph26.weightedLinear(alphaX, c, d));
                 }
             }
             return canceled.getAsBoolean() ? null : result;

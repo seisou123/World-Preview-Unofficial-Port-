@@ -105,9 +105,11 @@ public class SurfaceEstimateWorkUnit extends WorkUnit {
         if (cached != null && cached.randomState() == randomState && cached.lod() == lod) {
             return cached.field();
         }
-        final var gpu = utils.gpuHeightScan();
         final SurfaceEstimateField field = new SurfaceEstimateField(randomState, settings, lod,
-                gpu == null ? null : gpu::trySurfaceEstimateGrid);
+                (x, z, width, height, stride, canceled) -> {
+                    final var gpu = utils.gpuHeightScan();
+                    return gpu == null ? null : gpu.trySurfaceEstimateGrid(x, z, width, height, stride, canceled);
+                });
         CACHED.set(new CachedField(randomState, lod, field));
         return field;
     }

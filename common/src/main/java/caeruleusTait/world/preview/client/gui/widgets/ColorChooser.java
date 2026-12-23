@@ -53,7 +53,7 @@ public class ColorChooser extends AbstractWidget {
     }
 
     @Override
-    public void extractWidgetRenderState(GuiGraphicsExtractor guiGraphicsExtractor, int i, int j, float f) {
+    public void extractWidgetRenderState(GuiGraphicsExtractor guiGraphicsExtractor) {
         // render background
         guiGraphicsExtractor.fill(getX() - 2, getY() - 2, getX() + width + 2, getY() + height + 2, 0x77000000);
 
@@ -107,7 +107,7 @@ public class ColorChooser extends AbstractWidget {
     }
 
     public boolean mouseEvent(double mouseX, double mouseY, int button, boolean playSound) {
-        if (!this.active || !this.visible || !isMouseOver(mouseX, mouseY)) {
+        if (!this.active || !isVisible() || !isMouseOver(mouseX, mouseY)) {
             return false;
         }
         if (Minecraft.getInstance().gui.screen() != null) {

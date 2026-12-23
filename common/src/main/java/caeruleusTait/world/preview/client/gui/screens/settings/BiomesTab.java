@@ -236,7 +236,6 @@ public class BiomesTab implements Tab {
         }
     }
 
-    @Override
     public @NotNull Component getTabTitle() {
         return SETTINGS_BIOMES_TITLE;
     }

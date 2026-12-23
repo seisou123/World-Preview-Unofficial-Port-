@@ -13,8 +13,8 @@ public class PreviewCacheLoadingScreen extends Screen {
     }
 
     @Override
-    public void extractRenderState(GuiGraphicsExtractor guiGraphicsExtractor, int mouseX, int mouseY, float partialTick) {
-        super.extractRenderState(guiGraphicsExtractor, mouseX, mouseY, partialTick);
+    public void extractRenderState(GuiGraphicsExtractor guiGraphicsExtractor) {
+        super.extractRenderState(guiGraphicsExtractor);
         guiGraphicsExtractor.centeredText(Minecraft.getInstance().font, title, width / 2, height / 2, 0xFFFFFFFF);
     }
 }

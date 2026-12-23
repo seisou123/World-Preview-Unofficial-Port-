@@ -49,7 +49,7 @@ class GpuNodeTraceTest {
         Assumptions.assumeTrue(gpu != null, "Vulkan unavailable");
         try (gpu) {
             Assumptions.assumeTrue(gpu.supportsFloat64(), "device has no shaderFloat64");
-            final RandomState state = RandomState.create(
+            final RandomState state = RandomState.createForTesting(
                     lookup.lookupOrThrow(Registries.NOISE), SEED, overworld);
             final DensityFunction root = overworld.noiseRouter().finalDensity();
             final DensityGraph26 graph = DensityGraph26.build(state, root);
@@ -94,7 +94,7 @@ class GpuNodeTraceTest {
                             1.0F, p[0], p[1], p[2]);
                     float main = DensityGraph26.bulkNoise(blend.mainNoise, blend.bXzMain, blend.bYMain,
                             1.0F, p[0], p[1], p[2]);
-                    float alpha = Mth.clamp(main + 0.5F, 0.0F, 1.0F);
+                    float alpha = Math.clamp(main + 0.5F, 0.0F, 1.0F);
                     int base = nodes.size();
                     System.out.println("TRACE blend cpu min=" + min + " max=" + max
                             + " main=" + main + " alpha=" + alpha);

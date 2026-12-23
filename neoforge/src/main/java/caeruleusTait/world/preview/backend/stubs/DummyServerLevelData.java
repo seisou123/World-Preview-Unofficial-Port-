@@ -55,24 +55,6 @@ public class DummyServerLevelData implements ServerLevelData {
     public void setGameTime(long time) {
     }
 
-    @Override
-    public void setDayTimePerTick(float perTick) {
-    }
-
-    @Override
-    public void setDayTimeFraction(float fraction) {
-    }
-
-    @Override
-    public float getDayTimePerTick() {
-        return 1.0f;
-    }
-
-    @Override
-    public float getDayTimeFraction() {
-        return 0.0f;
-    }
-
     // --- LevelData methods ---
 
     @Override

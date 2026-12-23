@@ -24,13 +24,14 @@ import net.minecraft.world.level.levelgen.densityfunction.op.BinaryFunction;
 import net.minecraft.world.level.levelgen.densityfunction.op.BlendDensityFunction;
 import net.minecraft.world.level.levelgen.densityfunction.op.CacheFunction;
 import net.minecraft.world.level.levelgen.densityfunction.op.ClampFunction;
-import net.minecraft.world.level.levelgen.densityfunction.op.InterpolatedFunction;
 import net.minecraft.world.level.levelgen.densityfunction.op.FindTopSurfaceFunction;
 import net.minecraft.world.level.levelgen.densityfunction.op.IntervalSelectFunction;
 import net.minecraft.world.level.levelgen.densityfunction.op.LerpFunction;
 import net.minecraft.world.level.levelgen.densityfunction.op.RangeChoiceFunction;
+import net.minecraft.world.level.levelgen.densityfunction.op.SliceFunction;
 import net.minecraft.world.level.levelgen.densityfunction.op.SplineFunction;
 import net.minecraft.world.level.levelgen.densityfunction.op.UnaryFunction;
+import net.minecraft.world.level.levelgen.densityfunction.op.upscale.UpscaleFunction;
 import net.minecraft.world.level.levelgen.synth.BlendedNoise;
 import net.minecraft.world.level.levelgen.synth.Noise;
 import net.minecraft.world.level.levelgen.synth.NormalNoise;
@@ -43,16 +44,11 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Explicit op graph for 26.3's density functions, evaluated with the same
- * semantics as the compiled {@code sampleVolume} path used by
- * {@code BulkDensityScan}.
- *
- * <p>Unlike the 26.2 plan layer this evaluator is built for the 26.3 API:
- * nodes are discovered through {@code rewriteChildren}, noise objects come from
- * {@link RandomState#getOrCreateNoise(ResourceKey)}, and every noise leaf is
- * evaluated through vanilla's own {@code Noise.addToVolume} with a one-point
- * volume. That keeps the CPU reference bit-identical to the bulk path without
- * re-implementing Perlin arithmetic a second time.</p>
+ * Explicit op graph for compiled density sampling. Noise objects come from
+ * {@link RandomState#getOrCreateNoise(ResourceKey)}; bulk noise leaves use
+ * vanilla's own {@code Noise.addToVolume} with a one-point volume. A separate
+ * point mode preserves the sampler's point arithmetic for climate and surface
+ * estimates.
  *
  * <p>This class is the CPU side of the GPU work: the GLSL generator walks the
  * same node graph, and {@code DensityGraphEquivalenceTest} compares this
@@ -67,7 +63,7 @@ public final class DensityGraph26 {
         IDENTITY,
         ADD, SUB, MUL, DIV, MIN, MAX,
         ABS, SQUARE, CUBE, HALF_NEGATIVE, QUARTER_NEGATIVE, SQUEEZE,
-        CLAMP, RANGE_CHOICE, LERP, INTERVAL_SELECT, SPLINE,
+        CLAMP, RANGE_CHOICE, LERP, INTERVAL_SELECT, SPLINE, SLICE,
         NOISE, SHIFT, SHIFT_A, SHIFT_B, GRADIENT, BLENDED_NOISE,
         INTERPOLATED, FIND_TOP_SURFACE
     }
@@ -268,6 +264,15 @@ public final class DensityGraph26 {
             } else if (function instanceof SplineFunction spline) {
                 node.kind = Kind.SPLINE;
                 node.spline = buildSpline(spline.spline());
+            } else if (function instanceof SliceFunction slice) {
+                node.kind = Kind.SLICE;
+                node.i0 = switch (slice.axis()) {
+                    case X -> 0;
+                    case Y -> 1;
+                    case Z -> 2;
+                };
+                node.i1 = slice.coordinate();
+                node.in.add(build(slice.input()));
             } else if (function instanceof NoiseFunction noiseFunction) {
                 node.kind = Kind.NOISE;
                 node.noise = resolveNoise(noiseFunction.noise());
@@ -298,10 +303,15 @@ public final class DensityGraph26 {
                     case Y -> 1;
                     case Z -> 2;
                 };
-                int coordinateRange = gradient.toCoordinate() - gradient.fromCoordinate();
-                node.i1 = Math.min(gradient.fromCoordinate(), gradient.toCoordinate());
-                node.i2 = Math.max(gradient.fromCoordinate(), gradient.toCoordinate());
-                node.i3 = gradient.fromCoordinate();
+                int fromCoordinate = resolveCoordinate(gradient.fromCoordinate());
+                int toCoordinate = resolveCoordinate(gradient.toCoordinate());
+                if (fromCoordinate == toCoordinate) {
+                    toCoordinate++;
+                }
+                int coordinateRange = toCoordinate - fromCoordinate;
+                node.i1 = Math.min(fromCoordinate, toCoordinate);
+                node.i2 = Math.max(fromCoordinate, toCoordinate);
+                node.i3 = fromCoordinate;
                 node.f0 = gradient.fromValue();
                 node.f1 = (gradient.toValue() - gradient.fromValue()) / coordinateRange;
             } else if (function instanceof BlendedNoise blended) {
@@ -313,14 +323,18 @@ public final class DensityGraph26 {
                 node.bY = 684.412 * blended.yScale();
                 node.bXzMain = node.bXz / blended.xzFactor();
                 node.bYMain = node.bY / blended.yFactor();
-            } else if (function instanceof InterpolatedFunction interpolated) {
+            } else if (function instanceof UpscaleFunction upscale) {
+                final var linear = UpscaleFunction.Mode.INTERPOLATE_LINEAR;
+                if (upscale.x().mode() != linear || upscale.y().mode() != linear || upscale.z().mode() != linear
+                        || upscale.x().cellSize() != upscale.z().cellSize()) {
+                    throw new UnsupportedOperationException("unsupported upscale axes " + upscale.x() + "/" + upscale.y() + "/" + upscale.z());
+                }
                 node.kind = Kind.INTERPOLATED;
-                node.i0 = interpolated.cellSizeXz();
-                node.i1 = interpolated.cellSizeY();
-                // sampleValue interpolates the input's bulk corner volume;
-                // exact cell corners instead call the point sampler directly.
-                node.in.add(build(interpolated.input(), false));
-                if (pointMode) node.in.add(build(interpolated.input(), true));
+                node.i0 = upscale.x().cellSize();
+                node.i1 = upscale.y().cellSize();
+                // Point sampling uses a bulk corner volume off the vertices.
+                node.in.add(build(upscale.input(), false));
+                if (pointMode) node.in.add(build(upscale.input(), true));
             } else if (function instanceof FindTopSurfaceFunction surface) {
                 node.kind = Kind.FIND_TOP_SURFACE;
                 node.i0 = surface.lowerBound();
@@ -359,6 +373,14 @@ public final class DensityGraph26 {
                 children[i] = buildSpline(values.get(i));
             }
             return new SplineMultipoint(coordinate, multipoint.locations(), multipoint.derivatives(), children);
+        }
+
+        private int resolveCoordinate(GradientFunction.Coordinate coordinate) {
+            return switch (coordinate) {
+                case GradientFunction.Coordinate.Absolute absolute -> absolute.coordinate();
+                case GradientFunction.Coordinate.YAnchor anchor -> anchor.anchor().resolveY(state.verticalAnchors());
+                default -> throw new UnsupportedOperationException("unknown gradient coordinate " + coordinate);
+            };
         }
 
         private Noise resolveNoise(Holder<NormalNoise> holder) {
@@ -428,11 +450,11 @@ public final class DensityGraph26 {
                 return value > 0.0F ? value : value * 0.25F;
             }
             case SQUEEZE: {
-                float value = Mth.clamp(evalNode(node.in.get(0), x, y, z), -1.0F, 1.0F);
+                float value = Math.clamp(evalNode(node.in.get(0), x, y, z), -1.0F, 1.0F);
                 return value / 2.0F - Mth.cube(value) / 24.0F;
             }
             case CLAMP:
-                return Mth.clamp(evalNode(node.in.get(0), x, y, z), node.f0, node.f1);
+                return Math.clamp(evalNode(node.in.get(0), x, y, z), node.f0, node.f1);
             case RANGE_CHOICE: {
                 float value = evalNode(node.in.get(0), x, y, z);
                 return value >= node.f0 && value < node.f1
@@ -460,6 +482,9 @@ public final class DensityGraph26 {
             }
             case SPLINE:
                 return evalSpline(node.spline, x, y, z);
+            case SLICE:
+                return evalNode(node.in.get(0), node.i0 == 0 ? node.i1 : x,
+                        node.i0 == 1 ? node.i1 : y, node.i0 == 2 ? node.i1 : z);
             case NOISE:
                 return evalNoise(node, x, y, z);
             case SHIFT:
@@ -477,14 +502,14 @@ public final class DensityGraph26 {
                     case 1 -> y;
                     default -> z;
                 };
-                int relative = Mth.clamp(coordinate, node.i1, node.i2) - node.i3;
+                int relative = Math.clamp(coordinate, node.i1, node.i2) - node.i3;
                 return node.f0 + relative * node.f1;
             }
             case BLENDED_NOISE: {
                 float min = bulkNoise(node.minNoise, node.bXz, node.bY, 1.0F, x, y, z);
                 float max = bulkNoise(node.maxNoise, node.bXz, node.bY, 1.0F, x, y, z);
                 float main = bulkNoise(node.mainNoise, node.bXzMain, node.bYMain, 1.0F, x, y, z);
-                float alpha = Mth.clamp(main + 0.5F, 0.0F, 1.0F);
+                float alpha = Math.clamp(main + 0.5F, 0.0F, 1.0F);
                 if (alpha == 0.0F) {
                     return min;
                 }
@@ -537,18 +562,45 @@ public final class DensityGraph26 {
         final int x0 = x - xIn;
         final int y0 = y - yIn;
         final int z0 = z - zIn;
+        if (!node.pointSampling) {
+            // The no-provider CPU graph is a one-point volume. Aligned axes
+            // are copied by the vanilla bulk sampler, not interpolated.
+            final float lo = bulkXZ(input, x0, y0, z0, xIn, zIn, cellXz, yIn == 0);
+            return yIn == 0 ? lo : bulkLinear(lo,
+                    bulkXZ(input, x0, y0 + cellY, z0, xIn, zIn, cellXz, false), yIn, cellY);
+        }
         final float ax = (float) xIn / cellXz;
         final float ay = (float) yIn / cellY;
         final float az = (float) zIn / cellXz;
-        return Mth.lerp3(ax, ay, az,
-                evalNode(input, x0, y0, z0),
-                evalNode(input, x0 + cellXz, y0, z0),
-                evalNode(input, x0, y0 + cellY, z0),
-                evalNode(input, x0 + cellXz, y0 + cellY, z0),
-                evalNode(input, x0, y0, z0 + cellXz),
-                evalNode(input, x0 + cellXz, y0, z0 + cellXz),
-                evalNode(input, x0, y0 + cellY, z0 + cellXz),
-                evalNode(input, x0 + cellXz, y0 + cellY, z0 + cellXz));
+        return weightedLinear(ay,
+                weightedXZ(input, x0, y0, z0, ax, az, cellXz),
+                weightedXZ(input, x0, y0 + cellY, z0, ax, az, cellXz));
+    }
+
+    private static float weightedXZ(Node input, int x, int y, int z, float ax, float az, int cell) {
+        return weightedLinear(az,
+                weightedLinear(ax, evalNode(input, x, y, z), evalNode(input, x + cell, y, z)),
+                weightedLinear(ax, evalNode(input, x, y, z + cell), evalNode(input, x + cell, y, z + cell)));
+    }
+
+    private static float bulkXZ(Node input, int x, int y, int z, int dx, int dz, int cell, boolean copyY) {
+        final float lo = bulkX(input, x, y, z, dx, cell);
+        if (dz == 0) return lo;
+        final float hi = bulkX(input, x, y, z + cell, dx, cell);
+        return copyY ? bulkLinear(lo, hi, dz, cell) : weightedLinear((float) dz / cell, lo, hi);
+    }
+
+    private static float bulkX(Node input, int x, int y, int z, int dx, int cell) {
+        final float lo = evalNode(input, x, y, z);
+        return dx == 0 ? lo : weightedLinear((float) dx / cell, lo, evalNode(input, x + cell, y, z));
+    }
+
+    static float weightedLinear(float alpha, float lo, float hi) {
+        return lo * (1.0F - alpha) + hi * alpha;
+    }
+
+    static float bulkLinear(float lo, float hi, int offset, int cell) {
+        return lo + ((hi - lo) * (1.0F / cell)) * offset;
     }
 
     private static float evalSpline(SplineTree tree, int x, int y, int z) {

@@ -9,13 +9,11 @@ import caeruleusTait.world.preview.backend.storage.PreviewStorage;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.QuartPos;
 import net.minecraft.world.level.ChunkPos;
-import net.minecraft.world.level.NoiseColumn;
 import net.minecraft.world.level.block.state.BlockState;
-import net.minecraft.world.level.levelgen.Heightmap;
+import net.minecraft.world.level.levelgen.NoiseColumn;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.function.Predicate;
 
 public class SlowIntersectionWorkUnit extends WorkUnit {
     private final ChunkSampler sampler;
@@ -67,7 +65,7 @@ public class SlowIntersectionWorkUnit extends WorkUnit {
             short lastColorId = 0;
             for (int y = yMin; y <= yMax; y += yStride) {
                 final WorkResult res = results.get((y - yMin) / yStride);
-                final BlockState bs = nc.getBlock(y);
+                final BlockState bs = sampleUtils.intersectionBlock(nc, y);
 
                 // See through one layer of air logic
                 short currId = (short) bs.getMapColor(null, null).id;

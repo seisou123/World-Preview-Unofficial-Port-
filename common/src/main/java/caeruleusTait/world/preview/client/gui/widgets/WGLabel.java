@@ -72,7 +72,7 @@ public class WGLabel extends AbstractWidget {
     }
 
     @Override
-    public void extractWidgetRenderState(GuiGraphicsExtractor guiGraphicsExtractor, int i, int j, float f) {
+    public void extractWidgetRenderState(GuiGraphicsExtractor guiGraphicsExtractor) {
         guiGraphicsExtractor.text(font, component, startX, startY, color);
     }
 

@@ -147,7 +147,7 @@ public final class SeedSearchOptionsScreen extends Screen {
     }
 
     @Override
-    public void extractRenderState(GuiGraphicsExtractor graphics, int mouseX, int mouseY, float partialTick) {
+    public void extractRenderState(GuiGraphicsExtractor graphics) {
         graphics.fill(0, 0, width, height, 0xFF101018);
         graphics.centeredText(font, title, width / 2, TITLE_Y, 0xFFFFFFFF);
 
@@ -160,7 +160,7 @@ public final class SeedSearchOptionsScreen extends Screen {
         drawRowLabel(graphics, WorldPreviewComponents.SEARCH_ATTEMPTS, attemptsSlider);
         drawRowLabel(graphics, WorldPreviewComponents.SEARCH_HITS, hitsSlider);
 
-        super.extractRenderState(graphics, mouseX, mouseY, partialTick);
+        super.extractRenderState(graphics);
     }
 
     /** Draws the gray row label left of the control, vertically centered. */

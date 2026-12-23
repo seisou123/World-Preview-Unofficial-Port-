@@ -3,9 +3,8 @@
 package caeruleusTait.world.preview.client.gui.widgets;
 
 import net.minecraft.client.gui.GuiGraphicsExtractor;
+import net.minecraft.client.gui.GuiPipeline;
 import net.minecraft.client.gui.components.Button;
-import net.minecraft.client.input.InputWithModifiers;
-import net.minecraft.client.renderer.RenderPipelines;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
 
@@ -34,15 +33,15 @@ public class OldStyleImageButton extends Button {
     }
 
     @Override
-    protected void extractContents(GuiGraphicsExtractor guiGraphicsExtractor, int mouseX, int mouseY, float partialTick) {
+    protected void extractContents(GuiGraphicsExtractor guiGraphicsExtractor) {
         int x = this.xTexStart;
         int y = this.yTexStart;
         if (!this.isActive()) {
             y += yDiffTex * 2;
-        } else if (this.isHoveredOrFocused()) {
+        } else if (this.isHovered() || this.isFocused()) {
             y += yDiffTex;
         }
 
-        guiGraphicsExtractor.blit(RenderPipelines.GUI_TEXTURED, texture, getX(), getY(), x, y, width, height, texWidth, texHeight);
+        guiGraphicsExtractor.blit(GuiPipeline.TEXTURED, texture, getX(), getY(), x, y, width, height, texWidth, texHeight);
     }
 }

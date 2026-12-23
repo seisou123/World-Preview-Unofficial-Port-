@@ -51,7 +51,7 @@ class GpuStreamingScanTest {
             for (var key : List.of(NoiseGeneratorSettings.OVERWORLD, NoiseGeneratorSettings.AMPLIFIED)) {
                 final var settings = lookup.lookupOrThrow(Registries.NOISE_SETTINGS).getOrThrow(key).value();
                 for (long seed : new long[]{10292992L, 42L}) {
-                    final var state = RandomState.create(lookup.lookupOrThrow(Registries.NOISE), seed, settings);
+                    final var state = RandomState.createForTesting(lookup.lookupOrThrow(Registries.NOISE), seed, settings);
                     final var graph = DensityGraph26.build(state, settings.noiseRouter().finalDensity());
                     final var interpolations = GpuHeightScan26.outermostInterpolations(graph);
                     final var kernel = GlslGenerator26.generateStreamingScan(interpolations, graph.root());
@@ -83,7 +83,7 @@ class GpuStreamingScanTest {
         for (var key : List.of(NoiseGeneratorSettings.OVERWORLD, NoiseGeneratorSettings.AMPLIFIED)) {
             final var settings = lookup.lookupOrThrow(Registries.NOISE_SETTINGS).getOrThrow(key).value();
             for (long seed : new long[]{10292992L, 42L}) {
-                final var state = RandomState.create(lookup.lookupOrThrow(Registries.NOISE), seed, settings);
+                final var state = RandomState.createForTesting(lookup.lookupOrThrow(Registries.NOISE), seed, settings);
                 final var staged = GpuHeightScan26.create(state, settings, true, true, true, false);
                 Assumptions.assumeTrue(staged != null, "Vulkan unavailable");
                 final var streaming = GpuHeightScan26.create(state, settings, true, true, true, true);
@@ -243,7 +243,7 @@ class GpuStreamingScanTest {
     void concurrentStreamingAndStagedCallsShareOneDevice() throws Exception {
         final var settings = lookup.lookupOrThrow(Registries.NOISE_SETTINGS)
                 .getOrThrow(NoiseGeneratorSettings.OVERWORLD).value();
-        final var state = RandomState.create(lookup.lookupOrThrow(Registries.NOISE), 42L, settings);
+        final var state = RandomState.createForTesting(lookup.lookupOrThrow(Registries.NOISE), 42L, settings);
         final var staged = GpuHeightScan26.create(state, settings, true, true, true, false);
         Assumptions.assumeTrue(staged != null, "Vulkan unavailable");
         final var streaming = GpuHeightScan26.create(state, settings, true, true, true, true);
@@ -285,14 +285,14 @@ class GpuStreamingScanTest {
     void failedStreamingCompilationKeepsStagedGpuPath() {
         final var settings = lookup.lookupOrThrow(Registries.NOISE_SETTINGS)
                 .getOrThrow(NoiseGeneratorSettings.OVERWORLD).value();
-        final var state = RandomState.create(lookup.lookupOrThrow(Registries.NOISE), 42L, settings);
+        final var state = RandomState.createForTesting(lookup.lookupOrThrow(Registries.NOISE), 42L, settings);
         final var graph = DensityGraph26.build(state, settings.noiseRouter().finalDensity());
         final var interpolations = GpuHeightScan26.outermostInterpolations(graph);
         for (int i = 0; i < interpolations.size(); i++) interpolations.get(i).gpuRootIndex = i;
         final var fillers = interpolations.stream().map(n -> n.in.get(0)).toList();
-        final var kernel = GlslGenerator26.generateMultiLazyUnbounded(fillers);
+        final var kernel = GlslGenerator26.generateCornerGrid(fillers, true);
         final var upper = GlslGenerator26.generateUpperScan(interpolations, graph.root());
-        final var columns = GlslGenerator26.generateColumnCached(
+        final var columns = GlslGenerator26.generateColumnCachedGrid(
                 fillers, GlslGenerator26.yInvariantNodes(kernel.nodes()));
         final var invalid = new GlslGenerator26.Kernel(
                 "#version 450\n#error streaming scan test failure\nvoid main() {}\n",
@@ -339,7 +339,7 @@ class GpuStreamingScanTest {
     void measureStreamingAgainstStagedColumnCache() {
         final var settings = lookup.lookupOrThrow(Registries.NOISE_SETTINGS)
                 .getOrThrow(NoiseGeneratorSettings.OVERWORLD).value();
-        final var state = RandomState.create(lookup.lookupOrThrow(Registries.NOISE), 10292992L, settings);
+        final var state = RandomState.createForTesting(lookup.lookupOrThrow(Registries.NOISE), 10292992L, settings);
         final var graph = DensityGraph26.build(state, settings.noiseRouter().finalDensity());
         final var kernel = GlslGenerator26.generateStreamingScan(
                 GpuHeightScan26.outermostInterpolations(graph), graph.root());

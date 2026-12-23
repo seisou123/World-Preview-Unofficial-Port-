@@ -95,7 +95,7 @@ public class SearchResultsList extends BaseObjectSelectionList<SearchResultsList
         }
 
         @Override
-        public void extractContent(GuiGraphicsExtractor guiGraphics, int mouseX, int mouseY, boolean hovered, float partialTick) {
+        public void extractContent(GuiGraphicsExtractor guiGraphics, boolean hovered) {
             int top = getContentY();
             int left = getContentX();
             String text = current ? "§a● " + primaryText() : primaryText();

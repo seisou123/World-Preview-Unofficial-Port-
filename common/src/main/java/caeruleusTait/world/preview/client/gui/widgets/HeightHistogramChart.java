@@ -55,7 +55,7 @@ public final class HeightHistogramChart extends AbstractWidget {
     }
 
     @Override
-    protected void extractWidgetRenderState(GuiGraphicsExtractor graphics, int mouseX, int mouseY, float partialTick) {
+    protected void extractWidgetRenderState(GuiGraphicsExtractor graphics) {
         Font font = Minecraft.getInstance().font;
         graphics.fill(getX(), getY(), getX() + width, getY() + height, 0xAA101418);
         graphics.text(font, TITLE, getX() + 6, getY() + 6, 0xFFFFFFFF);
@@ -102,6 +102,8 @@ public final class HeightHistogramChart extends AbstractWidget {
             graphics.text(font, marker.label(), labelX, top + m * MARKER_LABEL_ROW, marker.color());
         }
 
+        int mouseX = graphics.mouseX();
+        int mouseY = graphics.mouseY();
         if (mouseX >= left && mouseX < right && mouseY >= barsTop && mouseY <= bottom) {
             int index = (int) ((mouseX - left) * n / (right - left));
             index = Math.min(n - 1, Math.max(0, index));

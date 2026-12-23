@@ -1,5 +1,5 @@
 name: Bug Report
-description: File a bug report for the community fork (Minecraft 26.3)
+description: File a bug report for the community fork (Minecraft 26.4 / 26.4.1)
 labels: ["bug"]
 body:
   - type: markdown
@@ -10,7 +10,7 @@ body:
         Please provide as much information as possible in order to help us address your issue!
 
         This tracker belongs to the **community fork** of World Preview, which supports Minecraft
-        **1.20.1, 1.21.1, 1.21.11, 26.1.2, 26.2 and 26.3** on **Fabric and NeoForge** (1.20.1 ships on **Forge**). If you are running the original
+        **26.4 and 26.4.1** on **Fabric** and **26.4.1** on **NeoForge**. If you are running the original
         mod (rather than this fork) on Minecraft 1.21 or older, please report your issue to the
         [original project](https://modrinth.com/mod/world-preview) instead.
   - type: textarea
@@ -28,6 +28,8 @@ body:
       description: Which Minecraft version are you using?
       multiple: false
       options:
+        - "26.4.1"
+        - "26.4"
         - "26.3"
         - "26.2"
         - "26.1.2"

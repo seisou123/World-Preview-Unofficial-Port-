@@ -5,12 +5,11 @@ package caeruleusTait.world.preview.client.gui.screens;
 import caeruleusTait.world.preview.backend.WorkManager;
 import caeruleusTait.world.preview.backend.analysis.LightweightSeedSampler;
 import caeruleusTait.world.preview.backend.analysis.WorldgenContext;
+import caeruleusTait.world.preview.backend.worker.SampleUtils;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.Identifier;
 import net.minecraft.world.level.LevelHeightAccessor;
-import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
-import net.minecraft.world.level.levelgen.RandomState;
 import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager;
 import org.jetbrains.annotations.Nullable;
 
@@ -124,20 +123,8 @@ final class StructureProbeService {
                 return null;
             }
             final long seed = worldgenContext.seed();
-            RandomState randomState;
-            if (chunkGenerator instanceof NoiseBasedChunkGenerator noiseBasedChunkGenerator) {
-                randomState = RandomState.create(
-                    compositeRegistryAccess.lookupOrThrow(Registries.NOISE),
-                    seed,
-                    noiseBasedChunkGenerator.generatorSettings().value()
-                );
-            } else {
-                randomState = RandomState.create(
-                    compositeRegistryAccess.lookupOrThrow(Registries.NOISE),
-                    seed,
-                    caeruleusTait.world.preview.backend.worker.SampleUtils.fallbackNoiseSettings(compositeRegistryAccess)
-                );
-            }
+            final var randomState = SampleUtils.createRandomState(
+                    compositeRegistryAccess, seed, chunkGenerator, probeHeight);
             return new LightweightSeedSampler(
                     biomeSource, chunkGenerator, probeRegistries, randomState, seed, probeHeight, probeTemplates);
         } catch (RuntimeException e) {

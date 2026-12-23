@@ -1,5 +1,5 @@
 plugins {
-	id 'net.fabricmc.fabric-loom' version '1.17.21'
+	id 'net.fabricmc.fabric-loom' version '1.20.2'
 	id 'maven-publish'
 }
 
@@ -74,15 +74,20 @@ sourceSets {
 	}
 	
 	processResources {
-	inputs.property "version", project.version
+	def replaceProperties = [
+			version       : project.version,
+			loader_version: project.loader_version,
+	]
+	inputs.properties replaceProperties
 
 	filesMatching("fabric.mod.json") {
-		expand "version": project.version
+		expand replaceProperties
 	}
 }
 
 tasks.withType(JavaCompile).configureEach {
-	it.options.release = 25
+	options.release = project.java_version as int
+	options.encoding = 'UTF-8'
 }
 
 java {
@@ -92,7 +97,13 @@ java {
 	withSourcesJar()
 
 	toolchain {
-		languageVersion = JavaLanguageVersion.of(25)
+		languageVersion = JavaLanguageVersion.of(project.java_version as int)
+	}
+}
+
+tasks.named('sourcesJar') {
+	from(rootProject.file('LICENSE')) {
+		rename { "${it}_${project.base.archivesName.get()}" }
 	}
 }
 
@@ -137,8 +148,8 @@ tasks.register('devJar', Jar) {
 	}
 }
 
-// The default build produces the main remapped JAR, the un-remapped dev JAR
-// and the sources jar (via withSourcesJar). sourcesZip stays on-demand.
+// The default build produces the main JAR, dev JAR and sources JAR.
+// Minecraft 26.4 uses official names at runtime; sourcesZip stays on demand.
 tasks.named('build') {
 	dependsOn 'devJar'
 }

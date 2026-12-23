@@ -13,6 +13,10 @@ import net.minecraft.server.WorldLoader;
 import net.minecraft.server.packs.repository.PackRepository;
 import net.minecraft.server.packs.repository.ServerPacksSource;
 import net.minecraft.server.packs.resources.CloseableResourceManager;
+import net.minecraft.server.packs.resources.MultiPackResourceManager;
+import net.minecraft.server.packs.PackResources;
+import net.minecraft.server.packs.PackType;
+import net.minecraft.server.packs.repository.Pack;
 import net.minecraft.server.permissions.PermissionSet;
 import net.minecraft.util.FileUtil;
 import net.minecraft.util.Util;
@@ -28,16 +32,18 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.LinkOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.stream.Stream;
+import java.util.concurrent.TimeUnit;
 
 import static caeruleusTait.world.preview.WorldPreview.LOGGER;
 
@@ -67,7 +73,7 @@ import static caeruleusTait.world.preview.WorldPreview.LOGGER;
  */
 public final class PreviewRuntimeCache {
 
-    /** One built dummy runtime. Owned by the cache until replaced. */
+    /** One built dummy runtime. A private candidate or the cache owns its initial reference. */
     public static final class Entry implements AutoCloseable {
         private final String fingerprint;
         private final Path tempDir;
@@ -75,7 +81,9 @@ public final class PreviewRuntimeCache {
         private final PackRepository packRepository;
         private final CloseableResourceManager resourceManager;
         private final ReloadableServerResources serverResources;
-        private final ExecutorService loadExecutor;
+        private final Runnable disposal;
+        private int references = 1; // candidate/cache owner plus sampler borrowers
+        private boolean retired;
 
         private Entry(
                 String fingerprint,
@@ -83,8 +91,7 @@ public final class PreviewRuntimeCache {
                 LevelStorageSource.LevelStorageAccess levelStorageAccess,
                 PackRepository packRepository,
                 CloseableResourceManager resourceManager,
-                ReloadableServerResources serverResources,
-                ExecutorService loadExecutor
+                ReloadableServerResources serverResources
         ) {
             this.fingerprint = fingerprint;
             this.tempDir = tempDir;
@@ -92,7 +99,33 @@ public final class PreviewRuntimeCache {
             this.packRepository = packRepository;
             this.resourceManager = resourceManager;
             this.serverResources = serverResources;
-            this.loadExecutor = loadExecutor;
+            this.disposal = () -> disposeBuild(tempDir, levelStorageAccess, resourceManager);
+        }
+
+        // Headless lifecycle seam: no Minecraft instance or temp-world I/O.
+        Entry(String fingerprint, Runnable disposal) {
+            this.fingerprint = fingerprint;
+            this.tempDir = null;
+            this.levelStorageAccess = null;
+            this.packRepository = null;
+            this.resourceManager = null;
+            this.serverResources = null;
+            this.disposal = disposal;
+        }
+
+        synchronized Entry retain() {
+            if (references == 0) throw new IllegalStateException("Preview runtime is closed");
+            references++;
+            return this;
+        }
+
+        public void release() {
+            if (dropReference()) disposal.run();
+        }
+
+        private synchronized boolean dropReference() {
+            if (references == 0) throw new IllegalStateException("Preview runtime already released");
+            return --references == 0;
         }
 
         public Path tempDir() {
@@ -117,94 +150,172 @@ public final class PreviewRuntimeCache {
 
         /** Selected pack ids, for the log line. */
         String describePacks() {
-            return String.join(",", packRepository.getSelectedIds());
+            return packRepository == null ? "" : String.join(",", packRepository.getSelectedIds());
         }
 
         @Override
         public void close() {
-            loadExecutor.shutdownNow();
-            try {
-                resourceManager.close();
-            } catch (Exception e) {
-                LOGGER.warn("Failed to close cached preview resource manager", e);
-            }
-            try {
-                levelStorageAccess.close();
-            } catch (Exception e) {
-                LOGGER.warn("Failed to close cached preview level storage", e);
-            }
-            SampleUtils.deleteDirectoryLegacyIO(tempDir.toFile());
+            synchronized (this) { if (retired) return; retired = true; }
+            release();
         }
+
     }
 
-    private static final PreviewRuntimeCache INSTANCE = new PreviewRuntimeCache();
+    private static final ExecutorService RETIREMENT = Executors.newSingleThreadExecutor(work -> {
+        Thread thread = new Thread(work, "world-preview-runtime-retirement");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private static final PreviewRuntimeCache INSTANCE = new PreviewRuntimeCache(RETIREMENT);
 
     static {
-        // The cached temp world and its session lock outlive the preview screen
-        // by design; release them when the process ends so the directory does
-        // not accumulate in the OS temp folder across game sessions.
         try {
             Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-                try {
-                    INSTANCE.invalidate();
-                } catch (Throwable ignored) {
-                    // Shutdown must never fail because of cleanup.
+                try { INSTANCE.invalidate(); }
+                finally {
+                    RETIREMENT.shutdown();
+                    try { RETIREMENT.awaitTermination(5, TimeUnit.SECONDS); }
+                    catch (InterruptedException e) { Thread.currentThread().interrupt(); }
                 }
             }, "world-preview-runtime-cache-cleanup"));
         } catch (IllegalStateException ignored) {
-            // Already shutting down; nothing to clean up.
+            // Already shutting down.
         }
     }
 
-    public static PreviewRuntimeCache get() {
-        return INSTANCE;
-    }
+    public static PreviewRuntimeCache get() { return INSTANCE; }
 
+    // No builds or disposal in this critical section: acceptance runs on EDT.
+    private final Object stateLock = new Object();
+    private final Object legacyBuildLock = new Object();
+    private final Executor retirement;
     private Entry current;
 
-    private PreviewRuntimeCache() {
+    PreviewRuntimeCache(Executor retirement) { this.retirement = retirement; }
+
+    /** Standalone callers keep immediate publication and legacy build serialization. */
+    public Entry acquire(String fingerprint, EntryBuilder builder) throws IOException {
+        return acquireImmediate(fingerprint, builder, false);
     }
 
-    /**
-     * Returns the runtime for {@code fingerprint}, building it with
-     * {@code builder} when the cached one was built from different inputs.
-     *
-     * <p>Called from the background setup executor; the lock is held across a
-     * build so parallel callers cannot build duplicates.</p>
-     */
-    public synchronized Entry acquire(String fingerprint, EntryBuilder builder) throws IOException {
-        final Entry cached = current;
-        if (cached != null && cached.fingerprint.equals(fingerprint)) {
-            LOGGER.info("[WP-Cache] reusing preview runtime ({}), packs: {}", shortFingerprint(fingerprint), cached.describePacks());
-            return cached;
-        }
+    public Entry acquireBorrowed(String fingerprint, EntryBuilder builder) throws IOException {
+        return acquireImmediate(fingerprint, builder, true);
+    }
 
-        final long startNanos = System.nanoTime();
-        final Entry fresh = builder.build(fingerprint);
-        current = fresh;
-        LOGGER.info("[WP-Cache] built preview runtime in {} ms ({}), packs: {}",
-                (System.nanoTime() - startNanos) / 1_000_000L, shortFingerprint(fingerprint), fresh.describePacks());
-        if (cached != null) {
-            cached.close();
+    private Entry acquireImmediate(String fingerprint, EntryBuilder builder, boolean borrowed) throws IOException {
+        synchronized (legacyBuildLock) {
+            Entry hit = cached(fingerprint, borrowed);
+            if (hit != null) return hit;
+            Entry fresh = buildEntry(fingerprint, builder);
+            Entry result;
+            Entry retired;
+            synchronized (stateLock) {
+                if (matches(current, fingerprint)) {
+                    result = current;
+                    retired = fresh;
+                } else {
+                    retired = current;
+                    current = result = fresh;
+                }
+                if (borrowed) result.retain();
+            }
+            if (retired != null) retireLater(retired::close);
+            return result;
         }
+    }
+
+    private static Entry buildEntry(String fingerprint, EntryBuilder builder) throws IOException {
+        long start = System.nanoTime();
+        Entry fresh = builder.build(fingerprint);
+        LOGGER.info("[WP-Cache] built preview runtime in {} ms ({}), packs: {}",
+                (System.nanoTime() - start) / 1_000_000L, shortFingerprint(fingerprint), fresh.describePacks());
         return fresh;
     }
 
-    /**
-     * Whether {@link #acquire} would return an existing runtime for these
-     * inputs.  Purely informational (the overlay stage label); the decision
-     * that matters is made inside {@link #acquire}.
-     */
-    public synchronized boolean isCached(String fingerprint) {
-        return current != null && current.fingerprint.equals(fingerprint);
+    private @Nullable Entry cached(String fingerprint, boolean borrowed) {
+        synchronized (stateLock) {
+            return matches(current, fingerprint) ? (borrowed ? current.retain() : current) : null;
+        }
     }
 
-    /** Drops the cached runtime; the next acquire always rebuilds. */
-    public synchronized void invalidate() {
-        final Entry cached = current;
-        current = null;
-        if (cached != null) {
-            cached.close();
+    private static boolean matches(@Nullable Entry entry, String fingerprint) {
+        return entry != null && entry.fingerprint.equals(fingerprint);
+    }
+
+    public boolean isCached(String fingerprint) { return cached(fingerprint, false) != null; }
+
+    public void invalidate() {
+        Entry retired;
+        synchronized (stateLock) { retired = current; current = null; }
+        if (retired != null) retired.close();
+    }
+
+    /** Last-reference I/O is asynchronous, even if the sampler is closed on EDT. */
+    public void releaseBorrowed(Entry entry) {
+        if (entry.dropReference()) retireLater(entry.disposal);
+    }
+
+    private void retireLater(Runnable disposal) {
+        try { retirement.execute(disposal); }
+        catch (java.util.concurrent.RejectedExecutionException shuttingDown) {
+            Thread.startVirtualThread(disposal);
+        }
+    }
+
+    public Setup beginSetup() { return new Setup(); }
+
+    /** One UI setup owns a private miss. The sampler takes a separate borrow. */
+    public final class Setup implements AutoCloseable {
+        private Entry candidate;
+        private boolean started;
+        private boolean finished;
+
+        private Setup() {}
+
+        public Entry borrow(String fingerprint, EntryBuilder builder, boolean cacheEnabled) throws IOException {
+            synchronized (this) {
+                if (finished || started) throw new IllegalStateException("Preview runtime setup already used");
+                started = true;
+                Entry hit = cacheEnabled ? cached(fingerprint, true) : null;
+                if (hit != null) return hit;
+            }
+            Entry fresh = buildEntry(fingerprint, builder);
+            synchronized (this) {
+                if (!finished) {
+                    if (cacheEnabled) candidate = fresh;
+                    Entry borrower = fresh.retain();
+                    if (!cacheEnabled) retireLater(fresh::close);
+                    return borrower;
+                }
+            }
+            retireLater(fresh::close);
+            throw new java.util.concurrent.CancellationException("Preview runtime setup closed during build");
+        }
+
+        /** Called only under the winning revision/close gate. No file I/O. */
+        public synchronized void accept() {
+            if (finished) return;
+            finished = true;
+            Entry fresh = candidate;
+            candidate = null;
+            if (fresh == null) return; // Do not republish a hit or an uncached borrow.
+            Entry retired;
+            synchronized (stateLock) {
+                if (matches(current, fresh.fingerprint)) retired = fresh;
+                else {
+                    retired = current;
+                    current = fresh;
+                }
+            }
+            if (retired != null) retireLater(retired::close);
+        }
+
+        @Override public synchronized void close() {
+            if (finished) return;
+            finished = true;
+            Entry abandoned = candidate;
+            candidate = null;
+            if (abandoned != null) retireLater(abandoned::close);
         }
     }
 
@@ -217,21 +328,36 @@ public final class PreviewRuntimeCache {
     // Fingerprinting
     // ------------------------------------------------------------------
 
-    /**
-     * Fingerprint of everything the dummy runtime is built from: the datapack
-     * files (relative path, size, modification time), the requested pack
-     * selection, the enabled feature flags and the registry key set.
-     *
-     * <p>The seed, dimension and view settings are deliberately absent — they
-     * do not change the loaded runtime, only what is sampled from it.</p>
-     */
+    /** Compatibility entry point. Prepared production callers already have a frozen revision. */
     public static String fingerprint(
             @Nullable Path dataPackDir,
             WorldDataConfiguration configuration,
             LayeredRegistryAccess<RegistryLayer> registryAccess
     ) {
+        try (UserPackSnapshot snapshot = UserPackSnapshot.capture(dataPackDir)) {
+            return fingerprintForRevision(snapshot.revision(), configuration, registryAccess);
+        } catch (IOException e) {
+            throw new java.io.UncheckedIOException("Unable to fingerprint source user packs", e);
+        }
+    }
+
+    /** Seed, dimension and display settings deliberately do not enter the runtime key. */
+    public static String fingerprintForRevision(UserPackRevision revision,
+            WorldDataConfiguration configuration, LayeredRegistryAccess<RegistryLayer> registryAccess) {
+        return fingerprint(revision, null, configuration, registryAccess);
+    }
+
+    public static String fingerprintForInputs(PreviewRuntimeInputs inputs, WorldDataConfiguration configuration,
+            LayeredRegistryAccess<RegistryLayer> registryAccess) {
+        return fingerprint(inputs.revision(), inputs.selectedPackIds(), configuration, registryAccess);
+    }
+
+    private static String fingerprint(UserPackRevision revision, @Nullable List<String> selected,
+            WorldDataConfiguration configuration, LayeredRegistryAccess<RegistryLayer> registryAccess) {
         final MessageDigest digest = sha256();
-        feedDataPacks(digest, dataPackDir);
+        feed(digest, "runtime-user-packs-v1");
+        feed(digest, revision.canonicalSourceRoot());
+        feed(digest, revision.contentDigest());
         feed(digest, "config");
         for (String enabled : configuration.dataPacks().getEnabled()) {
             feed(digest, "e:" + enabled);
@@ -245,6 +371,8 @@ public final class PreviewRuntimeCache {
         for (String flag : flags) {
             feed(digest, "f:" + flag);
         }
+        feed(digest, selected == null ? "legacy-selection" : "prepared-selection");
+        if (selected != null) selected.forEach(id -> feed(digest, "s:" + id));
         feed(digest, "registries");
         final List<String> registries = registryAccess.compositeAccess().listRegistryKeys()
                 .map(key -> key.identifier().toString())
@@ -254,31 +382,6 @@ public final class PreviewRuntimeCache {
             feed(digest, "r:" + registry);
         }
         return HexFormat.of().formatHex(digest.digest());
-    }
-
-    private static void feedDataPacks(MessageDigest digest, @Nullable Path dataPackDir) {
-        if (dataPackDir == null || !Files.isDirectory(dataPackDir)) {
-            feed(digest, "<none>");
-            return;
-        }
-        final List<String> entries = new ArrayList<>();
-        try (Stream<Path> stream = Files.walk(dataPackDir)) {
-            stream.filter(path -> !path.equals(dataPackDir)).forEach(path -> {
-                final String relative = dataPackDir.relativize(path).toString().replace('\\', '/');
-                try {
-                    final BasicFileAttributes attributes = Files.readAttributes(path, BasicFileAttributes.class);
-                    entries.add(relative + '\u0000' + attributes.size() + '\u0000'
-                            + attributes.lastModifiedTime().toMillis());
-                } catch (IOException e) {
-                    entries.add(relative + "\u0000?");
-                }
-            });
-        } catch (IOException e) {
-            feed(digest, "<unreadable:" + dataPackDir + ">");
-            return;
-        }
-        Collections.sort(entries);
-        entries.forEach(entry -> feed(digest, entry));
     }
 
     private static void feed(MessageDigest digest, String value) {
@@ -313,10 +416,22 @@ public final class PreviewRuntimeCache {
             DataFixer dataFixer,
             LayeredRegistryAccess<RegistryLayer> layeredRegistryAccess
     ) throws IOException {
+        try (UserPackSnapshot snapshot = UserPackSnapshot.capture(sourceDataPacks)) {
+            return buildPrepared(fingerprint, new PreviewRuntimeInputs(snapshot), configuration, dataFixer, layeredRegistryAccess);
+        }
+    }
+
+    public static Entry buildPrepared(String fingerprint, PreviewRuntimeInputs inputs,
+            WorldDataConfiguration configuration, DataFixer dataFixer,
+            LayeredRegistryAccess<RegistryLayer> layeredRegistryAccess) throws IOException {
+        // The build owns its copied files independently of the source snapshot.
+
         final Path tempDir = Files.createTempDirectory("world_preview");
         LevelStorageSource.LevelStorageAccess access = null;
         CloseableResourceManager resourceManager = null;
         final ExecutorService loadExecutor = Executors.newSingleThreadExecutor();
+        final var reloadTasks = new PreviewReloadTasks();
+        boolean observing = false;
         boolean success = false;
         try {
             final LevelStorageSource levelStorageSource = new LevelStorageSource(
@@ -330,66 +445,114 @@ public final class PreviewRuntimeCache {
             PreviewSetupProgress.stage(PreviewSetupProgress.Stage.DATAPACKS);
             final Path dataPackDir = access.getLevelPath(LevelResource.DATAPACK_DIR);
             FileUtil.createDirectoriesSafe(dataPackDir);
-            if (sourceDataPacks != null) {
-                try (Stream<Path> stream = Files.walk(sourceDataPacks)) {
-                    stream.filter(path -> !path.equals(sourceDataPacks)).forEach(path -> {
-                        try {
-                            Util.copyBetweenDirs(sourceDataPacks, dataPackDir, path);
-                        } catch (IOException e) {
-                            LOGGER.error("Failed to copy datapack entry {} into the preview world", path, e);
-                        }
-                    });
-                }
+            try (var lease = inputs.retain()) {
+                copyFrozenPacks(inputs.sourceDirectory(), dataPackDir);
             }
 
             PreviewSetupProgress.stage(PreviewSetupProgress.Stage.RESOURCES);
-            final PackRepository packRepository = ServerPacksSource.createPackRepository(access);
-            resourceManager = new WorldLoader.PackConfig(packRepository, configuration, false, false)
-                    .createResourceManager()
-                    .getSecond();
+            List<Pack> builtins = inputs.builtins();
+            if (builtins.isEmpty() && inputs.selectedPackIds() == null) {
+                PackRepository normal = ServerPacksSource.createPackRepository(access);
+                normal.reload();
+                builtins = PreviewPackRepository.builtinPacks(normal);
+            }
+            final PackRepository packRepository = PreviewPackRepository.create(dataPackDir, builtins, null);
+            if (inputs.selectedPackIds() == null) {
+                resourceManager = new WorldLoader.PackConfig(packRepository, configuration, false, false)
+                        .createResourceManager().getSecond();
+            } else {
+                // Replay the sandbox's effective selection. Re-running PackConfig with
+                // initMode=false could otherwise choose a different feature/pack stack.
+                packRepository.reload();
+                packRepository.setSelected(configuration.dataPacks().getEnabled());
+                var selected = packRepository.getSelectedPacks().stream().map(Pack::getId).toList();
+                if (!selected.equals(inputs.selectedPackIds())) {
+                    throw new IOException("Frozen preview pack selection differs from sandbox: expected "
+                            + inputs.selectedPackIds() + ", got " + selected);
+                }
+                List<PackResources> packs = packRepository.openAllSelected();
+                try { resourceManager = new MultiPackResourceManager(PackType.SERVER_DATA, packs); }
+                catch (RuntimeException | Error failed) {
+                    for (PackResources pack : packs) {
+                        try { pack.close(); }
+                        catch (RuntimeException cleanup) { failed.addSuppressed(cleanup); }
+                    }
+                    throw failed;
+                }
+            }
 
             final ReloadableServerResources serverResources;
             try {
-                serverResources = ReloadableServerResources.loadResources(
+                Executor reloadExecutor = reloadTasks.wrap(Util.backgroundExecutor());
+                Executor applyExecutor = reloadTasks.wrap(loadExecutor);
+                var loading = reloadTasks.observeResult(ReloadableServerResources.loadResources(
                         resourceManager,
                         layeredRegistryAccess,
                         List.of(),
                         configuration.enabledFeatures(),
                         Commands.CommandSelection.DEDICATED,
                         PermissionSet.NO_PERMISSIONS,
-                        loadExecutor,
-                        loadExecutor
-                ).get();
+                        reloadExecutor,
+                        applyExecutor
+                ));
+                observing = true;
+                serverResources = loading.get();
+                // A returned Entry may immediately be retired. Don't transfer it
+                // until its last reload command has stopped using the manager.
+                reloadTasks.drained().toCompletableFuture().get();
+                loadExecutor.shutdown();
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 throw new IOException("Interrupted while loading preview server resources", e);
-            } catch (java.util.concurrent.ExecutionException e) {
+            } catch (ExecutionException e) {
                 throw new IOException("Failed to load preview server resources", e.getCause() != null ? e.getCause() : e);
             }
 
-            final Entry entry = new Entry(
-                    fingerprint, tempDir, access, packRepository, resourceManager, serverResources, loadExecutor);
+            final Entry entry = new Entry(fingerprint, tempDir, access, packRepository, resourceManager, serverResources);
             success = true;
             return entry;
         } finally {
             if (!success) {
-                loadExecutor.shutdownNow();
-                if (resourceManager != null) {
-                    try {
-                        resourceManager.close();
-                    } catch (Exception e) {
-                        LOGGER.warn("Failed to close preview resource manager after failed build", e);
-                    }
-                }
-                if (access != null) {
-                    try {
-                        access.close();
-                    } catch (Exception e) {
-                        LOGGER.warn("Failed to close preview level storage after failed build", e);
-                    }
-                }
-                SampleUtils.deleteDirectoryLegacyIO(tempDir.toFile());
+                if (!observing) reloadTasks.finishRegistration();
+                var manager = resourceManager;
+                var storage = access;
+                // The public result can fail while another listener is still using
+                // the manager or waiting in our executor. Never drop its commands.
+                reloadTasks.drained().thenRun(() -> INSTANCE.retireLater(() -> {
+                    loadExecutor.shutdown();
+                    disposeBuild(tempDir, storage, manager);
+                }));
             }
+        }
+    }
+
+    private static void disposeBuild(Path tempDir, @Nullable LevelStorageSource.LevelStorageAccess access,
+            @Nullable CloseableResourceManager resources) {
+        if (resources != null) {
+            try { resources.close(); }
+            catch (Exception e) { LOGGER.warn("Failed to close preview resource manager", e); }
+        }
+        if (access != null) {
+            try { access.close(); }
+            catch (Exception e) { LOGGER.warn("Failed to close preview level storage", e); }
+        }
+        SampleUtils.deleteDirectoryLegacyIO(tempDir.toFile());
+    }
+
+    /** Copy only our frozen tree. Any I/O failure aborts the whole runtime build. */
+    static void copyFrozenPacks(Path source, Path target) throws IOException {
+        try (var paths = Files.walk(source)) {
+            var entries = paths.iterator();
+            while (entries.hasNext()) {
+                if (Thread.currentThread().isInterrupted()) throw new IOException("Interrupted copying preview user packs");
+                Path path = entries.next();
+                Path destination = target.resolve(source.relativize(path));
+                if (Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) Files.createDirectories(destination);
+                else if (Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) Files.copy(path, destination);
+                else throw new IOException("Unexpected entry in frozen user packs: " + path);
+            }
+        } catch (java.io.UncheckedIOException e) {
+            throw e.getCause();
         }
     }
 }

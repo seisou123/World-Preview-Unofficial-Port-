@@ -29,7 +29,7 @@ import java.util.function.Predicate;
  *
  * <p>The density field is evaluated with {@code sampleVolume} over Y slabs
  * ({@link BulkDensityScan}), not with per-block {@code sampleValue}: the
- * compiled {@code InterpolatedFunction} sampler recomputes its eight cell
+ * compiled {@code UpscaleFunction} sampler recomputes its eight cell
  * corners on every non-corner {@code sampleValue} call, while the volume path
  * evaluates each cell corner once and fills the block positions linearly.
  * With the empty aquifer the scan only needs {@code density > 0}, so no block
@@ -114,7 +114,7 @@ public class HeightmapWorkUnit extends WorkUnit {
         // column can ever resolve; publishing the sentinels keeps the exact
         // behaviour of the old per-block loop (which tested the real state).
         final Predicate<BlockState> opaque = Heightmap.Types.OCEAN_FLOOR_WG.isOpaque();
-        if (!opaque.test(noiseGeneratorSettings.defaultBlock())) {
+        if (!opaque.test(SampleUtils.previewSolidBlock(noiseGeneratorSettings))) {
             for (int idx = 0; idx < count; ++idx) {
                 mutableBlockPos.set(xs[idx], 0, zs[idx]);
                 sampler.expandRaw(mutableBlockPos, Short.MIN_VALUE, res);

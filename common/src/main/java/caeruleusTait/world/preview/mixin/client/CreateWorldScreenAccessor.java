@@ -7,6 +7,7 @@ import net.minecraft.client.gui.screens.worldselection.CreateWorldScreen;
 import net.minecraft.server.packs.repository.PackRepository;
 import net.minecraft.world.level.WorldDataConfiguration;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.gen.Accessor;
 import org.spongepowered.asm.mixin.gen.Invoker;
 
 import java.nio.file.Path;
@@ -19,5 +20,8 @@ public interface CreateWorldScreenAccessor {
 
     @Invoker
     Path invokeGetOrCreateTempDataPackDir();
+
+    @Accessor("tempDataPackDir")
+    @org.jetbrains.annotations.Nullable Path worldPreviewSourcePackDirectory();
 
 }

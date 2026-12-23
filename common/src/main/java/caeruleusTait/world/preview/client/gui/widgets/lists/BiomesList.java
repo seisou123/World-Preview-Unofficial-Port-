@@ -229,7 +229,7 @@ public class BiomesList extends BaseObjectSelectionList<BiomesList.BiomeEntry> {
         }
 
                 @Override
-        public void extractContent(@NotNull GuiGraphicsExtractor guiGraphicsExtractor, int mouseX, int mouseY, boolean hovered, float partialTick) {
+        public void extractContent(@NotNull GuiGraphicsExtractor guiGraphicsExtractor, boolean hovered) {
             int top = getContentY();
             int left = getContentX();
             guiGraphicsExtractor.fill(left + 3, top + 1, left + 13, top + 11, nativeColor(color));
@@ -251,7 +251,7 @@ public class BiomesList extends BaseObjectSelectionList<BiomesList.BiomeEntry> {
         public boolean mouseClicked(net.minecraft.client.input.MouseButtonEvent event, boolean doubleClick) {
             if (event.button() == InputConstants.MOUSE_BUTTON_RIGHT && onRightClick != null) {
                 // Right-click: trigger search/stop
-                minecraft.getSoundManager().play(SimpleSoundInstance.forUI(SoundEvents.UI_BUTTON_CLICK, 1.0F));
+                minecraft.getSoundManager().play(SimpleSoundInstance.forUI(SoundEvents.UI_BUTTON_CLICK));
                 onRightClick.accept(this);
                 return true;
             }
@@ -259,7 +259,7 @@ public class BiomesList extends BaseObjectSelectionList<BiomesList.BiomeEntry> {
                 return false;
             }
 
-            minecraft.getSoundManager().play(SimpleSoundInstance.forUI(SoundEvents.UI_BUTTON_CLICK, 1.0F));
+            minecraft.getSoundManager().play(SimpleSoundInstance.forUI(SoundEvents.UI_BUTTON_CLICK));
             boolean isSelected = getSelected() != null && id == getSelected().id;
             if (isSelected && allowDeselecting) {
                 setSelected(null);

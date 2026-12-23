@@ -58,7 +58,7 @@ class HeightSplitGpuTest {
         Assumptions.assumeTrue(gpu != null, "Vulkan unavailable");
         try (gpu) {
             Assumptions.assumeTrue(gpu.supportsFloat64(), "device has no shaderFloat64");
-            final RandomState state = RandomState.create(
+            final RandomState state = RandomState.createForTesting(
                     lookup.lookupOrThrow(Registries.NOISE), SEED, overworld);
             final DensityFunction root = overworld.noiseRouter().finalDensity();
             final DensityGraph26 graph = DensityGraph26.build(state, root);
@@ -201,12 +201,7 @@ class HeightSplitGpuTest {
                             return v0;
                         }
                         final float v1 = grid[column * levels + level + 1];
-                        final float step = (v1 - v0) * 0.125F;
-                        float value = v0;
-                        for (int k = 0; k < inCell; k++) {
-                            value += step;
-                        }
-                        return value;
+                        return DensityGraph26.bulkLinear(v0, v1, inCell, 8);
                     }
                 };
 

@@ -42,7 +42,7 @@ class GpuBandedScanTest {
 
     @Test
     void bandSizesMatchBulkAndMeasureProductionUnit() {
-        final var state = RandomState.create(lookup.lookupOrThrow(Registries.NOISE), 10292992L, overworld);
+        final var state = RandomState.createForTesting(lookup.lookupOrThrow(Registries.NOISE), 10292992L, overworld);
         final var density = state.samplersWithContext(SamplerContext.builder().enableCaches().build())
                 .get(overworld.noiseRouter().finalDensity());
         final var scanner = GpuHeightScan26.create(state, overworld, true, true, true, false);
@@ -82,7 +82,7 @@ class GpuBandedScanTest {
 
     @Test
     void bandingTradeoffAcrossOriginsAndUnitSizes() {
-        final var state = RandomState.create(lookup.lookupOrThrow(Registries.NOISE), 42L, overworld);
+        final var state = RandomState.createForTesting(lookup.lookupOrThrow(Registries.NOISE), 42L, overworld);
         final var scanner = GpuHeightScan26.create(state, overworld, true, true, true, false);
         Assumptions.assumeTrue(scanner != null, "Vulkan unavailable");
         try (scanner) {
@@ -117,7 +117,7 @@ class GpuBandedScanTest {
 
     @Test
     void canceledScanDoesNotDisableScannerAndCloseIsTerminal() {
-        final var state = RandomState.create(lookup.lookupOrThrow(Registries.NOISE), 42L, overworld);
+        final var state = RandomState.createForTesting(lookup.lookupOrThrow(Registries.NOISE), 42L, overworld);
         final var scanner = GpuHeightScan26.create(state, overworld, true, true, true, false);
         Assumptions.assumeTrue(scanner != null, "Vulkan unavailable");
         try {
@@ -133,7 +133,7 @@ class GpuBandedScanTest {
 
     @Test
     void bandsRespectPartialCellsAndEmptyHeightRanges() {
-        final var state = RandomState.create(lookup.lookupOrThrow(Registries.NOISE), 42L, overworld);
+        final var state = RandomState.createForTesting(lookup.lookupOrThrow(Registries.NOISE), 42L, overworld);
         final var density = state.samplersWithContext(SamplerContext.builder().enableCaches().build())
                 .get(overworld.noiseRouter().finalDensity());
         final var scanner = GpuHeightScan26.create(state, overworld, true, true, true, false);

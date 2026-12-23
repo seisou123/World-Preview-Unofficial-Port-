@@ -86,7 +86,7 @@ class GpuScannerRuntimeTest {
 
     @Test
     void sparseOffGridTilesStayOnGpuAndMatchVanilla() {
-        final var state = RandomState.create(lookup.lookupOrThrow(Registries.NOISE), SEED, overworld);
+        final var state = RandomState.createForTesting(lookup.lookupOrThrow(Registries.NOISE), SEED, overworld);
         final var density = state.samplersWithContext(SamplerContext.builder().enableCaches().build())
                 .get(overworld.noiseRouter().finalDensity());
         final var scanner = GpuHeightScan26.create(state, overworld);
@@ -118,7 +118,7 @@ class GpuScannerRuntimeTest {
         for (var key : List.of(NoiseGeneratorSettings.OVERWORLD, NoiseGeneratorSettings.AMPLIFIED)) {
             final var settings = lookup.lookupOrThrow(Registries.NOISE_SETTINGS).getOrThrow(key).value();
             for (long seed : new long[]{SEED, 42L}) {
-                final var state = RandomState.create(lookup.lookupOrThrow(Registries.NOISE), seed, settings);
+                final var state = RandomState.createForTesting(lookup.lookupOrThrow(Registries.NOISE), seed, settings);
                 final var density = state.samplersWithContext(SamplerContext.builder().enableCaches().build())
                         .get(settings.noiseRouter().finalDensity());
                 final var scanner = GpuHeightScan26.create(state, settings);
@@ -151,7 +151,7 @@ class GpuScannerRuntimeTest {
 
     @Test
     void invalidAndCanceledRectanglesDoNotDisableScanner() {
-        final var state = RandomState.create(lookup.lookupOrThrow(Registries.NOISE), 42L, overworld);
+        final var state = RandomState.createForTesting(lookup.lookupOrThrow(Registries.NOISE), 42L, overworld);
         final var scanner = GpuHeightScan26.create(state, overworld);
         Assumptions.assumeTrue(scanner != null, "Vulkan GPU scanner unavailable");
         try (scanner) {
@@ -173,7 +173,7 @@ class GpuScannerRuntimeTest {
 
     @Test
     void warmedRectangularExportKeepsGpuBenefit() {
-        final var state = RandomState.create(lookup.lookupOrThrow(Registries.NOISE), SEED, overworld);
+        final var state = RandomState.createForTesting(lookup.lookupOrThrow(Registries.NOISE), SEED, overworld);
         final var density = state.samplersWithContext(SamplerContext.builder().enableCaches().build())
                 .get(overworld.noiseRouter().finalDensity());
         final var scanner = GpuHeightScan26.create(state, overworld);
@@ -204,30 +204,47 @@ class GpuScannerRuntimeTest {
                                       int stride, int minY, int maxY) {
         final int[] heights = new int[width * height];
         java.util.Arrays.fill(heights, Integer.MIN_VALUE);
-        for (int row = 0; row < height; row++) {
-            for (int column = 0; column < width; column++) {
-                final int index = row * width + column;
-                for (int top = maxY; top >= minY && heights[index] == Integer.MIN_VALUE; top -= 32) {
+        // A single-column volume can use a different axis plan. Keep the real
+        // export's 128-block tile boundaries without expanding sparse gaps.
+        for (int row = 0; row < height;) {
+            int tileZ = z + row * stride;
+            int endRow = row + 1;
+            while (endRow < height && Math.floorDiv(z + endRow * stride, 128) == Math.floorDiv(tileZ, 128)) endRow++;
+            for (int column = 0; column < width;) {
+                int tileX = x + column * stride;
+                int endColumn = column + 1;
+                while (endColumn < width && Math.floorDiv(x + endColumn * stride, 128) == Math.floorDiv(tileX, 128)) endColumn++;
+                int remaining = (endRow - row) * (endColumn - column);
+                for (int top = maxY; top >= minY && remaining > 0; top -= 32) {
                     final int bottom = Math.max(minY, top - 31);
-                    final var volume = new DensityVolume(1, top - bottom + 1, 1,
-                            x + column * stride, bottom, z + row * stride);
+                    final var volume = new DensityVolume(endColumn - column, top - bottom + 1, endRow - row,
+                            tileX, bottom, tileZ, stride, 1, stride);
                     try (ScopedDensityBuffer buffer = density.sampleVolume(volume)) {
-                        for (int y = top; y >= bottom; y--) {
-                            if (buffer.get(y - bottom) > 0.0F) {
-                                heights[index] = y + 1;
-                                break;
+                        for (int iz = row; iz < endRow; iz++) {
+                            for (int ix = column; ix < endColumn; ix++) {
+                                final int index = iz * width + ix;
+                                if (heights[index] != Integer.MIN_VALUE) continue;
+                                for (int y = top; y >= bottom; y--) {
+                                    if (buffer.get(volume.indexUnchecked(ix - column, y - bottom, iz - row)) > 0.0F) {
+                                        heights[index] = y + 1;
+                                        remaining--;
+                                        break;
+                                    }
+                                }
                             }
                         }
                     }
                 }
+                column = endColumn;
             }
+            row = endRow;
         }
         return heights;
     }
 
     @Test
     void runtimeScannerMatchesBulkScan() {
-        final RandomState state = RandomState.create(
+        final RandomState state = RandomState.createForTesting(
                 lookup.lookupOrThrow(Registries.NOISE), SEED, overworld);
         final DensityFunction root = overworld.noiseRouter().finalDensity();
         final GpuHeightScan26 scanner = GpuHeightScan26.create(state, overworld);

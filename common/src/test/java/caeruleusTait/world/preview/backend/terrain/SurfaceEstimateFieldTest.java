@@ -63,7 +63,7 @@ class SurfaceEstimateFieldTest {
 
     @Test
     void lod1ReproducesTheRawBound() {
-        RandomState randomState = RandomState.create(
+        RandomState randomState = RandomState.createForTesting(
                 lookup.lookupOrThrow(Registries.NOISE), SEED, overworld);
         SurfaceEstimateField field = new SurfaceEstimateField(randomState, overworld, 1);
         assertFalse(field.isUnavailable());
@@ -89,7 +89,7 @@ class SurfaceEstimateFieldTest {
 
     @Test
     void samplesStayInsideTheDimensionHeightRange() {
-        RandomState randomState = RandomState.create(
+        RandomState randomState = RandomState.createForTesting(
                 lookup.lookupOrThrow(Registries.NOISE), SEED, overworld);
         SurfaceEstimateField field = new SurfaceEstimateField(randomState, overworld, 2);
         int minY = overworld.noiseSettings().minY();
@@ -112,7 +112,7 @@ class SurfaceEstimateFieldTest {
 
     @Test
     void repeatedReadsAreStable() {
-        RandomState randomState = RandomState.create(
+        RandomState randomState = RandomState.createForTesting(
                 lookup.lookupOrThrow(Registries.NOISE), SEED, overworld);
         SurfaceEstimateField field = new SurfaceEstimateField(randomState, overworld, 1);
         float first = field.sampleQuart(10, 20);
@@ -128,7 +128,7 @@ class SurfaceEstimateFieldTest {
 
     @Test
     void optionalGridProviderPreservesEveryLodAndCpuFallback() {
-        final var state = RandomState.create(lookup.lookupOrThrow(Registries.NOISE), SEED, overworld);
+        final var state = RandomState.createForTesting(lookup.lookupOrThrow(Registries.NOISE), SEED, overworld);
         final var reference = state.samplersWithContext(SamplerContext.builder().enableCaches().build())
                 .get(overworld.noiseRouter().chunkSurfaceLevel());
         for (int lod : new int[]{1, 4}) {
@@ -162,7 +162,7 @@ class SurfaceEstimateFieldTest {
 
     @Test
     void canceledRefillInvalidatesPreviousRegionAndNeverCachesHalfGrid() {
-        final var state = RandomState.create(lookup.lookupOrThrow(Registries.NOISE), SEED, overworld);
+        final var state = RandomState.createForTesting(lookup.lookupOrThrow(Registries.NOISE), SEED, overworld);
         final java.util.concurrent.atomic.AtomicInteger requests = new java.util.concurrent.atomic.AtomicInteger();
         final java.util.concurrent.atomic.AtomicBoolean enabled = new java.util.concurrent.atomic.AtomicBoolean();
         final SurfaceEstimateField field = new SurfaceEstimateField(state, overworld, 4,
@@ -193,7 +193,7 @@ class SurfaceEstimateFieldTest {
         NoiseGeneratorSettings nether = lookup.lookupOrThrow(Registries.NOISE_SETTINGS)
                 .getOrThrow(NoiseGeneratorSettings.NETHER)
                 .value();
-        RandomState randomState = RandomState.create(
+        RandomState randomState = RandomState.createForTesting(
                 lookup.lookupOrThrow(Registries.NOISE), SEED, nether);
         SurfaceEstimateField field = new SurfaceEstimateField(randomState, nether, 1);
 

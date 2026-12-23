@@ -51,7 +51,7 @@ class DensityGraphCensusTest {
 
     @Test
     void printFinalDensityCensus() {
-        RandomState state = RandomState.create(lookup.lookupOrThrow(Registries.NOISE), SEED, overworld);
+        RandomState state = RandomState.createForTesting(lookup.lookupOrThrow(Registries.NOISE), SEED, overworld);
         DensityFunction root = overworld.noiseRouter().finalDensity();
         Map<String, Integer> counts = new TreeMap<>();
         List<DensityFunction> nodes = new ArrayList<>();
@@ -63,8 +63,8 @@ class DensityGraphCensusTest {
         for (DensityFunction node : nodes) {
             String name = node.getClass().getSimpleName();
             switch (name) {
-                case "InterpolatedFunction" -> System.out.println("CENSUS interpolated cells="
-                        + accessor(node, "cellSizeXz") + "x" + accessor(node, "cellSizeY"));
+                case "UpscaleFunction" -> System.out.println("CENSUS upscale axes="
+                        + accessor(node, "x") + "/" + accessor(node, "y") + "/" + accessor(node, "z"));
                 case "UnaryFunction", "RoundFunction", "BinaryFunction" -> System.out.println(
                         "CENSUS " + name + " type=" + accessor(node, "type"));
                 case "SplineFunction" -> System.out.println("CENSUS spline=" + accessor(node, "spline"));

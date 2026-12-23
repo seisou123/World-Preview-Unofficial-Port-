@@ -40,6 +40,7 @@ public final class ProfileChart extends AbstractWidget {
     private static final int TOOLTIP_TEXT = 0xFFFFFFFF;
 
     private ProfileResult result;
+    private boolean hasPlot;
     /** short biome id → ARGB band color; a null return (or null supplier) falls back to {@link #UNKNOWN_BIOME_COLOR}. */
     @Nullable private IntFunction<Integer> biomeColors;
     /** short biome id → display name; a null return (or null supplier) falls back to {@code "biome_<id>"}. */
@@ -57,6 +58,8 @@ public final class ProfileChart extends AbstractWidget {
 
     public void setResult(@Nullable ProfileResult result) {
         this.result = result;
+        // A pending chart with fewer than two samples shows only a status line.
+        hasPlot = result != null && result.points().stream().filter(ProfileHitTest::isValidSample).limit(2).count() == 2;
     }
 
     @Nullable
@@ -92,7 +95,7 @@ public final class ProfileChart extends AbstractWidget {
     }
 
     @Override
-    protected void extractWidgetRenderState(GuiGraphicsExtractor graphics, int mouseX, int mouseY, float partialTick) {
+    protected void extractWidgetRenderState(GuiGraphicsExtractor graphics) {
         graphics.fill(getX(), getY(), getX() + width, getY() + height, 0xAA101418);
         graphics.text(Minecraft.getInstance().font, title, getX() + 6, getY() + 6, 0xFFFFFFFF);
         if (result == null) {
@@ -108,15 +111,13 @@ public final class ProfileChart extends AbstractWidget {
         // height and must not distort the scale.
         int min = Integer.MAX_VALUE;
         int max = Integer.MIN_VALUE;
-        int sampledCount = 0;
         for (ProfilePoint point : points) {
             if (point.state() == AnalysisDataState.SAMPLED) {
-                sampledCount++;
                 min = Math.min(min, point.height());
                 max = Math.max(max, point.height());
             }
         }
-        if (sampledCount < 2) {
+        if (!hasPlot) {
             graphics.text(Minecraft.getInstance().font,
                     result.state() == AnalysisDataState.UNAVAILABLE
                             ? Component.translatable("world_preview.analysis.unavailable")
@@ -179,11 +180,20 @@ public final class ProfileChart extends AbstractWidget {
         }
 
         // Hover tooltip: nearest sample column, clamped box inside the widget.
-        if (mouseX >= left && mouseX <= right && mouseY >= top && mouseY <= bottom) {
-            int index = Math.min(points.size() - 1, Math.max(0,
-                    Math.round((mouseX - left) * (points.size() - 1f) / Math.max(1, right - left))));
-            renderHoverTooltip(graphics, points.get(index), mouseX, mouseY);
+        int mouseX = graphics.mouseX();
+        int mouseY = graphics.mouseY();
+        ProfilePoint hit = hitPoint(mouseX, mouseY);
+        if (hit != null) {
+            renderHoverTooltip(graphics, hit, mouseX, mouseY);
         }
+    }
+
+    /** Returns the shared nearest-column hit used by tooltip and click actions. */
+    @Nullable
+    public ProfilePoint hitPoint(double mouseX, double mouseY) {
+        if (!isVisible() || !hasPlot || width <= 16 || height <= 36) return null;
+        return ProfileHitTest.hitPoint(result, (int) Math.floor(mouseX), (int) Math.floor(mouseY),
+                getX() + 8, getX() + width - 8, getY() + 24, getY() + height - 12);
     }
 
     /** Multi-line self-drawn tooltip box: dark background, 1px border, clamped to the widget. */

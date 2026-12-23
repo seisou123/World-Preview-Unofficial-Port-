@@ -7,12 +7,12 @@ import caeruleusTait.world.preview.client.gui.widgets.lists.BiomesList;
 import com.mojang.blaze3d.platform.InputConstants;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
+import net.minecraft.client.gui.GuiPipeline;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.layouts.FrameLayout;
 import net.minecraft.client.gui.layouts.GridLayout;
 import net.minecraft.client.gui.navigation.ScreenRectangle;
 import net.minecraft.client.gui.screens.Screen;
-import net.minecraft.client.renderer.RenderPipelines;
 import net.minecraft.network.chat.CommonComponents;
 import net.minecraft.resources.Identifier;
 import net.minecraft.util.Mth;
@@ -79,13 +79,13 @@ public class BiomesEditorScreen extends Screen {
     }
 
     @Override
-    public void extractRenderState(GuiGraphicsExtractor guiGraphicsExtractor, int mouseX, int mouseY, float partialTick) {
-        super.extractRenderState(guiGraphicsExtractor, mouseX, mouseY, partialTick);
+    public void extractRenderState(GuiGraphicsExtractor guiGraphicsExtractor) {
+        super.extractRenderState(guiGraphicsExtractor);
         guiGraphicsExtractor.blit(
-                RenderPipelines.GUI_TEXTURED,
+                GuiPipeline.TEXTURED,
                 FOOTER_SEPARATOR,
                 0,
-                (int) Mth.roundToward(this.height - 36 - 2, 2),
+                Mth.roundToward(this.height - 36 - 2, 2),
                 0.0F,
                 0.0F,
                 this.width,
@@ -110,7 +110,7 @@ public class BiomesEditorScreen extends Screen {
         // container does not forward non-primary releases to the focused child.
         BiomesList list = biomesTab.biomesList();
         if (event.button() == InputConstants.MOUSE_BUTTON_MIDDLE
-                && list.visible
+                && list.isVisible()
                 && list.isMouseOver(event.x(), event.y())
                 && list.beginScrollPan(event.y())) {
             listPanActive = true;

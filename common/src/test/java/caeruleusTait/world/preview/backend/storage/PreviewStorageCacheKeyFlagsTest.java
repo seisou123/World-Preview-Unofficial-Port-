@@ -175,6 +175,30 @@ class PreviewStorageCacheKeyFlagsTest {
     }
 
     @Test
+    void terrainPaletteHasItsOwnIndependentScanIdentityBit() {
+        WorldPreviewConfig config = cfg(32, 255, true, false, true);
+        long neither = PreviewStorageCacheManager.configSamplingFlags(config);
+        config.biomeTerrainPalette = true;
+        long palette = PreviewStorageCacheManager.configSamplingFlags(config);
+        assertEquals(1L << 40, neither ^ palette);
+        config.noiseTerrainOverlay = true;
+        long both = PreviewStorageCacheManager.configSamplingFlags(config);
+        assertEquals(1L << 39, palette ^ both);
+        config.biomeTerrainPalette = false;
+        long overlay = PreviewStorageCacheManager.configSamplingFlags(config);
+        assertEquals(1L << 40, overlay ^ both);
+        assertEquals(4, Set.of(neither, palette, overlay, both).size());
+    }
+
+    @Test
+    void fullColumnAndSingleLayerCompletionDoNotShareAKey() {
+        var config = cfg(32, 255, true, false, false);
+        long layerFlags = PreviewStorageCacheManager.configSamplingFlags(config);
+        config.buildFullVertChunk = true;
+        assertEquals(1L << 41, layerFlags ^ PreviewStorageCacheManager.configSamplingFlags(config));
+    }
+
+    @Test
     void overlayFlagDoesNotDisturbTheOtherFields() {
         // Turning the overlay on must not be able to impersonate any other
         // sampling-config combination: the key with bit 39 set must be new.

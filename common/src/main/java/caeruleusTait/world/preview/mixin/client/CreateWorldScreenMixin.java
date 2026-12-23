@@ -2,19 +2,19 @@
 // See CHANGES.md for details.
 package caeruleusTait.world.preview.mixin.client;
 
-import caeruleusTait.world.preview.WorldPreview;
-import caeruleusTait.world.preview.client.gui.screens.PreviewTab;
 import caeruleusTait.world.preview.SpawnOverrideManager;
-import net.minecraft.client.gui.components.tabs.Tab;
-import net.minecraft.client.gui.components.tabs.TabManager;
+import caeruleusTait.world.preview.WorldPreview;
+import caeruleusTait.world.preview.client.WorldPreviewComponents;
+import caeruleusTait.world.preview.client.gui.screens.PreviewTab;
 import net.minecraft.client.gui.components.tabs.MenuTabBar;
+import net.minecraft.client.gui.components.tabs.TabManager;
 import net.minecraft.client.gui.screens.worldselection.CreateWorldScreen;
 import org.jetbrains.annotations.Nullable;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.Slice;
+import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 @Mixin(CreateWorldScreen.class)
@@ -34,19 +34,14 @@ public abstract class CreateWorldScreenMixin {
         }
     }
 
-    @Inject(
-            method = "init",
+    @Redirect(
+            method = "init()V",
             at = @At(
                     value = "INVOKE",
-                    target = "Lnet/minecraft/client/gui/screens/worldselection/CreateWorldScreen;addRenderableWidget(Lnet/minecraft/client/gui/components/events/GuiEventListener;)Lnet/minecraft/client/gui/components/events/GuiEventListener;",
-                    shift = At.Shift.BEFORE
-            ),
-            slice = @Slice(
-                    from = @At("HEAD"),
-                    to = @At(value = "INVOKE", target = "Lnet/minecraft/client/gui/layouts/HeaderAndFooterLayout;addToFooter(Lnet/minecraft/client/gui/layouts/LayoutElement;)Lnet/minecraft/client/gui/layouts/LayoutElement;")
+                    target = "Lnet/minecraft/client/gui/components/tabs/MenuTabBar$Builder;build()Lnet/minecraft/client/gui/components/tabs/MenuTabBar;"
             )
     )
-    private void appendPreviewTab(CallbackInfo ci) {
+    private MenuTabBar appendPreviewTab(MenuTabBar.Builder builder) {
         if (previewTab == null) {
             previewTab = new PreviewTab((CreateWorldScreen) (Object) this, ((ScreenAccessor) this).getMinecraft());
             WorldPreview.LOGGER.info("[WP-Mixin] Created new PreviewTab");
@@ -54,35 +49,24 @@ public abstract class CreateWorldScreenMixin {
             WorldPreview.LOGGER.info("[WP-Mixin] Reusing existing PreviewTab");
         }
 
-        final MenuTabBar original = tabNavigationBar;
-        final TabNavigationBarAccessor accessor = (TabNavigationBarAccessor) original;
-
-        // Filter out any old PreviewTab entries from the tab list to prevent
-        // duplicate "Preview" tab buttons after screen re-initialisation.
-        Tab[] vanillaTabs = accessor.getTabs().stream()
-                .filter(t -> !(t instanceof PreviewTab))
-                .toArray(Tab[]::new);
-
-        tabNavigationBar = MenuTabBar
-                .builder(accessor.getTabManager(), original.getWidth())
-                .addTabs(vanillaTabs)
-                .addTab(previewTab)
-                .build();
-
+        // init() creates a fresh builder. Keep the vanilla buttons and labels,
+        // and let init() both store and register the same completed bar.
+        MenuTabBar navigationBar = builder.addTab(WorldPreviewComponents.TITLE, previewTab).build();
         previewTab.mainScreenWidget().onScreenReentry();
+        return navigationBar;
     }
 
     @Inject(method = "init", at = @At("TAIL"))
     private void forceReaddPreviewWidgets(CallbackInfo ci) {
         if (previewTab != null && tabNavigationBar != null && wasPreviewTabCurrent) {
             TabManager tm = ((TabNavigationBarAccessor) tabNavigationBar).getTabManager();
-            // When returning from a sub-screen (e.g. TerrainExportScreen),
-            // clearWidgets() in init() has emptied the screen's children/renderables lists.
+            // When Screen.rebuildWidgets() calls init(), clearWidgets() has
+            // emptied the screen's children/renderables lists.
             // If previewTab is still the current tab (vanilla's init() didn't switch
             // away), TabManager.setCurrentTab() short-circuits (tab == currentTab) and
-            // does NOT re-add the preview tab's widgets.  Null out currentTab so
-            // setCurrentTab() does not short-circuit, then use doLayout=true so
-            // PreviewTab.doLayout() repositions all widgets and calls onScreenReentry().
+            // does NOT re-add the preview tab's widgets. Null out currentTab so
+            // setCurrentTab() does not short-circuit. The two-argument overload
+            // re-adds the widgets and lays them out when the tab area is set.
             if (tm.getCurrentTab() == previewTab) {
                 WorldPreview.LOGGER.info("[WP-Mixin] forceReaddPreviewWidgets: nulling currentTab to force re-registration");
                 ((TabManagerAccessor) tm).setCurrentTabField(null);

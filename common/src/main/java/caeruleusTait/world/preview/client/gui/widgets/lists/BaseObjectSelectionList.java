@@ -2,11 +2,11 @@
 // See CHANGES.md for details.
 package caeruleusTait.world.preview.client.gui.widgets.lists;
 
+import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.components.ObjectSelectionList;
 import net.minecraft.client.gui.components.Tooltip;
-import net.minecraft.util.Mth;
 
 import java.util.Collection;
 
@@ -58,10 +58,18 @@ public abstract class BaseObjectSelectionList<E extends BaseObjectSelectionList.
     }
 
     @Override
-    public void extractWidgetRenderState(GuiGraphicsExtractor guiGraphicsExtractor, int mouseX, int mouseY, float partialTick) {
-        tickScroll(mouseY);
-        super.extractWidgetRenderState(guiGraphicsExtractor, mouseX, mouseY, partialTick);
-        showHoveredTooltip(guiGraphicsExtractor, mouseX, mouseY);
+    public void update(DeltaTracker deltaTracker) {
+        if (isVisible()) {
+            // Vanilla computes the hovered entry during update, after our animated scroll.
+            tickScroll((int) minecraft.mouseHandler.getScaledYPos(minecraft.getWindow()));
+        }
+        super.update(deltaTracker);
+    }
+
+    @Override
+    public void extractWidgetRenderState(GuiGraphicsExtractor guiGraphicsExtractor) {
+        super.extractWidgetRenderState(guiGraphicsExtractor);
+        showHoveredTooltip(guiGraphicsExtractor, guiGraphicsExtractor.mouseX(), guiGraphicsExtractor.mouseY());
     }
 
     /**
@@ -75,6 +83,9 @@ public abstract class BaseObjectSelectionList<E extends BaseObjectSelectionList.
      * deferred tooltip is single-frame.
      */
     private void showHoveredTooltip(GuiGraphicsExtractor guiGraphicsExtractor, int mouseX, int mouseY) {
+        if (!isMouseOver(mouseX, mouseY)) {
+            return;
+        }
         final E hovered = getHovered();
         if (hovered == null) {
             return;
@@ -113,9 +124,9 @@ public abstract class BaseObjectSelectionList<E extends BaseObjectSelectionList.
             // Integrate the velocity straight into the applied amount, so
             // slow autoscroll stays as smooth as fast.
             gliding = false;
-            applyAnimatedAmount(Mth.clamp(scrollAmount() + speed * dt / 1000.0, 0.0, maxScrollAmount()));
+            applyAnimatedAmount(Math.clamp(scrollAmount() + speed * dt / 1000.0, 0.0, maxScrollAmount()));
         } else if (gliding) {
-            double target = Mth.clamp(easedTargetAmount, 0.0, maxScrollAmount());
+            double target = Math.clamp(easedTargetAmount, 0.0, maxScrollAmount());
             double eased = scrollAmount() + (target - scrollAmount()) * (1.0 - Math.exp(-dt / SCROLL_EASE_MS));
             if (Math.abs(target - eased) < 0.01) {
                 eased = target;
@@ -150,7 +161,7 @@ public abstract class BaseObjectSelectionList<E extends BaseObjectSelectionList.
 
     @Override
     public boolean mouseScrolled(double mouseX, double mouseY, double deltaX, double deltaY) {
-        if (!visible) {
+        if (!isVisible()) {
             return false;
         }
         // Glide to the accumulated target instead of vanilla's instant jump.
@@ -159,8 +170,8 @@ public abstract class BaseObjectSelectionList<E extends BaseObjectSelectionList.
             // apply the step to the position it leaves behind.
             panActive = false;
         }
-        double base = gliding ? Mth.clamp(easedTargetAmount, 0.0, maxScrollAmount()) : scrollAmount();
-        easedTargetAmount = Mth.clamp(base - deltaY * scrollRate(), 0.0, maxScrollAmount());
+        double base = gliding ? Math.clamp(easedTargetAmount, 0.0, maxScrollAmount()) : scrollAmount();
+        easedTargetAmount = Math.clamp(base - deltaY * scrollRate(), 0.0, maxScrollAmount());
         gliding = true;
         return true;
     }
@@ -175,7 +186,7 @@ public abstract class BaseObjectSelectionList<E extends BaseObjectSelectionList.
      * releases to the focused child.
      */
     public boolean beginScrollPan(double mouseY) {
-        if (!visible || maxScrollAmount() <= 0) {
+        if (!isVisible() || maxScrollAmount() <= 0) {
             return false;
         }
         panActive = true;

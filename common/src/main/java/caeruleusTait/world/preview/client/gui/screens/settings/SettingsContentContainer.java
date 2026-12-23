@@ -17,7 +17,7 @@ import java.util.Map;
 /** Scroll viewport that hosts the existing ordinary settings widgets. */
 public final class SettingsContentContainer extends AbstractContainerWidget {
     private static final int CONTENT_PADDING = 4;
-    private static final int SCROLLBAR_WIDTH = 6;
+    static final int SCROLLBAR_WIDTH = 6;
     private static final int MIN_THUMB_HEIGHT = 12;
     /** Deadzone around the autoscroll anchor, in gui pixels, before scrolling starts. */
     private static final double PAN_DEADZONE_PX = 3.0;
@@ -51,6 +51,10 @@ public final class SettingsContentContainer extends AbstractContainerWidget {
     }
 
     public void setWidgets(List<AbstractWidget> source) {
+        setFocused(null);
+        setDragging(false);
+        childCapture = scrollbarDragging = panActive = false;
+        scrollbarGrabOffset = 0;
         widgets.clear();
         baseY.clear();
         widgets.addAll(source);
@@ -58,9 +62,9 @@ public final class SettingsContentContainer extends AbstractContainerWidget {
             baseY.put(widget, widget.getY());
         }
         recalculateContentHeight();
-        setScrollAmount(0);
         // New page content: no glide from the previous page's position.
         renderOffset = 0.0;
+        setScrollAmount(0);
     }
 
     public void setViewportTop(int viewportTop) {
@@ -135,7 +139,7 @@ public final class SettingsContentContainer extends AbstractContainerWidget {
     }
 
     private int scrollbarThumbHeight() {
-        return Math.max(MIN_THUMB_HEIGHT, (int) Math.round(height * (height / (double) contentHeight)));
+        return Math.min(height, Math.max(MIN_THUMB_HEIGHT, (int) Math.round(height * (height / (double) contentHeight))));
     }
 
     private int scrollbarThumbTop() {
@@ -244,13 +248,25 @@ public final class SettingsContentContainer extends AbstractContainerWidget {
     }
 
     @Override
-    protected void extractWidgetRenderState(GuiGraphicsExtractor graphics, int mouseX, int mouseY, float delta) {
+    protected void extractWidgetRenderState(GuiGraphicsExtractor graphics) {
+        int mouseX = graphics.mouseX();
+        int mouseY = graphics.mouseY();
         tickScroll(mouseY);
+        boolean hovered = inViewport(mouseX, mouseY) && !inScrollbar(mouseX, mouseY);
         graphics.enableScissor(getX(), getY(), getRight(), getBottom());
-        for (AbstractWidget widget : widgets) {
-            widget.extractRenderState(graphics, mouseX, mouseY, delta);
+        try {
+            for (AbstractWidget widget : widgets) {
+                if (widget.getY() < getBottom() && widget.getY() + widget.getHeight() > getY()) {
+                    if (hovered) {
+                        widget.extractRenderState(graphics);
+                    } else {
+                        graphics.extractWithoutMouse(() -> widget.extractRenderState(graphics));
+                    }
+                }
+            }
+        } finally {
+            graphics.disableScissor();
         }
-        graphics.disableScissor();
         renderOwnScrollbar(graphics);
     }
 

@@ -48,7 +48,7 @@ class GpuLazyBranchesTest {
             for (var key : List.of(NoiseGeneratorSettings.OVERWORLD, NoiseGeneratorSettings.AMPLIFIED)) {
                 final var settings = lookup.lookupOrThrow(Registries.NOISE_SETTINGS).getOrThrow(key).value();
                 for (long seed : new long[]{10292992L, 42L}) {
-                    final var state = RandomState.create(lookup.lookupOrThrow(Registries.NOISE), seed, settings);
+                    final var state = RandomState.createForTesting(lookup.lookupOrThrow(Registries.NOISE), seed, settings);
                     final var graph = DensityGraph26.build(state, settings.noiseRouter().finalDensity());
                     final var fillers = fillers(graph);
                     final var eager = GlslGenerator26.generateMultiFastUnbounded(fillers);
@@ -147,7 +147,7 @@ class GpuLazyBranchesTest {
             Assumptions.assumeTrue(gpu.supportsFloat64(), "device has no shaderFloat64");
             final var settings = lookup.lookupOrThrow(Registries.NOISE_SETTINGS)
                     .getOrThrow(NoiseGeneratorSettings.OVERWORLD).value();
-            final var state = RandomState.create(lookup.lookupOrThrow(Registries.NOISE), 10292992L, settings);
+            final var state = RandomState.createForTesting(lookup.lookupOrThrow(Registries.NOISE), 10292992L, settings);
             final var graph = DensityGraph26.build(state, settings.noiseRouter().finalDensity());
             final var fillers = fillers(graph);
             final var eager = GlslGenerator26.generateMultiFastUnbounded(fillers);
@@ -179,7 +179,7 @@ class GpuLazyBranchesTest {
         final var settings = lookup.lookupOrThrow(Registries.NOISE_SETTINGS)
                 .getOrThrow(NoiseGeneratorSettings.OVERWORLD).value();
         for (long seed : new long[]{10292992L, 42L}) {
-            final var state = RandomState.create(lookup.lookupOrThrow(Registries.NOISE), seed, settings);
+            final var state = RandomState.createForTesting(lookup.lookupOrThrow(Registries.NOISE), seed, settings);
             final var eager = GpuHeightScan26.create(state, settings, true, false, false);
             Assumptions.assumeTrue(eager != null, "Vulkan unavailable");
             final var lazy = GpuHeightScan26.create(state, settings, true, true, false);
@@ -238,7 +238,7 @@ class GpuLazyBranchesTest {
     void amplifiedHeightsMatchBulkAtPartialYBounds() {
         final var settings = lookup.lookupOrThrow(Registries.NOISE_SETTINGS)
                 .getOrThrow(NoiseGeneratorSettings.AMPLIFIED).value();
-        final var state = RandomState.create(lookup.lookupOrThrow(Registries.NOISE), 42L, settings);
+        final var state = RandomState.createForTesting(lookup.lookupOrThrow(Registries.NOISE), 42L, settings);
         final var density = state.samplersWithContext(SamplerContext.builder().enableCaches().build())
                 .get(settings.noiseRouter().finalDensity());
         final var scanner = GpuHeightScan26.create(state, settings, true, true);

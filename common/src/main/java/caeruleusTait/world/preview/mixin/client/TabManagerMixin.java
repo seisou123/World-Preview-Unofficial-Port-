@@ -17,8 +17,8 @@ public abstract class TabManagerMixin {
 
     @Shadow public abstract @Nullable Tab getCurrentTab();
 
-    @Inject(method = "setCurrentTab", at = @At("HEAD"))
-    private void onTabChange(Tab tab, boolean bl, CallbackInfo ci) {
+    @Inject(method = "setCurrentTab(Lnet/minecraft/client/gui/components/tabs/Tab;ZZ)V", at = @At("HEAD"))
+    private void onTabChange(Tab tab, boolean playSound, boolean addWidget, CallbackInfo ci) {
         if (tab == getCurrentTab()) {
             return;
         }

@@ -128,7 +128,7 @@ public final class RegionSelector extends AbstractWidget {
     }
 
     @Override
-    protected void extractWidgetRenderState(net.minecraft.client.gui.GuiGraphicsExtractor graphics, int mouseX, int mouseY, float partialTick) {
+    protected void extractWidgetRenderState(net.minecraft.client.gui.GuiGraphicsExtractor graphics) {
         graphics.text(Minecraft.getInstance().font, Component.translatable("world_preview.analysis.region"), getX(), getY(), 0xFFFFFFFF);
     }
 

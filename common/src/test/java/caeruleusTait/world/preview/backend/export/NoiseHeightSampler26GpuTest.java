@@ -4,6 +4,7 @@ package caeruleusTait.world.preview.backend.export;
 
 import caeruleusTait.world.preview.backend.worker.SampleUtils;
 import caeruleusTait.world.preview.backend.worker.gpu.GpuHeightScan26;
+import it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet;
 import net.minecraft.SharedConstants;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderLookup;
@@ -52,14 +53,14 @@ class NoiseHeightSampler26GpuTest {
         final GpuHeightScan26 scanner = utils.gpuHeightScan();
         Assumptions.assumeTrue(scanner != null, "Vulkan unavailable");
         final AtomicInteger requests = new AtomicInteger();
-        final Holder.Reference<Block> block = settings.defaultBlock().getBlock().builtInRegistryHolder();
+        final Holder.Reference<Block> block = SampleUtils.previewSolidBlock(settings).getBlock().builtInRegistryHolder();
         final Field tagField = Holder.Reference.class.getDeclaredField("tags");
         tagField.setAccessible(true);
         @SuppressWarnings("unchecked") final java.util.Set<TagKey<Block>> originalTags =
                 (java.util.Set<TagKey<Block>>) tagField.get(block);
-        final java.util.Set<TagKey<Block>> heightmapTags = new java.util.HashSet<>(originalTags);
+        final ReferenceOpenHashSet<TagKey<Block>> heightmapTags = new ReferenceOpenHashSet<>(originalTags);
         heightmapTags.add(BlockTags.BLOCKS_MOTION_IN_HEIGHTMAP);
-        tagField.set(block, java.util.Set.copyOf(heightmapTags));
+        tagField.set(block, heightmapTags);
         try (scanner) {
             for (int[] range : new int[][]{{-64, 319}, {-61, 251}, {64, 64}, {200, 207}}) {
                 final var cpu = new NoiseHeightSampler26(utils, range[0], range[1]);
@@ -132,7 +133,7 @@ class NoiseHeightSampler26GpuTest {
         settingsField.set(utils, settings);
         final Field stateField = SampleUtils.class.getDeclaredField("randomState");
         stateField.setAccessible(true);
-        stateField.set(utils, RandomState.create(lookup.lookupOrThrow(Registries.NOISE), seed, settings));
+        stateField.set(utils, RandomState.createForTesting(lookup.lookupOrThrow(Registries.NOISE), seed, settings));
         return utils;
     }
 }

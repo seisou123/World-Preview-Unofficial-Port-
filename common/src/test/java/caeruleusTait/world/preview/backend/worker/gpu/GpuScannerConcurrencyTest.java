@@ -62,7 +62,7 @@ class GpuScannerConcurrencyTest {
 
     @Test
     void concurrentScansStayExact() throws Exception {
-        final RandomState state = RandomState.create(
+        final RandomState state = RandomState.createForTesting(
                 lookup.lookupOrThrow(Registries.NOISE), SEED, overworld);
         final DensityFunction root = overworld.noiseRouter().finalDensity();
         final GpuHeightScan26 scanner = GpuHeightScan26.create(state, overworld, true);

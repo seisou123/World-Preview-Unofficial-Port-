@@ -123,6 +123,16 @@ public class BiomePickerList extends BaseObjectSelectionList<BiomePickerList.Row
         selected.clear();
     }
 
+    /** Restore only selections that still exist in the active biome registry. */
+    public void restoreSelection(List<Identifier> ids) {
+        selected.clear();
+        for (var entry : entries) {
+            Identifier id = entry.entry().key().identifier();
+            if (ids.contains(id)) selected.add(id);
+            if (selected.size() >= maxSelections) break;
+        }
+    }
+
     /** Selects exactly the given biome (used to prefill from a right-clicked entry); null clears. */
     public void selectOnly(@Nullable Identifier id) {
         selected.clear();
@@ -212,7 +222,7 @@ public class BiomePickerList extends BaseObjectSelectionList<BiomePickerList.Row
         }
 
         @Override
-        public void extractContent(@NotNull GuiGraphicsExtractor guiGraphics, int mouseX, int mouseY, boolean hovered, float partialTick) {
+        public void extractContent(@NotNull GuiGraphicsExtractor guiGraphics, boolean hovered) {
             int top = getContentY();
             int left = getContentX();
             // Full-height color bar on the row's left edge + biome name (the bar
@@ -227,7 +237,7 @@ public class BiomePickerList extends BaseObjectSelectionList<BiomePickerList.Row
                 return false;
             }
             BiomePickerList.this.minecraft.getSoundManager()
-                    .play(SimpleSoundInstance.forUI(SoundEvents.UI_BUTTON_CLICK, 1.0F));
+                    .play(SimpleSoundInstance.forUI(SoundEvents.UI_BUTTON_CLICK));
             Identifier id = id();
             if (selected.contains(id)) {
                 selected.remove(id);

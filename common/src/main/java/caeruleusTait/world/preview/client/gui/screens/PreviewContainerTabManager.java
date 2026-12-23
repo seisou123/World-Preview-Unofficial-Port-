@@ -81,15 +81,15 @@ public final class PreviewContainerTabManager {
 
     public void onTabButtonChange(Button btn, DisplayType type) {
         currentDisplayType = type;
-        biomesList.visible = false;
+        biomesList.setVisible(false);
         biomesList.active = false;
-        structuresList.visible = false;
+        structuresList.setVisible(false);
         structuresList.active = false;
 
         switchBiomes.active = true;
         switchStructures.active = true;
 
-        resetDefaultStructureVisibility.visible = false;
+        resetDefaultStructureVisibility.setVisible(false);
 
         if (cfg.sampleStructures) {
             switchStructures.setTooltip(null);
@@ -104,12 +104,12 @@ public final class PreviewContainerTabManager {
         markSelected(switchStructures, type == DisplayType.STRUCTURES);
         switch (type) {
             case BIOMES -> {
-                biomesList.visible = true;
+                biomesList.setVisible(true);
                 biomesList.active = true;
             }
             case STRUCTURES -> {
-                resetDefaultStructureVisibility.visible = true;
-                structuresList.visible = true;
+                resetDefaultStructureVisibility.setVisible(true);
+                structuresList.setVisible(true);
                 structuresList.active = true;
             }
         }

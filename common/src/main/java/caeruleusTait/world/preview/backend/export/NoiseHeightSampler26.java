@@ -45,8 +45,9 @@ public final class NoiseHeightSampler26 implements TerrainMapExporter.BatchHeigh
      * blocks while cutting the number of regions fourfold versus 4.
      */
     private static final int CHUNK_SPAN = 8;
+    public static final int REGION_BLOCKS = CHUNK_SPAN * 16;
 
-    /** Match the preview/GPU scan's original slab boundaries and float ramps. */
+    /** Match the preview scan's volume size and early-exit granularity. */
     private static final int SLAB_HEIGHT = 32;
 
     private final SampleUtils sampleUtils;
@@ -69,7 +70,7 @@ public final class NoiseHeightSampler26 implements TerrainMapExporter.BatchHeigh
         this.noiseSettings = sampleUtils.noiseGeneratorSettings() == null
                 ? null : sampleUtils.noiseGeneratorSettings().noiseSettings();
         this.defaultBlock = sampleUtils.noiseGeneratorSettings() == null
-                ? null : sampleUtils.noiseGeneratorSettings().defaultBlock();
+                ? null : SampleUtils.previewSolidBlock(sampleUtils.noiseGeneratorSettings());
         this.scanMinY = scanMinY;
         this.scanMaxY = scanMaxY;
     }
@@ -116,13 +117,33 @@ public final class NoiseHeightSampler26 implements TerrainMapExporter.BatchHeigh
         final int maxX = originX + (width - 1) * step;
         final int maxZ = originZ + (height - 1) * step;
 
-        final int groupBlocks = CHUNK_SPAN * 16;
+        final int groupBlocks = REGION_BLOCKS;
         final int firstGroupX = Math.floorDiv(originX, groupBlocks);
         final int lastGroupX = Math.floorDiv(maxX, groupBlocks);
         final int firstGroupZ = Math.floorDiv(originZ, groupBlocks);
         final int lastGroupZ = Math.floorDiv(maxZ, groupBlocks);
 
         final Scratch s = scratch.get();
+        if (step > groupBlocks) {
+            // Each axis has at most one requested point per group. Walking
+            // every group in the enclosing rectangle would visit O(spanX *
+            // spanZ) empty groups for a sparse grid (even a valid 2x2 grid can
+            // span billions of blocks). Point order is also strictly increasing
+            // group order here, so keep the original X-outer/Z-inner traversal
+            // and the same world-aligned anchors without visiting empty groups.
+            for (int ix = 0; ix < width; ix++) {
+                final int groupX = Math.floorDiv((int) (originX + (long) ix * step), groupBlocks);
+                for (int iz = 0; iz < height; iz++) {
+                    if (cancelled.getAsBoolean()) {
+                        throw new java.util.concurrent.CancellationException("Terrain export cancelled");
+                    }
+                    final int groupZ = Math.floorDiv((int) (originZ + (long) iz * step), groupBlocks);
+                    scanGroup(s, groupX * groupBlocks, groupZ * groupBlocks,
+                            originX, originZ, step, width, height, maxX, maxZ, out, cancelled);
+                }
+            }
+            return;
+        }
         for (int gx = firstGroupX; gx <= lastGroupX; gx++) {
             for (int gz = firstGroupZ; gz <= lastGroupZ; gz++) {
                 if (cancelled.getAsBoolean()) {
@@ -194,16 +215,16 @@ public final class NoiseHeightSampler26 implements TerrainMapExporter.BatchHeigh
         final Aquifer aquifer = region.aquifer();
 
         // A preliminary surface is not an upper bound: accepting a middle-band
-        // hit can hide an island above it. Only descend from the effective top,
-        // using the same 32-block slab origins as the preview/GPU scan. Moving a
-        // slab's bottom changes InterpolatedFunction's incremental float ramp.
+        // hit can hide an island above it. Descend from the effective top in
+        // the same bounded slabs as the preview height scan.
         int remaining = columns;
         for (int slabTop = effMaxY; slabTop >= effMinY && remaining > 0; slabTop -= SLAB_HEIGHT) {
             if (cancelled.getAsBoolean()) throw new java.util.concurrent.CancellationException("Terrain export cancelled");
             final int slabBottom = Math.max(effMinY, slabTop - SLAB_HEIGHT + 1);
             final DensityVolume volume = new DensityVolume(sizeX, slabTop - slabBottom + 1, sizeZ,
                     fromX, slabBottom, fromZ, sizeX == 1 ? 1 : step, 1, sizeZ == 1 ? 1 : step);
-            try (ScopedDensityBuffer buffer = finalDensity.sampleVolume(volume)) {
+            try (ScopedDensityBuffer buffer = finalDensity.context().acquireBuffer(volume)) {
+                finalDensity.sampleVolume(buffer, volume);
                 if (cancelled.getAsBoolean()) throw new java.util.concurrent.CancellationException("Terrain export cancelled");
                 for (int ix = 0; ix < sizeX; ++ix) {
                     final int x = fromX + ix * step;

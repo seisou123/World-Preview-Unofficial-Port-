@@ -52,7 +52,7 @@ class DensityGraphEquivalenceTest {
 
     @Test
     void irMatchesBulkCornerValues() {
-        final RandomState state = RandomState.create(
+        final RandomState state = RandomState.createForTesting(
                 lookup.lookupOrThrow(Registries.NOISE), SEED, overworld);
         final DensityFunction root = overworld.noiseRouter().finalDensity();
         final DensityGraph26 graph = DensityGraph26.build(state, root);

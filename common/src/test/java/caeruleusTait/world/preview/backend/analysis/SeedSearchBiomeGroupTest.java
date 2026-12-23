@@ -9,6 +9,9 @@ import org.junit.jupiter.api.Test;
 
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static caeruleusTait.world.preview.backend.analysis.SeedSearchFixtures.*;
@@ -21,16 +24,34 @@ import static org.junit.jupiter.api.Assertions.*;
  */
 class SeedSearchBiomeGroupTest {
 
+    private static final long TIMEOUT_SECONDS = 10;
+
     private SeedSearchService service;
+    private CompletableFuture<SeedSearchResult> completion;
+    private AtomicReference<Throwable> workerFailure;
 
     @BeforeEach
     void setUp() {
-        service = new SeedSearchService(null, 1);
+        completion = new CompletableFuture<>();
+        workerFailure = new AtomicReference<>();
+        service = new SeedSearchService(1, callback -> {
+            try {
+                callback.run();
+            } catch (Throwable failure) {
+                recordWorkerFailure(failure);
+                throw failure;
+            }
+        });
     }
 
     @AfterEach
     void tearDown() {
+        // Never close from a worker callback: close waits for that worker to exit.
         service.close();
+        var failure = workerFailure.get();
+        if (failure != null) {
+            fail("Unexpected seed-search worker failure", failure);
+        }
     }
 
     /**
@@ -66,8 +87,51 @@ class SeedSearchBiomeGroupTest {
         }
     }
 
-    private static SeedSearchService.SeedContextFactory factory() {
-        return GroupFakeSampler::new;
+    private SeedSearchService.SeedContextFactory factory() {
+        return seed -> {
+            var sampler = onWorker(() -> new GroupFakeSampler(seed));
+            // Deliberately do not implement StructureProbe: the AND test relies
+            // on its absence. Observe both identifier-sampling entry points.
+            return new SeedSearchService.BiomeSampler() {
+                @Override
+                public boolean sampleContains(int x, int y, int z, Identifier target) throws Exception {
+                    return onWorker(() -> sampler.sampleContains(x, y, z, target));
+                }
+
+                @Override
+                public boolean sampleContainsAny(int x, int y, int z, Set<Identifier> biomes) throws Exception {
+                    return onWorker(() -> sampler.sampleContainsAny(x, y, z, biomes));
+                }
+
+                @Override
+                public void close() throws Exception {
+                    onWorker(() -> {
+                        sampler.close();
+                        return null;
+                    });
+                }
+            };
+        };
+    }
+
+    private <T> T onWorker(Callable<T> action) throws Exception {
+        try {
+            return action.call();
+        } catch (Throwable failure) {
+            recordWorkerFailure(failure);
+            throw failure;
+        }
+    }
+
+    private void recordWorkerFailure(Throwable failure) {
+        workerFailure.compareAndSet(null, failure);
+        completion.completeExceptionally(failure);
+    }
+
+    private SeedSearchResult searchAndAwait(SeedSearchRequest request) throws Exception {
+        assertTrue(service.startSearch(request, factory(), seed -> {}, completion::complete, attempts -> {}));
+        // A timeout is a test failure, not a skipped test or a fixed timing delay.
+        return completion.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
     }
 
     private static SeedSearchRequest request(int maxHits, SearchCriterion... criteria) {
@@ -126,12 +190,10 @@ class SeedSearchBiomeGroupTest {
     void groupHitsEverySeed() throws Exception {
         var request = request(3, new SearchCriterion.BiomeGroup(List.of(JUNGLE, DESERT), 0, 0));
 
-        AtomicReference<SeedSearchResult> resultRef = new AtomicReference<>();
-        service.startSearch(request, factory(), seed -> {}, result -> resultRef.set(result), attempts -> {});
-        Thread.sleep(400);
+        var result = searchAndAwait(request);
 
-        assertInstanceOf(SeedSearchResult.Multiple.class, resultRef.get());
-        var multiple = (SeedSearchResult.Multiple) resultRef.get();
+        assertInstanceOf(SeedSearchResult.Multiple.class, result);
+        var multiple = (SeedSearchResult.Multiple) result;
         assertEquals(3, multiple.hits().size());
     }
 
@@ -140,11 +202,9 @@ class SeedSearchBiomeGroupTest {
     void groupWithNoMatchesMisses() throws Exception {
         var request = request(3, new SearchCriterion.BiomeGroup(List.of(PLAINS), 0, 0));
 
-        AtomicReference<SeedSearchResult> resultRef = new AtomicReference<>();
-        service.startSearch(request, factory(), seed -> {}, result -> resultRef.set(result), attempts -> {});
-        Thread.sleep(400);
+        var result = searchAndAwait(request);
 
-        assertInstanceOf(SeedSearchResult.Miss.class, resultRef.get());
+        assertInstanceOf(SeedSearchResult.Miss.class, result);
     }
 
     @Test
@@ -154,11 +214,9 @@ class SeedSearchBiomeGroupTest {
         // so minAreaPercent 100 fails for every seed.
         var request = request(3, new SearchCriterion.BiomeGroup(List.of(JUNGLE, DESERT), 100, 0));
 
-        AtomicReference<SeedSearchResult> resultRef = new AtomicReference<>();
-        service.startSearch(request, factory(), seed -> {}, result -> resultRef.set(result), attempts -> {});
-        Thread.sleep(400);
+        var result = searchAndAwait(request);
 
-        assertInstanceOf(SeedSearchResult.Miss.class, resultRef.get());
+        assertInstanceOf(SeedSearchResult.Miss.class, result);
     }
 
     @Test
@@ -168,11 +226,9 @@ class SeedSearchBiomeGroupTest {
                 new SearchCriterion.BiomeGroup(List.of(JUNGLE, DESERT), 0, 0),
                 new SearchCriterion.Structure(VILLAGE, 256));
 
-        AtomicReference<SeedSearchResult> resultRef = new AtomicReference<>();
-        service.startSearch(request, factory(), seed -> {}, result -> resultRef.set(result), attempts -> {});
-        Thread.sleep(400);
+        var result = searchAndAwait(request);
 
-        assertInstanceOf(SeedSearchResult.Miss.class, resultRef.get());
+        assertInstanceOf(SeedSearchResult.Miss.class, result);
     }
 
     @Test
@@ -180,12 +236,10 @@ class SeedSearchBiomeGroupTest {
     void singleHitStopsAtFirstWithScore() throws Exception {
         var request = request(1, new SearchCriterion.BiomeGroup(List.of(JUNGLE, DESERT), 0, 0));
 
-        AtomicReference<SeedSearchResult> resultRef = new AtomicReference<>();
-        service.startSearch(request, factory(), seed -> {}, result -> resultRef.set(result), attempts -> {});
-        Thread.sleep(300);
+        var result = searchAndAwait(request);
 
-        assertInstanceOf(SeedSearchResult.Hit.class, resultRef.get());
-        var hit = (SeedSearchResult.Hit) resultRef.get();
+        assertInstanceOf(SeedSearchResult.Hit.class, result);
+        var hit = (SeedSearchResult.Hit) result;
         assertTrue(hit.score() > 0, "group hit must score above zero");
     }
 }

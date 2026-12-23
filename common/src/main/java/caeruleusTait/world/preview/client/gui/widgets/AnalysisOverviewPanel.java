@@ -178,7 +178,7 @@ public final class AnalysisOverviewPanel extends AbstractWidget {
     }
 
     @Override
-    protected void extractWidgetRenderState(GuiGraphicsExtractor graphics, int mouseX, int mouseY, float partialTick) {
+    protected void extractWidgetRenderState(GuiGraphicsExtractor graphics) {
         PanelRenderer.panelBackground(graphics, getX(), getY(), width, height);
         Font font = Minecraft.getInstance().font;
         int x = getX() + PanelRenderer.PANEL_PAD;
@@ -186,7 +186,7 @@ public final class AnalysisOverviewPanel extends AbstractWidget {
         int topPad = getY() + PanelRenderer.PANEL_PAD;
         int bottom = getY() + height - PanelRenderer.PANEL_PAD;
         scrollOffset = clampScroll();
-        tickScroll(mouseY);
+        tickScroll(graphics.mouseY());
         int y = topPad - (int) Math.round(renderOffset);
         // Sections render in scrolled coordinates; the scissor clips anything
         // outside the panel. Every section runs each frame (they are a handful
@@ -198,7 +198,7 @@ public final class AnalysisOverviewPanel extends AbstractWidget {
         }
         graphics.disableScissor();
         contentHeight = y + (int) Math.round(renderOffset) - topPad;
-        drawScrollbar(graphics, mouseX, mouseY);
+        drawScrollbar(graphics, graphics.mouseX(), graphics.mouseY());
     }
 
     // ===== Scrolling helpers =====
@@ -312,7 +312,7 @@ public final class AnalysisOverviewPanel extends AbstractWidget {
      * to the focused child.
      */
     public boolean beginScrollPan(double mouseY) {
-        if (!visible || scrollMax() <= 0) {
+        if (!isVisible() || scrollMax() <= 0) {
             return false;
         }
         panActive = true;
@@ -510,7 +510,7 @@ public final class AnalysisOverviewPanel extends AbstractWidget {
     @Override
     public boolean mouseClicked(net.minecraft.client.input.MouseButtonEvent event, boolean doubleClick) {
         // A structure row click locates the map on that structure.
-        if (visible && event.button() == InputConstants.MOUSE_BUTTON_LEFT && structureClickCallback != null) {
+        if (isVisible() && event.button() == InputConstants.MOUSE_BUTTON_LEFT && structureClickCallback != null) {
             for (StructureRow row : structureRows) {
                 if (event.x() >= row.x() && event.x() <= row.x() + row.w()
                         && event.y() >= row.y() && event.y() <= row.y() + row.h()) {
@@ -524,7 +524,7 @@ public final class AnalysisOverviewPanel extends AbstractWidget {
         // AbstractScrollArea semantics): jump the thumb under the cursor,
         // then keep dragging it 1:1. Everything else stays display-only so
         // clicks reach buttons underneath/nearby.
-        if (visible && scrollMax() > 0 && isOverScrollbar(event.x(), event.y())) {
+        if (isVisible() && scrollMax() > 0 && isOverScrollbar(event.x(), event.y())) {
             scrollbarDragging = true;
             int[] thumb = scrollbarThumbRect();
             scrollbarGrabOffset = thumb == null ? 0 : (thumb[3] - thumb[1]) / 2;
@@ -553,7 +553,7 @@ public final class AnalysisOverviewPanel extends AbstractWidget {
 
     @Override
     public boolean mouseScrolled(double mouseX, double mouseY, double deltaX, double deltaY) {
-        if (!visible || !isMouseOver(mouseX, mouseY) || scrollMax() <= 0) {
+        if (!isVisible() || !isMouseOver(mouseX, mouseY) || scrollMax() <= 0) {
             return false;
         }
         int steps = (int) deltaY;

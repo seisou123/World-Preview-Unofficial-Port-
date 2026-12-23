@@ -4,7 +4,6 @@ package caeruleusTait.world.preview.client.gui.screens;
 
 import caeruleusTait.world.preview.WorldPreview;
 import caeruleusTait.world.preview.backend.storage.PreviewStorage;
-import caeruleusTait.world.preview.backend.storage.PreviewStorageCacheManager;
 import caeruleusTait.world.preview.client.WorldPreviewComponents;
 import caeruleusTait.world.preview.client.gui.PreviewContainerDataProvider;
 import caeruleusTait.world.preview.mixin.MinecraftServerAccessor;
@@ -34,7 +33,6 @@ import java.nio.file.Path;
 import java.security.InvalidParameterException;
 
 import static caeruleusTait.world.preview.client.WorldPreviewComponents.LOADING_PREVIEW;
-import static caeruleusTait.world.preview.client.WorldPreviewComponents.SAVING_PREVIEW;
 
 public class InGamePreviewScreen extends Screen implements PreviewContainerDataProvider {
 
@@ -116,8 +114,8 @@ public class InGamePreviewScreen extends Screen implements PreviewContainerDataP
     }
 
     @Override
-    public void extractRenderState(GuiGraphicsExtractor guiGraphicsExtractor, int mouseX, int mouseY, float partialTick) {
-        super.extractRenderState(guiGraphicsExtractor, mouseX, mouseY, partialTick);
+    public void extractRenderState(GuiGraphicsExtractor guiGraphicsExtractor) {
+        super.extractRenderState(guiGraphicsExtractor);
 
         guiGraphicsExtractor.centeredText(minecraft.font, WorldPreviewComponents.TITLE_FULL, width / 2, 6, 0xFFFFFFFF);
         guiGraphicsExtractor.blit(FOOTER_SEPARATOR, 0, (int)Mth.roundToward(this.height - 30, 2), this.width, 2, 0.0F, 0.0F, 1.0F, 1.0F);
@@ -144,20 +142,12 @@ public class InGamePreviewScreen extends Screen implements PreviewContainerDataP
         return previewDir;
     }
 
-    private String filename(long seed) {
-        return String.format("%s-%s.zip", seed, cacheFileCompatPart());
-    }
-
     @Override
     public void storePreviewStorage(long seed, PreviewStorage storage) {
         if (!worldPreview.cfg().cacheInGame) {
             return;
         }
-        // Resolve the level path now (it needs the live integrated server) but
-        // write the zip on the cache I/O thread.  The synchronous write used to
-        // swap in a "Saving preview" screen to cover the render-thread freeze;
-        // with the write queued, closing the preview returns immediately.
-        PreviewStorageCacheManager.writeCacheAsync(this, storage, cacheDir().resolve(filename(seed)));
+        storeBoundPreviewStorage(seed, storage);
     }
 
     @Override
@@ -166,11 +156,14 @@ public class InGamePreviewScreen extends Screen implements PreviewContainerDataP
             return new PreviewStorage(yMin, yMax);
         }
 
+        final var target = cacheTarget(seed);
+        if (target == null) return new PreviewStorage(yMin, yMax);
+
         previewContainer.setCacheLoading(true);
         Screen previous = minecraft.gui.screen();
         minecraft.gui.setScreen(new PreviewCacheLoadingScreen(LOADING_PREVIEW));
         try {
-            return readCacheFile(yMin, yMax, cacheDir().resolve(filename(seed)));
+            return readBoundPreviewStorage(yMin, yMax, target);
         } finally {
             minecraft.gui.setScreen(previous != null ? previous : this);
             previewContainer.setCacheLoading(false);

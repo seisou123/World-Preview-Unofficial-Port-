@@ -7,6 +7,7 @@ import caeruleusTait.world.preview.backend.export.TerrainExportColorMode;
 import caeruleusTait.world.preview.backend.export.TerrainExportController;
 import caeruleusTait.world.preview.backend.export.TerrainExportSpec;
 import caeruleusTait.world.preview.backend.export.TerrainMapExporter;
+import caeruleusTait.world.preview.backend.worker.SampleUtils;
 import caeruleusTait.world.preview.client.WorldPreviewComponents;
 import caeruleusTait.world.preview.client.gui.PanelRenderer;
 import caeruleusTait.world.preview.util.FileNames;
@@ -24,16 +25,16 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.QuartPos;
 import net.minecraft.core.Registry;
 import net.minecraft.core.RegistryAccess;
-import net.minecraft.core.registries.Registries;
 import net.minecraft.network.chat.CommonComponents;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
+import net.minecraft.world.level.LevelHeightAccessor;
 import net.minecraft.world.level.biome.BiomeSource;
+import net.minecraft.world.level.biome.NoiseBiomeResolver;
 import net.minecraft.world.level.chunk.ChunkGenerator;
 import net.minecraft.world.level.dimension.LevelStem;
-import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
-import net.minecraft.world.level.levelgen.NoiseGeneratorSettings;
 import net.minecraft.world.level.levelgen.RandomState;
+import net.minecraft.world.level.levelgen.densityfunction.SamplerContext;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -685,19 +686,16 @@ public final class TerrainExportScreen extends Screen {
                                                                           RegistryAccess.Frozen registryAccess,
                                                                           int exportQuartY) {
         ChunkGenerator generator = stem.generator();
-        RandomState randomState = generator instanceof NoiseBasedChunkGenerator noiseBased
-                ? RandomState.create(registryAccess.lookupOrThrow(Registries.NOISE), seed,
-                        noiseBased.generatorSettings().value())
-                : RandomState.create(registryAccess.lookupOrThrow(Registries.NOISE), seed,
-                        caeruleusTait.world.preview.backend.worker.SampleUtils.fallbackNoiseSettings(registryAccess));
+        var dimensionType = stem.type().value();
+        RandomState randomState = SampleUtils.createRandomState(registryAccess, seed, generator,
+                LevelHeightAccessor.create(dimensionType.minY(), dimensionType.height()));
         BiomeSource biomeSource = generator.getBiomeSource();
         // Per-thread cached climate context: the context's cache cells are
         // mutable and unsynchronized, so the batch export workers each build
         // their own resolver instead of racing one shared instance.
-        final ThreadLocal<net.minecraft.world.level.biome.BiomeResolver> noiseSampler =
+        final ThreadLocal<NoiseBiomeResolver> noiseSampler =
                 ThreadLocal.withInitial(() -> biomeSource.createResolver(
-                        randomState.createClimateSampler(
-                                net.minecraft.world.level.levelgen.densityfunction.SamplerContext.builder().enableCaches().build())));
+                        randomState.createClimateSampler(SamplerContext.builder().enableCaches().build())));
         return (blockX, blockZ) -> noiseSampler.get().getNoiseBiome(
                 QuartPos.fromBlock(blockX), exportQuartY, QuartPos.fromBlock(blockZ));
     }
@@ -771,7 +769,7 @@ public final class TerrainExportScreen extends Screen {
     }
 
     @Override
-    public void extractRenderState(GuiGraphicsExtractor graphics, int mouseX, int mouseY, float partialTick) {
+    public void extractRenderState(GuiGraphicsExtractor graphics) {
         graphics.fill(0, 0, width, height, 0xFF101018);
         graphics.centeredText(font, WorldPreviewComponents.TERRAIN_EXPORT_TITLE, width / 2, 8, 0xFFFFFFFF);
 
@@ -784,10 +782,10 @@ public final class TerrainExportScreen extends Screen {
         PanelRenderer.panelHeader(graphics, font, statusX, legendY, statusW,
                 WorldPreviewComponents.TERRAIN_EXPORT_LEGEND, null);
 
-        super.extractRenderState(graphics, mouseX, mouseY, partialTick);
+        super.extractRenderState(graphics);
 
         if (historyOpen) {
-            renderHistoryList(graphics, mouseX, mouseY);
+            renderHistoryList(graphics, graphics.mouseX(), graphics.mouseY());
         } else {
             renderStatusBox(graphics);
         }

@@ -3,9 +3,11 @@
 package caeruleusTait.world.preview.backend.worker.gpu;
 
 import caeruleusTait.world.preview.WorldPreview;
+import caeruleusTait.world.preview.backend.export.NoiseHeightSampler26;
 import caeruleusTait.world.preview.backend.worker.SampleUtils;
 import net.minecraft.world.level.levelgen.NoiseGeneratorSettings;
 import net.minecraft.world.level.levelgen.RandomState;
+import net.minecraft.world.level.levelgen.densityfunction.DensityBufferPool;
 import net.minecraft.world.level.levelgen.densityfunction.DensitySampler;
 import net.minecraft.world.level.levelgen.densityfunction.DensityVolume;
 import net.minecraft.world.level.levelgen.densityfunction.SamplerContext;
@@ -41,9 +43,10 @@ import java.util.function.BooleanSupplier;
  * splines), or its kernel fails at runtime, the upper graph falls back to the
  * CPU while pass 1 stays on the GPU. Every other failure (no Vulkan device,
  * unsupported density function, shader compilation, device loss) makes the
- * caller fall back to {@code BulkDensityScan}. Set
- * {@code -Dworldpreview.gpuHeightScan=false} to disable the path and
- * {@code -Dworldpreview.gpuUpperGraph=false} to force the CPU upper graph.
+ * caller fall back to {@code BulkDensityScan}. The "GPU acceleration" setting
+ * and {@code -Dworldpreview.gpuHeightScan} are resolved by {@link GpuPolicy};
+ * every pass checks it when it starts.
+ * {@code -Dworldpreview.gpuUpperGraph=false} forces the CPU upper graph.
  * {@code -Dworldpreview.gpuHeightBandCells=0} disables Y banding, and
  * {@code -Dworldpreview.gpuLazyBranches=false} restores eager corner evaluation.
  * {@code -Dworldpreview.gpuColumnCache=false} disables the column prepass.
@@ -51,8 +54,6 @@ import java.util.function.BooleanSupplier;
  * column; {@code -Dworldpreview.gpuStreamingScan=false} keeps the staged path.</p>
  */
 public final class GpuHeightScan26 implements AutoCloseable {
-    private static final boolean ENABLED = Boolean.parseBoolean(
-            System.getProperty("worldpreview.gpuHeightScan", "true"));
     private static final int BAND_CELLS = Math.clamp(
             Integer.getInteger("worldpreview.gpuHeightBandCells", 12), 0, 64);
     private static final int MIN_BANDED_COLUMNS = 2048;
@@ -72,19 +73,33 @@ public final class GpuHeightScan26 implements AutoCloseable {
     private static final int LANE8_COLUMNS = 256;
     /** Fused upper-graph scan kernel; cleared if it fails at runtime. */
     private volatile GlslGenerator26.Kernel upperKernel;
-    /** Bound contexts own mutable vanilla caches and must stay on one worker. */
-    private ThreadLocal<DensitySampler.Bound> exactDensity;
+    /** Bound caches and the unsynchronized official scratch pool stay on one worker. */
+    private ThreadLocal<RecheckState> exactDensity;
+
+    record RecheckState(DensitySampler.Bound bound, DensityBufferPool pool) {
+        static RecheckState create(RandomState state, NoiseGeneratorSettings settings) {
+            // Age is unused: every recheck clears idle scratch, but keeps vanilla caches.
+            final DensityBufferPool pool = new DensityBufferPool(0);
+            final DensitySampler.Bound bound = state.samplersWithContext(SamplerContext.builder()
+                    .useBufferArena(pool).enableCaches().build()).get(settings.noiseRouter().finalDensity());
+            return new RecheckState(bound, pool);
+        }
+    }
     private volatile GlslGenerator26.Kernel gridUpperKernel;
     private RandomState surfaceState;
     private NoiseGeneratorSettings surfaceSettings;
     private volatile GpuSurfaceSampler26 surfaceSampler;
     private boolean surfaceSamplerTried;
+    private GpuClimateSampler26 climateSampler;
+    private boolean climateSamplerTried;
     private volatile boolean offGridFailed;
     private volatile boolean failed;
     private static final BooleanSupplier NEVER_CANCELED = () -> false;
     /** Diagnostics for the most recent scan on this scanner. */
     volatile long lastGpuNanos;
     volatile long lastCornerPositions;
+    /** Coordinate-input payload bytes of successful corner submissions, excluding layers/scan params. */
+    volatile long lastCornerInputBytes;
     volatile int lastBands;
     volatile int lastCachedBands;
     volatile boolean lastStreaming;
@@ -131,13 +146,21 @@ public final class GpuHeightScan26 implements AutoCloseable {
         this.rootCount = interpolations.size();
     }
 
-    public static GpuHeightScan26 create(SampleUtils sampleUtils) {
-        if (!ENABLED || sampleUtils == null) {
-            return null;
-        }
-        return create(sampleUtils.randomState(), sampleUtils.noiseGeneratorSettings());
+    /** Distinguishes a policy skip from an actual graph/device attempt. */
+    public record Creation(boolean attempted, @org.jetbrains.annotations.Nullable GpuHeightScan26 scanner) {}
+
+    public static Creation tryCreate(SampleUtils sampleUtils) {
+        if (sampleUtils == null || !GpuPolicy.enabled()) return new Creation(false, null);
+        // This is the final policy gate. The private overload below does not
+        // recheck/latch policy: once here a real graph/device attempt is made.
+        return new Creation(true, create(sampleUtils.randomState(), sampleUtils.noiseGeneratorSettings()));
     }
 
+    public static GpuHeightScan26 create(SampleUtils sampleUtils) {
+        return tryCreate(sampleUtils).scanner();
+    }
+
+    /** Test entry point: the caller decides whether a device is used. */
     static GpuHeightScan26 create(RandomState randomState, NoiseGeneratorSettings settings) {
         return create(randomState, settings, Boolean.parseBoolean(
                 System.getProperty("worldpreview.gpuUpperGraph", "true")));
@@ -164,9 +187,6 @@ public final class GpuHeightScan26 implements AutoCloseable {
     static GpuHeightScan26 create(RandomState randomState, NoiseGeneratorSettings settings,
                                   boolean gpuUpperGraph, boolean lazyBranches, boolean cacheColumns,
                                   boolean streaming) {
-        if (!ENABLED) {
-            return null;
-        }
         VulkanGpu gpu = null;
         try {
             if (randomState == null || settings == null) {
@@ -217,9 +237,7 @@ public final class GpuHeightScan26 implements AutoCloseable {
             for (DensityGraph26.Node interpolation : outermost) {
                 fillers.add(interpolation.in.get(0));
             }
-            final GlslGenerator26.Kernel kernel = lazyBranches
-                    ? GlslGenerator26.generateMultiLazyUnbounded(fillers)
-                    : GlslGenerator26.generateMultiFastUnbounded(fillers);
+            final GlslGenerator26.Kernel kernel = GlslGenerator26.generateCornerGrid(fillers, lazyBranches);
             if (kernel.nodes().stream().anyMatch(node -> node.kind == DensityGraph26.Kind.INTERPOLATED)) {
                 WorldPreview.LOGGER.info("[GPU] height scan disabled: nested interpolation in a filler");
                 gpu.close();
@@ -228,7 +246,7 @@ public final class GpuHeightScan26 implements AutoCloseable {
             GlslGenerator26.ColumnKernel columnKernel = null;
             if (cacheColumns && lazyBranches) {
                 try {
-                    columnKernel = GlslGenerator26.generateColumnCached(
+                    columnKernel = GlslGenerator26.generateColumnCachedGrid(
                             fillers, GlslGenerator26.yInvariantNodes(kernel.nodes()));
                 } catch (RuntimeException e) {
                     WorldPreview.LOGGER.info("[GPU] column cache unavailable: {}", e.toString());
@@ -264,8 +282,7 @@ public final class GpuHeightScan26 implements AutoCloseable {
                     streamingKernel == null ? "none" : "gpu (lanes=1/4/8)");
             final GpuHeightScan26 scanner = new GpuHeightScan26(gpu, graph, outermost, kernel, upperKernel,
                     columnKernel, streamingKernel, streamingLaneKernel8, streamingLaneKernel4);
-            scanner.exactDensity = ThreadLocal.withInitial(() -> randomState.samplersWithContext(
-                    SamplerContext.builder().enableCaches().build()).get(settings.noiseRouter().finalDensity()));
+            scanner.exactDensity = ThreadLocal.withInitial(() -> RecheckState.create(randomState, settings));
             scanner.surfaceState = randomState;
             scanner.surfaceSettings = settings;
             return scanner;
@@ -303,7 +320,8 @@ public final class GpuHeightScan26 implements AutoCloseable {
     /** Surface estimates share this world's Vulkan queue, caches and scanner lifetime. */
     public float[] trySurfaceEstimateGrid(int minX, int minZ, int width, int height, int stride,
                                           BooleanSupplier isCanceled) {
-        if (failed || isCanceled.getAsBoolean() || surfaceState == null || surfaceSettings == null) return null;
+        if (failed || !GpuPolicy.enabled() || isCanceled.getAsBoolean()
+                || surfaceState == null || surfaceSettings == null) return null;
         final GpuSurfaceSampler26 sampler;
         synchronized (this) {
             if (failed) return null;
@@ -314,6 +332,30 @@ public final class GpuHeightScan26 implements AutoCloseable {
             sampler = surfaceSampler;
         }
         return sampler == null ? null : sampler.tryGrid(minX, minZ, width, height, stride, isCanceled);
+    }
+
+    /** Climate batches borrow this scanner's device and are closed with it. */
+    public float[] tryClimateBatch(double[] packed, int count, BooleanSupplier isCanceled) {
+        if (failed || !GpuPolicy.enabled() || isCanceled.getAsBoolean()
+                || Thread.currentThread().isInterrupted() || surfaceState == null || surfaceSettings == null) return null;
+        final GpuClimateSampler26 sampler;
+        synchronized (this) {
+            if (failed || !GpuPolicy.enabled() || isCanceled.getAsBoolean()) return null;
+            sampler = climateSampler(() -> GpuClimateSampler26.tryCreate(
+                    gpu, surfaceState, surfaceSettings.noiseRouter()));
+        }
+        return sampler == null ? null : sampler.trySample(packed, count, isCanceled);
+    }
+
+    /** Supplier seam preserves the factory's outcome even if policy changes again before return. */
+    synchronized GpuClimateSampler26 climateSampler(java.util.function.Supplier<GpuClimateSampler26.Creation> factory) {
+        if (failed || !GpuPolicy.enabled()) return null;
+        if (!climateSamplerTried) {
+            final GpuClimateSampler26.Creation result = factory.get();
+            climateSampler = result.sampler();
+            climateSamplerTried = result.attempted();
+        }
+        return climateSampler;
     }
 
     /**
@@ -340,6 +382,7 @@ public final class GpuHeightScan26 implements AutoCloseable {
 
     record Grid(int minX, int minZ, int width, int height, int stride, boolean rowMajor) {
         int columns() { return width * height; }
+        int column(int ix, int iz) { return rowMajor ? iz * width + ix : ix * height + iz; }
         int x(int column) { return minX + (rowMajor ? column % width : column / height) * stride; }
         int z(int column) { return minZ + (rowMajor ? column / width : column % height) * stride; }
         int shaderWidth() { return rowMajor ? -width : height; }
@@ -358,9 +401,48 @@ public final class GpuHeightScan26 implements AutoCloseable {
         }
     }
 
+    /** Compact coordinate input; exactly the former packed position order, not a sampling approximation. */
+    record CornerGrid(double[] input, int positions, int columns, int levels) {
+        static CornerGrid aligned(Grid grid, int yStart, int levels, int[] active, int columns) {
+            final int positions = Math.multiplyExact(columns, levels);
+            final double[] input = new double[10 + (active == null ? 0 : columns)];
+            input[0] = levels;
+            input[1] = positions;
+            input[2] = columns;
+            input[3] = grid.rowMajor ? grid.width : grid.height;
+            input[4] = grid.stride;
+            input[5] = grid.minX;
+            input[6] = grid.minZ;
+            input[7] = yStart;
+            input[8] = active == null ? 0 : 1;
+            input[9] = grid.rowMajor ? 1 : 0;
+            if (active != null) {
+                for (int i = 0; i < columns; i++) input[10 + i] = active[i];
+            }
+            return new CornerGrid(input, positions, columns, levels);
+        }
+
+        static CornerGrid sparse(CornerAxis xs, CornerAxis zs, int yStart, int levels) {
+            final int columns = Math.multiplyExact(xs.coordinates.length, zs.coordinates.length);
+            final int positions = Math.multiplyExact(columns, levels);
+            final double[] input = new double[10 + xs.coordinates.length + zs.coordinates.length];
+            input[0] = levels;
+            input[1] = positions;
+            input[2] = columns;
+            input[3] = xs.coordinates.length;
+            input[7] = yStart;
+            input[8] = 2;
+            input[9] = 1;
+            int p = 10;
+            for (int x : xs.coordinates) input[p++] = x;
+            for (int z : zs.coordinates) input[p++] = z;
+            return new CornerGrid(input, positions, columns, levels);
+        }
+    }
+
     private int[] tryScan(Grid grid, int minY, int maxY, int bandCells,
                            BooleanSupplier isCanceled, boolean allowStreaming) {
-        if (failed || isCanceled.getAsBoolean() || !grid.valid()
+        if (failed || !GpuPolicy.enabled() || isCanceled.getAsBoolean() || !grid.valid()
                 || minY < Integer.MIN_VALUE + 8 || maxY > Integer.MAX_VALUE - 8
                 || (long) maxY - minY >= 65_534) {
             return null;
@@ -368,6 +450,7 @@ public final class GpuHeightScan26 implements AutoCloseable {
         try {
             lastGpuNanos = 0;
             lastCornerPositions = 0;
+            lastCornerInputBytes = 0;
             lastBands = 0;
             lastCachedBands = 0;
             lastStreaming = false;
@@ -391,7 +474,7 @@ public final class GpuHeightScan26 implements AutoCloseable {
                 // only terrain export opts into the separate four-corner lattice.
                 if (!grid.rowMajor || offGridFailed || exactDensity == null || upperKernel == null) return null;
                 final int[] heights = scanOffGrid(grid, minY, maxY, isCanceled, uncertain);
-                return correctHeights(heights, grid, minY, maxY, uncertain, isCanceled);
+                return correctHeights(heights, grid, minY, maxY, uncertain, true, isCanceled);
             }
             final GlslGenerator26.Kernel streaming = streamingKernel;
             if (allowStreaming && upperKernel != null && (long) maxY - minY >= 63) {
@@ -404,7 +487,7 @@ public final class GpuHeightScan26 implements AutoCloseable {
                         lastStreaming = true;
                         lastStreamingLanes = 1;
                         decodeHeights(words, minY, null, uncertain);
-                        return correctHeights(words, grid, minY, maxY, uncertain, isCanceled);
+                        return correctHeights(words, grid, minY, maxY, uncertain, false, isCanceled);
                     } catch (CancellationException e) {
                         throw e;
                     } catch (Throwable t) {
@@ -427,7 +510,7 @@ public final class GpuHeightScan26 implements AutoCloseable {
                             lastStreaming = true;
                             lastStreamingLanes = laneCount;
                             decodeHeights(words, minY, null, uncertain);
-                            return correctHeights(words, grid, minY, maxY, uncertain, isCanceled);
+                            return correctHeights(words, grid, minY, maxY, uncertain, false, isCanceled);
                         } catch (CancellationException e) {
                             throw e;
                         } catch (Throwable t) {
@@ -443,7 +526,7 @@ public final class GpuHeightScan26 implements AutoCloseable {
             final int[] heights = bandCells > 0 && upperKernel != null && columns >= MIN_BANDED_COLUMNS
                     ? scanBanded(grid, minY, maxY, Math.min(bandCells, 64), isCanceled, uncertain)
                     : scan(grid, minY, maxY, isCanceled, uncertain);
-            return correctHeights(heights, grid, minY, maxY, uncertain, isCanceled);
+            return correctHeights(heights, grid, minY, maxY, uncertain, false, isCanceled);
         } catch (CancellationException e) {
             return null;
         } catch (Throwable t) {
@@ -461,8 +544,7 @@ public final class GpuHeightScan26 implements AutoCloseable {
         final int[] active = new int[columns];
         for (int i = 0; i < columns; i++) active[i] = i;
         int remaining = columns;
-        // A band contains whole original 32-block slabs. Changing their lower
-        // boundary would change fillCell's initial multiply on partial cells.
+        // Group complete slabs to match the preview's Y partition.
         final int bandHeight = Math.max(32, bandCells * 8 / 32 * 32);
         for (int top = maxY; top >= minY && remaining > 0;) {
             if (failed || isCanceled.getAsBoolean()) return null;
@@ -473,15 +555,7 @@ public final class GpuHeightScan26 implements AutoCloseable {
             if ((long) remaining * levels > 1_048_576
                     || (long) remaining * levels * rootCount > 4_194_304) return null;
             final int positions = remaining * levels;
-            final double[] packed = new double[Math.multiplyExact(positions, 3)];
-            int p = 0;
-            for (int a = 0; a < remaining; a++) {
-                for (int level = 0; level < levels; level++) {
-                    packed[p++] = grid.x(active[a]);
-                    packed[p++] = yStart + level * 8;
-                    packed[p++] = grid.z(active[a]);
-                }
-            }
+            final CornerGrid corners = CornerGrid.aligned(grid, yStart, levels, active, remaining);
             final int[] params = new int[11 + remaining];
             params[0] = grid.minX;
             params[1] = grid.minZ;
@@ -501,7 +575,7 @@ public final class GpuHeightScan26 implements AutoCloseable {
             final long gpuStart = System.nanoTime();
             final int[] bandHeights;
             try {
-                bandHeights = dispatchHeights(upper, packed, positions, levels, remaining, params, isCanceled);
+                bandHeights = dispatchHeights(upper, corners, params, isCanceled);
             } catch (CancellationException e) {
                 throw e;
             } catch (Throwable t) {
@@ -533,15 +607,7 @@ public final class GpuHeightScan26 implements AutoCloseable {
                 || (long) columns * levels * rootCount > 4_194_304) return null;
         final int positions = columns * levels;
 
-        final double[] packed = new double[Math.multiplyExact(positions, 3)];
-        int p = 0;
-        for (int column = 0; column < columns; column++) {
-            for (int level = 0; level < levels; level++) {
-                packed[p++] = grid.x(column);
-                packed[p++] = yStart + level * 8;
-                packed[p++] = grid.z(column);
-            }
-        }
+        final CornerGrid corners = CornerGrid.aligned(grid, yStart, levels, null, columns);
 
         final GlslGenerator26.Kernel upper = this.upperKernel;
         if (upper != null) {
@@ -551,7 +617,7 @@ public final class GpuHeightScan26 implements AutoCloseable {
             };
             try {
                 final long gpuStart = System.nanoTime();
-                final int[] heights = dispatchHeights(upper, packed, positions, levels, columns, params, isCanceled);
+                final int[] heights = dispatchHeights(upper, corners, params, isCanceled);
                 lastGpuNanos = System.nanoTime() - gpuStart;
                 lastCornerPositions = positions;
                 lastBands = 1;
@@ -571,9 +637,10 @@ public final class GpuHeightScan26 implements AutoCloseable {
             return null;
         }
         final long gpuStart = System.nanoTime();
-        final float[] values = gpu.dispatchF64WithLayers(
-                kernel.glsl(), packed, positions * rootCount, kernel.layerBytes(), isCanceled);
+        final float[] values = gpu.dispatchGridWithLayers(
+                kernel.glsl(), corners.input(), positions, positions * rootCount, kernel.layerBytes(), isCanceled);
         lastGpuNanos = System.nanoTime() - gpuStart;
+        lastCornerInputBytes += (long) corners.input().length * Double.BYTES;
         lastCornerPositions = positions;
         lastBands = 1;
         if (isCanceled.getAsBoolean()) {
@@ -599,13 +666,7 @@ public final class GpuHeightScan26 implements AutoCloseable {
                 if (inCell == 0) {
                     return v0;
                 }
-                final float v1 = values[pos + rootCount];
-                final int slabBottom = Math.max(minY, maxY - ((maxY - y) / 32) * 32 - 31);
-                final int first = Math.max(0, slabBottom - Math.floorDiv(y, 8) * 8);
-                final float step = (v1 - v0) * 0.125F;
-                float value = v0 + step * first;
-                for (int k = first; k < inCell; k++) value += step;
-                return value;
+                return DensityGraph26.bulkLinear(v0, values[pos + rootCount], inCell, 8);
             }
         }
 
@@ -654,17 +715,7 @@ public final class GpuHeightScan26 implements AutoCloseable {
             final long positionCount = cornerColumns * levels;
             if (positionCount > 1_048_576 || positionCount * rootCount > 4_194_304) return null;
             final int positions = (int) positionCount;
-            final double[] packed = new double[positions * 3];
-            int p = 0;
-            for (int z : zs.coordinates) {
-                for (int x : xs.coordinates) {
-                    for (int level = 0; level < levels; level++) {
-                        packed[p++] = x;
-                        packed[p++] = yStart + level * 8;
-                        packed[p++] = z;
-                    }
-                }
-            }
+            final CornerGrid corners = CornerGrid.sparse(xs, zs, yStart, levels);
             GlslGenerator26.Kernel upper = gridUpperKernel;
             if (upper == null) {
                 upper = GlslGenerator26.generateGridUpperScan(interpolations, graph.root());
@@ -690,9 +741,10 @@ public final class GpuHeightScan26 implements AutoCloseable {
             System.arraycopy(xs.lowerIndices, 0, params, 16, grid.width);
             System.arraycopy(zs.lowerIndices, 0, params, 16 + grid.width, grid.height);
             final long start = System.nanoTime();
-            final int[] words = gpu.dispatchHeightScan(kernel.glsl(), upper.glsl(), packed,
-                    positions * rootCount, kernel.layerBytes(), params, isCanceled);
+            final int[] words = gpu.dispatchHeightGrid(kernel.glsl(), upper.glsl(), corners.input(),
+                    positions, positions * rootCount, kernel.layerBytes(), params, isCanceled);
             lastGpuNanos = System.nanoTime() - start;
+            lastCornerInputBytes += (long) corners.input().length * Double.BYTES;
             lastCornerPositions = positions;
             lastBands = 1;
             lastOffGrid = true;
@@ -746,60 +798,111 @@ public final class GpuHeightScan26 implements AutoCloseable {
         }
     }
 
-    /** Only uncertain columns touch vanilla; retain its original slab's starting offset. */
+    /** Recheck only uncertain heights, preserving vanilla's original volume axes. */
     private int[] correctHeights(int[] heights, Grid grid, int minY, int maxY,
-                                 int[] uncertain, BooleanSupplier isCanceled) {
+                                 int[] uncertain, boolean offGrid, BooleanSupplier isCanceled) {
         if (heights == null || isCanceled.getAsBoolean()) return null;
         if (uncertain == null) return heights;
         final long start = System.nanoTime();
+        RecheckState recheck = null;
         DensitySampler.Bound bound = null;
-        for (int column = 0; column < heights.length; column++) {
-            final int top = uncertain[column];
-            if (top == Integer.MIN_VALUE || (heights[column] != Integer.MIN_VALUE
-                    && top < heights[column] - 1)) continue;
-            if (failed || isCanceled.getAsBoolean()) return null;
-            if (bound == null) bound = exactDensity.get();
-            lastRecheckedColumns++;
-            final int x = grid.x(column);
-            final int z = grid.z(column);
-            int found = Integer.MIN_VALUE;
-            int searchTop = top;
-            int slabTop = maxY - ((maxY - top) / 32) * 32;
-            while (slabTop >= minY) {
-                if (isCanceled.getAsBoolean()) return null;
-                final int bottom = Math.max(minY, slabTop - 31);
-                final DensityVolume volume = new DensityVolume(1, searchTop - bottom + 1, 1, x, bottom, z);
-                try (ScopedDensityBuffer buffer = bound.sampleVolume(volume)) {
-                    for (int y = searchTop; y >= bottom; y--) {
-                        if (buffer.get(y - bottom) > 0.0F) {
-                            found = y + 1;
-                            break;
+        try {
+            // On a cell-aligned grid a single column uses the same copy plan on X/Z.
+            // Off-grid exports need their original tile because a one-point axis or
+            // truncated slab may choose different interpolation arithmetic.
+            for (int zIndex = 0; zIndex < grid.height;) {
+                final int z = grid.minZ + zIndex * grid.stride;
+                final int sizeZ = offGrid ? exportTileSize(z, grid.height - zIndex, grid.stride) : 1;
+                for (int xIndex = 0; xIndex < grid.width;) {
+                    if (failed || isCanceled.getAsBoolean()) return null;
+                    final int x = grid.minX + xIndex * grid.stride;
+                    final int sizeX = offGrid ? exportTileSize(x, grid.width - xIndex, grid.stride) : 1;
+                    int highest = Integer.MIN_VALUE;
+                    int remaining = 0;
+                    for (int ix = 0; ix < sizeX; ix++) {
+                        for (int iz = 0; iz < sizeZ; iz++) {
+                            int i = grid.column(xIndex + ix, zIndex + iz);
+                            if (uncertain[i] == Integer.MIN_VALUE) continue;
+                            if (heights[i] != Integer.MIN_VALUE && uncertain[i] < heights[i] - 1) {
+                                uncertain[i] = Integer.MIN_VALUE;
+                                continue;
+                            }
+                            highest = Math.max(highest, uncertain[i]);
+                            heights[i] = Integer.MIN_VALUE;
+                            remaining++;
                         }
                     }
+                    if (remaining > 0) {
+                        if (bound == null) {
+                            recheck = exactDensity.get();
+                            bound = recheck.bound();
+                        }
+                        lastRecheckedColumns += remaining;
+                        final int firstSlabTop = maxY - ((maxY - highest) / 32) * 32;
+                        for (int top = firstSlabTop; remaining > 0 && top >= minY; top -= 32) {
+                            if (isCanceled.getAsBoolean()) return null;
+                            final int bottom = Math.max(minY, top - 31);
+                            final DensityVolume volume = new DensityVolume(sizeX, top - bottom + 1, sizeZ,
+                                    x, bottom, z, sizeX == 1 ? 1 : grid.stride, 1, sizeZ == 1 ? 1 : grid.stride);
+                            // Bound.sampleVolume(volume) cannot close this outer buffer if sampling throws.
+                            try (ScopedDensityBuffer buffer = bound.context().acquireBuffer(volume)) {
+                                try {
+                                    bound.sampleVolume(buffer, volume);
+                                } catch (RuntimeException | Error e) {
+                                    // Only a sampling failure can leave partially populated cache cells.
+                                    try {
+                                        bound.context().clearCaches();
+                                    } catch (RuntimeException | Error cleanup) {
+                                        if (cleanup != e) e.addSuppressed(cleanup);
+                                    } finally {
+                                        exactDensity.remove();
+                                    }
+                                    throw e;
+                                }
+                                for (int ix = 0; ix < sizeX; ix++) {
+                                    if (isCanceled.getAsBoolean()) return null;
+                                    for (int iz = 0; iz < sizeZ; iz++) {
+                                        int i = grid.column(xIndex + ix, zIndex + iz);
+                                        for (int y = Math.min(top, uncertain[i]); y >= bottom; y--) {
+                                            if (buffer.get(volume.indexUnchecked(ix, y - bottom, iz)) > 0.0F) {
+                                                heights[i] = y + 1;
+                                                uncertain[i] = Integer.MIN_VALUE;
+                                                remaining--;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    xIndex += sizeX;
                 }
-                if (found != Integer.MIN_VALUE) break;
-                slabTop = bottom - 1;
-                searchTop = slabTop;
+                zIndex += sizeZ;
             }
-            heights[column] = found;
+            lastRecheckNanos += System.nanoTime() - start;
+            return isCanceled.getAsBoolean() ? null : heights;
+        } finally {
+            // Only idle scratch is dropped. Checked-out vanilla cache buffers stay live.
+            // This bounds added idle retention between scans, not peak memory in one scan.
+            if (recheck != null) recheck.pool().clear();
         }
-        lastRecheckNanos += System.nanoTime() - start;
-        return isCanceled.getAsBoolean() ? null : heights;
     }
 
-    private int[] dispatchHeights(GlslGenerator26.Kernel upper, double[] packed, int positions,
-                                   int levels, int columns, int[] params, BooleanSupplier isCanceled) {
+    private static int exportTileSize(int origin, int count, int stride) {
+        final int region = NoiseHeightSampler26.REGION_BLOCKS;
+        return Math.min(count, (region - 1 - Math.floorMod(origin, region)) / stride + 1);
+    }
+
+    private int[] dispatchHeights(GlslGenerator26.Kernel upper, CornerGrid corners,
+                                   int[] params, BooleanSupplier isCanceled) {
         final GlslGenerator26.ColumnKernel cached = columnKernel;
-        if (cached != null && positions >= MIN_CACHED_POSITIONS && levels >= 8) {
-            final double[] input = new double[packed.length + 3];
-            input[0] = levels;
-            input[1] = positions;
-            input[2] = columns;
-            System.arraycopy(packed, 0, input, 3, packed.length);
+        if (cached != null && corners.positions() >= MIN_CACHED_POSITIONS && corners.levels() >= 8) {
             try {
-                final int[] heights = gpu.dispatchHeightScanColumnCached(cached.columnGlsl(), cached.cornerGlsl(),
-                        upper.glsl(), input, positions * rootCount, cached.valuesPerColumn(),
+                final int[] heights = gpu.dispatchHeightGridColumnCached(cached.columnGlsl(), cached.cornerGlsl(),
+                        upper.glsl(), corners.input(), corners.positions() * rootCount, cached.valuesPerColumn(),
                         cached.layerBytes(), params, isCanceled);
+                lastCornerInputBytes += (long) corners.input().length * Double.BYTES;
                 lastCachedBands++;
                 return heights;
             } catch (CancellationException e) {
@@ -810,8 +913,10 @@ public final class GpuHeightScan26 implements AutoCloseable {
                 WorldPreview.LOGGER.warn("[GPU] column cache failed, using independent corners: {}", t.toString());
             }
         }
-        return gpu.dispatchHeightScan(kernel.glsl(), upper.glsl(), packed,
-                positions * rootCount, kernel.layerBytes(), params, isCanceled);
+        final int[] heights = gpu.dispatchHeightGrid(kernel.glsl(), upper.glsl(), corners.input(), corners.positions(),
+                corners.positions() * rootCount, kernel.layerBytes(), params, isCanceled);
+        lastCornerInputBytes += (long) corners.input().length * Double.BYTES;
+        return heights;
     }
 
     boolean hasColumnCache() {
@@ -830,6 +935,13 @@ public final class GpuHeightScan26 implements AutoCloseable {
     @Override
     public void close() {
         failed = true;
+        synchronized (this) {
+            if (climateSampler != null) {
+                climateSampler.close();
+                climateSampler = null;
+            }
+            climateSamplerTried = true;
+        }
         try {
             gpu.close();
         } catch (Throwable t) {

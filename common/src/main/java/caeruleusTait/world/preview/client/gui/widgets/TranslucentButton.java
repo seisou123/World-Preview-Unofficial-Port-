@@ -64,7 +64,7 @@ public class TranslucentButton extends Button {
      * was why the selected rail button looked different from the other two.
      * Our fill/outline/text ramp is the only thing drawn.
      */
-    protected void extractContents(GuiGraphicsExtractor gg, int mouseX, int mouseY, float partialTick) {
+    protected void extractContents(GuiGraphicsExtractor gg) {
         int x = getX();
         int y = getY();
         int w = getWidth();
@@ -73,7 +73,10 @@ public class TranslucentButton extends Button {
         // active=false on that button, so `active` cannot be read as
         // "disabled".  Hover applies to the selected button too; true
         // disabled = active=false AND not selected (structures page off).
-        boolean hov = isHoveredOrFocused() && (this.active || this.selected);
+        int mouseX = gg.mouseX();
+        int mouseY = gg.mouseY();
+        boolean hovered = gg.containsPointInScissor(mouseX, mouseY) && areCoordinatesInRectangle(mouseX, mouseY);
+        boolean hov = (hovered || isFocused()) && (this.active || this.selected);
 
         // Background: identical for all three buttons — selection is NOT
         // expressed through darkness (the selected tab used to render darker,

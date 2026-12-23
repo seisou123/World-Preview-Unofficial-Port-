@@ -46,7 +46,7 @@ public final class StructureSelectScreen extends Screen {
     protected void init() {
         clearWidgets();
 
-        pickList = new StructurePickList(minecraft, structureEntries(), currentId);
+        pickList = new StructurePickList(minecraft, structureEntries(), currentId, id -> StructureSearchSupport.inspect(container, id));
         pickList.setX(8);
         pickList.setY(48);
         pickList.setWidth(width - 16);
@@ -91,10 +91,10 @@ public final class StructureSelectScreen extends Screen {
     }
 
     @Override
-    public void extractRenderState(GuiGraphicsExtractor graphics, int mouseX, int mouseY, float partialTick) {
+    public void extractRenderState(GuiGraphicsExtractor graphics) {
         graphics.fill(0, 0, width, height, 0xFF101018);
         graphics.centeredText(font, title, width / 2, 8, 0xFFFFFFFF);
-        super.extractRenderState(graphics, mouseX, mouseY, partialTick);
+        super.extractRenderState(graphics);
     }
 
     @Override
@@ -116,7 +116,7 @@ public final class StructureSelectScreen extends Screen {
         // the mouse holds still). The screen only routes the release: vanilla's
         // container does not forward non-primary releases to the focused child.
         if (event.button() == InputConstants.MOUSE_BUTTON_MIDDLE
-                && pickList.visible
+                && pickList.isVisible()
                 && pickList.isMouseOver(event.x(), event.y())
                 && pickList.beginScrollPan(event.y())) {
             listPanActive = true;

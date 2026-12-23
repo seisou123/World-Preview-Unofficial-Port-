@@ -54,7 +54,7 @@ class GpuDensityGraphTest {
         Assumptions.assumeTrue(gpu != null, "Vulkan unavailable");
         try (gpu) {
             Assumptions.assumeTrue(gpu.supportsFloat64(), "device has no shaderFloat64");
-            final RandomState state = RandomState.create(
+            final RandomState state = RandomState.createForTesting(
                     lookup.lookupOrThrow(Registries.NOISE), SEED, overworld);
             final DensityFunction root = overworld.noiseRouter().finalDensity();
             final DensityGraph26 graph = DensityGraph26.build(state, root);

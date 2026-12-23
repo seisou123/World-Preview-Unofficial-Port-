@@ -68,6 +68,31 @@ class PreviewStorageBinaryCacheTest {
     }
 
     @Test
+    void layerFirstUsedAfterCountingCannotDisplaceACountedLayer() throws IOException {
+        var original = new PreviewStorage(0, 24);
+        original.section4(0, 4, 0, PreviewStorage.FLAG_BIOME).set(0, 0, (short) 27);
+        var bytes = new ByteArrayOutputStream();
+        try (var out = new DataOutputStream(new java.io.OutputStream() {
+            @Override public void write(int b) {
+                bytes.write(b);
+                if (bytes.size() == 5 * Integer.BYTES) {
+                    // Header through layerCount is written, before the first layer record.
+                    original.section4(0, 0, 0, PreviewStorage.FLAG_BIOME).set(0, 0, (short) 15);
+                }
+            }
+        })) {
+            original.writeBinary(out);
+        }
+        assertEquals(15, original.getRawData4(0, 0, 0, PreviewStorage.FLAG_BIOME));
+        try (var in = new DataInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
+            var restored = PreviewStorage.readBinary(in, 0, 24);
+            assertEquals(27, restored.getRawData4(0, 4, 0, PreviewStorage.FLAG_BIOME));
+            assertEquals(Short.MIN_VALUE, restored.getRawData4(0, 0, 0, PreviewStorage.FLAG_BIOME));
+            assertEquals(-1, in.read(), "declared levels consume the whole payload");
+        }
+    }
+
+    @Test
     void halfAndQuarterSectionsRoundTrip() throws IOException {
         PreviewSectionHalf half = new PreviewSectionHalf(0, 0);
         half.set(0, 0, (short) 11);

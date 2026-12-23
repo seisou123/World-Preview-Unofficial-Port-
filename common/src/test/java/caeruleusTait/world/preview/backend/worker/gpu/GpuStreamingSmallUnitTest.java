@@ -39,7 +39,7 @@ class GpuStreamingSmallUnitTest {
 
     @Test
     void scannerPolicyUsesLanesOnlyForSmallUnits() {
-        final var state = RandomState.create(lookup.lookupOrThrow(Registries.NOISE), 10292992L, settings);
+        final var state = RandomState.createForTesting(lookup.lookupOrThrow(Registries.NOISE), 10292992L, settings);
         final var staged = GpuHeightScan26.create(state, settings, true, true, true, false);
         final var scanner = GpuHeightScan26.create(state, settings, true, true, true, true);
         Assumptions.assumeTrue(staged != null, "Vulkan unavailable");
@@ -67,14 +67,14 @@ class GpuStreamingSmallUnitTest {
 
     @Test
     void failedLaneCompilationFallsBackToStaged() {
-        final var state = RandomState.create(lookup.lookupOrThrow(Registries.NOISE), 42L, settings);
+        final var state = RandomState.createForTesting(lookup.lookupOrThrow(Registries.NOISE), 42L, settings);
         final var graph = DensityGraph26.build(state, settings.noiseRouter().finalDensity());
         final var interpolations = GpuHeightScan26.outermostInterpolations(graph);
         for (int i = 0; i < interpolations.size(); i++) interpolations.get(i).gpuRootIndex = i;
         final var fillers = interpolations.stream().map(n -> n.in.get(0)).toList();
-        final var kernel = GlslGenerator26.generateMultiLazyUnbounded(fillers);
+        final var kernel = GlslGenerator26.generateCornerGrid(fillers, true);
         final var upper = GlslGenerator26.generateUpperScan(interpolations, graph.root());
-        final var columnCache = GlslGenerator26.generateColumnCached(
+        final var columnCache = GlslGenerator26.generateColumnCachedGrid(
                 fillers, GlslGenerator26.yInvariantNodes(kernel.nodes()));
         final var invalid = new GlslGenerator26.Kernel(
                 "#version 450\n#error lane scan test failure\nvoid main() {}\n",

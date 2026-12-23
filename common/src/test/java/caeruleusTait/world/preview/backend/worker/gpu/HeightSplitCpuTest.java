@@ -36,7 +36,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
  * <b>interpolation input</b> may be filled linearly, after which the remaining
  * graph is evaluated per block.</p>
  *
- * <p>This test builds corner grids for the outermost {@code InterpolatedFunction}
+ * <p>This test builds corner grids for the outermost {@code UpscaleFunction}
  * nodes with the CPU IR, evaluates the upper graph per block with a corner
  * provider, and compares the heights with {@link BulkDensityScan}.</p>
  */
@@ -62,7 +62,7 @@ class HeightSplitCpuTest {
 
     @Test
     void splitHeightsMatchBulkScan() {
-        final RandomState state = RandomState.create(
+        final RandomState state = RandomState.createForTesting(
                 lookup.lookupOrThrow(Registries.NOISE), SEED, overworld);
         final DensityFunction root = overworld.noiseRouter().finalDensity();
         final DensityGraph26 graph = DensityGraph26.build(state, root);
@@ -146,12 +146,7 @@ class HeightSplitCpuTest {
                         return v0;
                     }
                     final float v1 = grid[column * levels + level + 1];
-                    final float step = (v1 - v0) * 0.125F;
-                    float value = v0;
-                    for (int k = 0; k < inCell; k++) {
-                        value += step;
-                    }
-                    return value;
+                    return DensityGraph26.bulkLinear(v0, v1, inCell, 8);
                 }
             };
 

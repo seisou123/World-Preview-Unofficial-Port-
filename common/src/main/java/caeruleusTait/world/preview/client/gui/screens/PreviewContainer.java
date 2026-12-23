@@ -7,6 +7,7 @@ import caeruleusTait.world.preview.WorldPreview;
 import caeruleusTait.world.preview.WorldPreviewConfig;
 import caeruleusTait.world.preview.backend.PreviewSetupProgress;
 import caeruleusTait.world.preview.backend.WorkManager;
+import caeruleusTait.world.preview.backend.runtime.PreviewRuntimeCache;
 import caeruleusTait.world.preview.backend.analysis.AnalysisSession;
 import caeruleusTait.world.preview.backend.analysis.Region;
 import caeruleusTait.world.preview.backend.analysis.AnalysisRequest;
@@ -22,6 +23,7 @@ import caeruleusTait.world.preview.backend.color.NoiseColorProvider;
 import caeruleusTait.world.preview.backend.color.PreviewData;
 import caeruleusTait.world.preview.backend.color.PreviewMappingData;
 import caeruleusTait.world.preview.client.gui.PreviewContainerDataProvider;
+import caeruleusTait.world.preview.client.gui.PreparedPreviewContext;
 import caeruleusTait.world.preview.client.gui.PreviewDisplayDataProvider;
 import caeruleusTait.world.preview.client.gui.widgets.OldStyleImageButton;
 import caeruleusTait.world.preview.client.gui.widgets.PreviewDisplay;
@@ -90,6 +92,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import java.util.stream.StreamSupport;
 
@@ -180,6 +183,7 @@ public class PreviewContainer implements AutoCloseable, PreviewDisplayDataProvid
     private Button saveSeed;
     private TranslucentButton openAnalysis;
     private TranslucentButton seedSearchButton;
+    private TranslucentButton findTarget;
     private Button settings;
     private Button resetToZeroZero;
     private ToggleButton toggleCaves;
@@ -209,6 +213,7 @@ public class PreviewContainer implements AutoCloseable, PreviewDisplayDataProvid
     private int floatingPanel = -1;
     // Width of the floating panel when collapsed
     private static final int RAIL_WIDTH = 28;
+    private static final int RAIL_STEP = LINE_HEIGHT - 2 + 4;
     private static final int FLOATING_PANEL_WIDTH = 180;
     /** Lower bound for the content-adapted floating panel width. */
     static final int MIN_FLOATING_PANEL_WIDTH = 96;
@@ -231,8 +236,8 @@ public class PreviewContainer implements AutoCloseable, PreviewDisplayDataProvid
     private ScreenRectangle lastScreenRectangle;
 
     private boolean inhibitUpdates = true;
-    private boolean isUpdating = false;
-    private boolean setupFailed = false;
+    private volatile boolean isUpdating = false;
+    private volatile boolean setupFailed = false;
     private volatile boolean cacheLoading = false;
     private volatile boolean closed = false;
     private final ScheduledExecutorService reloadExecutor = Executors.newSingleThreadScheduledExecutor();
@@ -250,6 +255,7 @@ public class PreviewContainer implements AutoCloseable, PreviewDisplayDataProvid
     // only crossing into/out of the 2/1 px levels (stride 2/4) resamples.
     // structuralStrideSnapshot == -1 means "no snapshot".
     private boolean structuralFullVertSnapshot;
+    private boolean structuralCompressionSnapshot;
     private int structuralStrideSnapshot = -1;
 
     /**
@@ -258,6 +264,14 @@ public class PreviewContainer implements AutoCloseable, PreviewDisplayDataProvid
      * accessed from the render thread (the setup starts there).
      */
     private Object lastSetupInputs;
+    private Object preparedSamplingInputs;
+    // Event coalescing only, not an mtime/TTL cache: every consumed check reads source bytes.
+    private ScheduledFuture<?> pendingSourcePackCheck;
+    private long requestedSourceCheck;
+    private long consumedSourceCheck;
+    private long lastAttemptedSourceCheck;
+    private final Object runtimeBuildGuard = new Object();
+    private boolean runtimeBuilding;
     private RenderSettings.SamplerType structuralSamplerSnapshot;
     private Identifier structuralDimensionSnapshot;
 
@@ -267,11 +281,13 @@ public class PreviewContainer implements AutoCloseable, PreviewDisplayDataProvid
     // unchanged, and a changed value must rebuild - a completed chunk is
     // skipped by the storage probe, so enabling noise storage or widening the
     // height range after the fact would leave permanent holes.
+    private int structuralThreadCountSnapshot = -1;
     private int structuralHeightmapMinSnapshot = Integer.MIN_VALUE;
     private int structuralHeightmapMaxSnapshot = Integer.MIN_VALUE;
     private boolean structuralStoreNoiseSnapshot;
     private boolean structuralOnlyVisualSnapshot;
     private boolean structuralNoiseOverlaySnapshot;
+    private boolean structuralTerrainPaletteSnapshot;
     private String structuralColorMapSnapshot;
 
     // Seed edits trigger a full world reload; debounce them so typing (or a
@@ -354,7 +370,6 @@ public class PreviewContainer implements AutoCloseable, PreviewDisplayDataProvid
         // Register the listener AFTER setting inhibitUpdates to false to avoid race conditions
         inhibitUpdates = false;
         dataProvider.registerSettingsChangeListener(this::updateSettings);
-        updateSettings();
     }
 
     private void createServices() {
@@ -390,15 +405,21 @@ public class PreviewContainer implements AutoCloseable, PreviewDisplayDataProvid
                 WorldPreviewComponents.ANALYSIS_OPEN, ignored -> openAnalysisScreen());
         openAnalysis.setTooltip(Tooltip.create(WorldPreviewComponents.ANALYSIS_OPEN_TOOLTIP));
         openAnalysis.active = false;
-        openAnalysis.visible = cfg.showAnalysisButton;
+        openAnalysis.setVisible(cfg.showAnalysisButton);
         toRender.add(openAnalysis);
 
         seedSearchButton = new TranslucentButton(
                 ((ScreenAccessor) screen).getFont(), 0, 0, RAIL_WIDTH - 2, LINE_HEIGHT - 2,
                 WorldPreviewComponents.SEARCH_OPEN, x -> openSeedSearchScreen(null, null, false));
         seedSearchButton.setTooltip(Tooltip.create(WorldPreviewComponents.SEARCH_OPEN_TOOLTIP));
-        seedSearchButton.visible = cfg.showSeedSearchButton;
+        seedSearchButton.setVisible(cfg.showSeedSearchButton);
         toRender.add(seedSearchButton);
+
+        Font font = ((ScreenAccessor) screen).getFont();
+        findTarget = new TranslucentButton(font, 0, 0, 36, LINE_HEIGHT - 2,
+                Component.translatable("world_preview.navigation.find"), ignored -> openMapTargets());
+        findTarget.setTooltip(Tooltip.create(Component.translatable("world_preview.navigation.find.tooltip")));
+        toRender.add(findTarget);
 
         settings = iconButton(60, 20, x -> {
             suspendForSettings();
@@ -408,7 +429,7 @@ public class PreviewContainer implements AutoCloseable, PreviewDisplayDataProvid
         settings.active = false; // Do not allow clicking away until we loaded levelStemKeys
         toRender.add(settings);
 
-        resetToZeroZero = iconButton(120, 20, x -> renderSettings.resetCenter());
+        resetToZeroZero = iconButton(120, 20, x -> previewDisplay.resetMapCenter());
         resetToZeroZero.setTooltip(Tooltip.create(BTN_HOME));
         toRender.add(resetToZeroZero);
 
@@ -416,7 +437,7 @@ public class PreviewContainer implements AutoCloseable, PreviewDisplayDataProvid
                 .builder(BTN_RESET_STRUCTURES, x -> Arrays.stream(allStructures).forEach(StructuresList.StructureEntry::reset))
                 .build();
         resetDefaultStructureVisibility.setTooltip(Tooltip.create(BTN_RESET_STRUCTURES_TOOLTIP));
-        resetDefaultStructureVisibility.visible = false;
+        resetDefaultStructureVisibility.setVisible(false);
         toRender.add(resetDefaultStructureVisibility);
     }
 
@@ -513,7 +534,7 @@ public class PreviewContainer implements AutoCloseable, PreviewDisplayDataProvid
                 BUTTONS_TEXTURE, BUTTONS_TEX_WIDTH, BUTTONS_TEX_HEIGHT,
                 x -> selectViewMode(BIOMES)
         );
-        toggleBiomes.visible = false;
+        toggleBiomes.setVisible(false);
         toggleBiomes.active = true;
         toggleBiomes.setTooltip(Tooltip.create(BTN_TOGGLE_BIOMES));
         toRender.add(toggleBiomes);
@@ -524,7 +545,7 @@ public class PreviewContainer implements AutoCloseable, PreviewDisplayDataProvid
                 BUTTONS_TEXTURE, BUTTONS_TEX_WIDTH, BUTTONS_TEX_HEIGHT,
                 x -> selectViewMode(renderSettings.lastNoise)
         );
-        toggleNoise.visible = false;
+        toggleNoise.setVisible(false);
         toggleNoise.active = false;
         toggleNoise.setTooltip(Tooltip.create(BTN_TOGGLE_NOISE));
         toRender.add(toggleNoise);
@@ -535,7 +556,7 @@ public class PreviewContainer implements AutoCloseable, PreviewDisplayDataProvid
                 BUTTONS_TEXTURE, BUTTONS_TEX_WIDTH, BUTTONS_TEX_HEIGHT,
                 x -> selectViewMode(HEIGHTMAP)
         );
-        toggleHeightmap.visible = false;
+        toggleHeightmap.setVisible(false);
         toggleHeightmap.active = false;
         toRender.add(toggleHeightmap);
 
@@ -546,7 +567,7 @@ public class PreviewContainer implements AutoCloseable, PreviewDisplayDataProvid
                 x -> selectViewMode(INTERSECTIONS)
         );
         toggleIntersections.active = false;
-        toggleIntersections.visible = false;
+        toggleIntersections.setVisible(false);
         toRender.add(toggleIntersections);
 
         noiseCycleButton = CycleButton
@@ -554,7 +575,7 @@ public class PreviewContainer implements AutoCloseable, PreviewDisplayDataProvid
                 .withValues(List.of(NOISE_TEMPERATURE, NOISE_HUMIDITY, NOISE_DEPTH, NOISE_CONTINENTALNESS, NOISE_WEIRDNESS, NOISE_EROSION, NOISE_PEAKS_AND_VALLEYS))
                 .create(0, 0, 200, 20, BTN_CYCLE_NOISE, (btn, val) -> selectViewMode(val));
         noiseCycleButton.active = false;
-        noiseCycleButton.visible = false;
+        noiseCycleButton.setVisible(false);
         toRender.add(noiseCycleButton);
 
         toggleExpand = new ToggleButton(
@@ -643,6 +664,40 @@ public class PreviewContainer implements AutoCloseable, PreviewDisplayDataProvid
                 previewDisplay.showHud(Component.translatable("world_preview.preview.locate_not_visible"));
             }
         });
+    }
+
+    boolean mapReady() {
+        return !closed && !isUpdating && !setupFailed && workManager.isSetup()
+                && workManager.worldgenContext() != null && workManager.previewStorage() != null
+                && pendingSeedEditValue == null;
+    }
+
+    private void openMapTargets() {
+        if (!mapReady()) {
+            previewDisplay.showHud(Component.translatable("world_preview.navigation.busy"));
+            return;
+        }
+        minecraft.gui.setScreen(new MapTargetScreen(parentScreen, this));
+    }
+
+    /** Shared by the finder and analysis. Only the horizontal position travels. */
+    public void navigateToTarget(int x, int z) {
+        if (!mapReady()) return;
+        BlockPos current = previewDisplay.center();
+        BlockPos destination = new BlockPos(x, current.getY(), z);
+        showMapTarget(destination);
+    }
+
+    private void showMapTarget(BlockPos pos) {
+        previewDisplay.locateTo(pos);
+        previewDisplay.showHud(Component.translatable("world_preview.navigation.target", pos.getX(), pos.getZ()));
+    }
+
+    private void layoutMapTools(int x, int y, int width, boolean visible) {
+        findTarget.setWidth(width);
+        findTarget.setVisible(visible);
+        findTarget.active = visible;
+        findTarget.setPosition(x, y);
     }
 
     /** Stores a newly placed waypoint for the current seed+dimension. */
@@ -769,59 +824,96 @@ public class PreviewContainer implements AutoCloseable, PreviewDisplayDataProvid
         workManager.resetQueuedRange();
     }
 
-    private synchronized void updateSettings() {
-        if (inhibitUpdates) {
+    /** Explicit or lifecycle source check; never called by tick or rendering. */
+    public synchronized void requestSourcePackReload() {
+        if (closed || inhibitUpdates || !dataProvider.checksSourcePacks()) return;
+        requestedSourceCheck++;
+        scheduleSourcePackCheck();
+    }
+
+    private synchronized void scheduleSourcePackCheck() {
+        if (closed || inhibitUpdates || requestedSourceCheck == lastAttemptedSourceCheck
+                || pendingSourcePackCheck != null || isUpdating) return;
+        pendingSourcePackCheck = reloadExecutor.schedule(() -> minecraft.execute(() -> {
+            synchronized (PreviewContainer.this) {
+                pendingSourcePackCheck = null;
+                if (!closed && !inhibitUpdates && !isUpdating && requestedSourceCheck != lastAttemptedSourceCheck) {
+                    updateSettings();
+                }
+            }
+        }), 50, TimeUnit.MILLISECONDS);
+    }
+
+    synchronized void updateSettings() {
+        if (inhibitUpdates || closed) {
             return;
         }
         inhibitUpdates = true;
         try {
             final int revision;
             synchronized (reloadRevision) {
+                if (closed) return;
                 revision = reloadRevision.incrementAndGet();
+                isUpdating = true;
+                PreviewSetupProgress.begin();
             }
-            isUpdating = true;
-            PreviewSetupProgress.begin();
-            CompletableFuture
-                    .supplyAsync(() -> {
-                        // Check if we are the latest update
-                        if (reloadRevision.get() > revision) {
-                            return null;
-                        }
-                        return dataProvider.previewWorldCreationContext();
-                    }, reloadExecutor)
-                    // The continuation is a chain: beginSettingsUpdate only
-                    // does the cheap part on the render thread and returns the
-                    // future of the expensive runtime build, so the overlay
-                    // keeps rendering while that runs off-thread.
-                    .thenComposeAsync(x -> beginSettingsUpdate(x, revision), minecraft)
-                    .handle((r, e) -> {
-                        if (e == null) {
-                            setupFailed = false;
-                        } else {
-                            LOGGER.error("Preview setup failed", e);
-                            setupFailed = true;
-                        }
-                        // Always reset isUpdating when this update completes
-                        // (success or failure), provided no newer update has
-                        // superseded us.  Without this, a failed setup would
-                        // leave isUpdating stuck at true forever, locking the
-                        // preview into the "loading" state even though
-                        // setupFailed is true.
-                        //
-                        // The progress marker is only cleared by the winning
-                        // update too: a superseded chain finishing late must not
-                        // wipe the stage/timer the new sequence just started.
-                        synchronized (reloadRevision) {
-                            if (reloadRevision.get() <= revision) {
-                                isUpdating = false;
-                                PreviewSetupProgress.end();
-                            }
-                        }
-                        return null;
-                    });
+            long sourceCheck = requestedSourceCheck;
+            boolean checkSource = sourceCheck != consumedSourceCheck;
+            try {
+                preparedSamplingInputs = samplingInputs();
+                var preparation = dataProvider.previewPreparation(checkSource,
+                        () -> !closed && reloadRevision.get() == revision);
+                submitSetup(reloadExecutor, () -> {
+                    if (reloadRevision.get() != revision || closed) return null;
+                    return preparation.get();
+                }).thenCompose(prepared -> {
+                    if (prepared == null) return CompletableFuture.completedFuture(null);
+                    // Attach cleanup outside the render continuation: executor rejection,
+                    // supersession and a synchronous setup failure must all release the lease.
+                    return submitSetup(minecraft, () -> beginSettingsUpdate(prepared, revision))
+                            .thenCompose(setup -> setup)
+                            .whenComplete((ignored, failure) -> closePrepared(prepared, failure));
+                }).whenComplete((ignored, failure) -> finishReload(revision, sourceCheck, failure));
+            } catch (RuntimeException | Error failed) {
+                finishReload(revision, sourceCheck, failed);
+                if (failed instanceof Error error) throw error;
+            }
         } finally {
             inhibitUpdates = false;
         }
+    }
+
+    private static void closePrepared(PreparedPreviewContext prepared, @Nullable Throwable failure) {
+        try { prepared.close(); }
+        catch (RuntimeException cleanup) {
+            if (failure == null) throw cleanup;
+            failure.addSuppressed(cleanup);
+        }
+    }
+
+    private void finishReload(int revision, long sourceCheck, @Nullable Throwable failure) {
+        synchronized (reloadRevision) {
+            if (closed || reloadRevision.get() != revision) return;
+            setupFailed = failure != null;
+            isUpdating = false;
+            PreviewSetupProgress.end();
+        }
+        if (failure != null) LOGGER.error("Preview setup failed", failure);
+        minecraft.execute(() -> {
+            synchronized (PreviewContainer.this) {
+                if (closed || reloadRevision.get() != revision) return;
+                // Keep a failed check pending for the next real update, but do not
+                // schedule immediate retries. A superseded chain consumes nothing.
+                lastAttemptedSourceCheck = sourceCheck;
+                if (failure == null) consumedSourceCheck = sourceCheck;
+                scheduleSourcePackCheck();
+            }
+        });
+    }
+
+    /** Codec includes legacy_custom_options, not just seed and the two booleans. */
+    static Object setupWorldOptionsToken(WorldOptions options) {
+        return WorldOptions.CODEC.codec().encodeStart(com.mojang.serialization.JsonOps.INSTANCE, options).getOrThrow();
     }
 
     /**
@@ -837,17 +929,28 @@ public class PreviewContainer implements AutoCloseable, PreviewDisplayDataProvid
      * (colorMap fallback, height-range validation, dimension auto-select) are
      * captured as stored.
      *
-     * <p>{@code noiseTerrainOverlay} is listed here even though it reads like a
-     * render option: it forces the height layer on and makes the heightmap work
-     * unit sample the full column, so the data written per chunk changes.
+     * <p>{@code noiseTerrainOverlay} and {@code biomeTerrainPalette} are listed
+     * here even though they read like render options: both widen the heightmap
+     * scan down to the noise floor, changing the data written per chunk. The
+     * overlay additionally forces the height layer on.
      */
-    private Object computeSetupInputs(@Nullable WorldCreationContext wcContext) {
+    private Object computeSetupInputs(PreparedPreviewContext prepared) {
+        WorldCreationContext wcContext = prepared.context();
         return java.util.Arrays.asList(
-                dataProvider.seed(),
-                dataProvider.worldgenStructuralFingerprint(),
-                dataProvider.worldDataConfiguration(wcContext),
+                setupWorldOptionsToken(dataProvider.worldOptions(wcContext)),
+                prepared.structuralFingerprint(),
+                prepared.runtimeInputs() == null ? null : prepared.runtimeInputs().selectedPackIds(),
+                dataConfigurationToken(dataProvider.worldDataConfiguration(wcContext)),
+                samplingInputs()
+        );
+    }
+
+    private Object samplingInputs() {
+        return Arrays.asList(
                 renderSettings.dimension,
                 renderSettings.quartStride(),
+                renderSettings.samplerType,
+                cfg.enableCompression,
                 cfg.colorMap,
                 cfg.heightmapMinY,
                 cfg.heightmapMaxY,
@@ -855,8 +958,14 @@ public class PreviewContainer implements AutoCloseable, PreviewDisplayDataProvid
                 cfg.buildFullVertChunk,
                 cfg.storeNoiseSamples,
                 cfg.onlySampleInVisualRange,
-                cfg.noiseTerrainOverlay
+                cfg.noiseTerrainOverlay,
+                cfg.biomeTerrainPalette
         );
+    }
+
+    private static Object dataConfigurationToken(WorldDataConfiguration config) {
+        return List.of(List.copyOf(config.dataPacks().getEnabled()), List.copyOf(config.dataPacks().getDisabled()),
+                config.enabledFeatures());
     }
 
     /**
@@ -865,7 +974,8 @@ public class PreviewContainer implements AutoCloseable, PreviewDisplayDataProvid
      * client-only providers.
      */
     private record PendingSetup(
-            @Nullable WorldCreationContext wcContext,
+            PreparedPreviewContext prepared,
+            PreviewData data,
             WorldOptions worldOptions,
             WorldDataConfiguration dataConfiguration,
             Registry<Biome> biomeRegistry,
@@ -890,7 +1000,8 @@ public class PreviewContainer implements AutoCloseable, PreviewDisplayDataProvid
      * black frame with a static "initializing" label.  Off-thread, the overlay
      * keeps drawing and can show the current stage and elapsed time.</p>
      */
-    private CompletableFuture<Void> beginSettingsUpdate(@Nullable WorldCreationContext wcContext, int revision) {
+    private CompletableFuture<Void> beginSettingsUpdate(PreparedPreviewContext prepared, int revision) {
+        WorldCreationContext wcContext = prepared.context();
         if (reloadRevision.get() > revision || closed) {
             return CompletableFuture.completedFuture(null);
         }
@@ -906,7 +1017,7 @@ public class PreviewContainer implements AutoCloseable, PreviewDisplayDataProvid
         // a rebuild is exactly what the caller needs.  The toggles are
         // re-applied because they are not part of the fingerprint: they are
         // per-queue decisions, not data identity.
-        final Object setupInputs = computeSetupInputs(wcContext);
+        final Object setupInputs = computeSetupInputs(prepared);
         if (setupInputs.equals(lastSetupInputs)
                 && workManager.isSetup() && workManager.previewStorage() != null) {
             LOGGER.info("[WP-Update] updateSettings skipped: setup inputs unchanged");
@@ -953,7 +1064,8 @@ public class PreviewContainer implements AutoCloseable, PreviewDisplayDataProvid
 
         LayeredRegistryAccess<RegistryLayer> layeredRegistryAccess = dataProvider.layeredRegistryAccess(wcContext);
         final PendingSetup pending = new PendingSetup(
-                wcContext,
+                prepared,
+                previewData,
                 dataProvider.worldOptions(wcContext),
                 worldDataConfiguration,
                 biomeRegistry,
@@ -961,10 +1073,11 @@ public class PreviewContainer implements AutoCloseable, PreviewDisplayDataProvid
                 levelStem,
                 layeredRegistryAccess,
                 minecraft.getProxy(),
-                dataProvider.tempDataPackDir(),
+                prepared.runtimeInputs() == null ? dataProvider.tempDataPackDir() : null,
                 dataProvider.minecraftServer(),
                 revision
         );
+        preparedSamplingInputs = samplingInputs();
         return startWorldgenSetup(pending);
     }
 
@@ -983,46 +1096,110 @@ public class PreviewContainer implements AutoCloseable, PreviewDisplayDataProvid
         // are about to be invalidated: cancel exports/searches and detach the
         // analysis session BEFORE the old worldgen context is torn down, so
         // stale work can neither run on nor write into the new world.
+        lastSetupInputs = null; // a partially installed world must never satisfy a later reuse check
         invalidateWorldScopedTasks();
-        workManager.cancel();
+        cancelIdleWorldgen();
 
         final Executor executor = serverThreadPoolExecutor != null
                 ? serverThreadPoolExecutor
                 : reloadExecutor;
-        return CompletableFuture
-                .supplyAsync(() -> {
-                    workManager.changeWorldGenState(
-                            pending.levelStem(),
-                            pending.registryAccess(),
-                            previewData,
-                            pending.worldOptions(),
-                            pending.dataConfiguration(),
-                            dataProvider,
-                            pending.proxy(),
-                            pending.tempDataPackDir(),
-                            pending.server()
-                    );
-                    return pending;
-                }, executor)
-                .thenComposeAsync(done -> {
-                    if (closed) {
-                        // The preview was closed while the runtime was being
-                        // built: tear down whatever the background task just
-                        // created.  Without this the dummy server and its
-                        // resource manager would outlive the screen.
-                        workManager.cancel();
-                        return CompletableFuture.completedFuture(null);
+        var runtimeSetup = PreviewRuntimeCache.get().beginSetup();
+        var accepted = submitSetup(executor, () -> {
+            synchronized (workManager) {
+                synchronized (runtimeBuildGuard) {
+                    if (closed || reloadRevision.get() != pending.revision() || runtimeBuilding) return false;
+                    runtimeBuilding = true;
+                }
+                Throwable buildFailure = null;
+                try {
+                    workManager.changeWorldGenState(pending.levelStem(), pending.registryAccess(), pending.data(),
+                            pending.worldOptions(), pending.dataConfiguration(), dataProvider, pending.proxy(),
+                            pending.tempDataPackDir(), pending.server(), pending.prepared().runtimeInputs(), runtimeSetup);
+                    return true;
+                } catch (RuntimeException | Error e) {
+                    buildFailure = e;
+                    throw e;
+                } finally {
+                    boolean drainOnClose;
+                    synchronized (runtimeBuildGuard) {
+                        drainOnClose = closed;
+                        if (!drainOnClose) runtimeBuilding = false;
                     }
-                    if (reloadRevision.get() > done.revision()) {
-                        // A newer setup superseded this one; its own chain owns
-                        // the state from here.
-                        return CompletableFuture.completedFuture(null);
+                    if (drainOnClose) {
+                        try { workManager.cancel(); }
+                        catch (RuntimeException cleanup) {
+                            if (buildFailure == null) throw cleanup;
+                            buildFailure.addSuppressed(cleanup);
+                        } finally {
+                            synchronized (runtimeBuildGuard) {
+                                runtimeBuilding = false;
+                            }
+                        }
                     }
-                    // Must run on the render thread: this may change screens.
-                    workManager.postChangeWorldGenState();
-                    finishSettingsUpdate(done);
-                    return CompletableFuture.completedFuture(null);
-                }, minecraft);
+                }
+            }
+        }).thenCompose(built -> {
+            if (!built) return CompletableFuture.completedFuture(false);
+            return submitSetup(minecraft, () -> {
+                if (closed || reloadRevision.get() != pending.revision() || !workManager.hasRuntimeSetup(runtimeSetup)) return false;
+                workManager.postChangeWorldGenState();
+                if (closed || reloadRevision.get() != pending.revision() || !workManager.hasRuntimeSetup(runtimeSetup)) return false;
+                finishSettingsUpdate(pending);
+                Object successfulInputs = computeSetupInputs(pending.prepared());
+                return acceptRuntimeSetup(reloadRevision, pending.revision(), () -> closed, () -> {
+                    if (!workManager.acceptRuntimeSetup(runtimeSetup)) return false;
+                    lastSetupInputs = successfulInputs;
+                    return true;
+                });
+            });
+        });
+        return accepted.handle((committed, failure) -> {
+            runtimeSetup.close(); // noop after acceptance; otherwise retires only the private owner
+            if (Boolean.TRUE.equals(committed)) return CompletableFuture.<Void>completedFuture(null);
+            return discardRuntimeSetup(executor, runtimeSetup).handle((ignored, cleanup) -> {
+                if (failure != null) {
+                    if (cleanup != null && cleanup != failure) failure.addSuppressed(cleanup);
+                    throw new java.util.concurrent.CompletionException(failure);
+                }
+                if (cleanup != null) throw new java.util.concurrent.CompletionException(cleanup);
+                return (Void) null;
+            });
+        }).thenCompose(done -> done);
+    }
+
+    /** Close and revision advancement use this same monitor. No loading or teardown under it. */
+    static boolean acceptRuntimeSetup(AtomicInteger current, int revision, java.util.function.BooleanSupplier closed,
+                                      java.util.function.BooleanSupplier accept) {
+        synchronized (current) {
+            if (closed.getAsBoolean() || current.get() != revision) return false;
+            return accept.getAsBoolean();
+        }
+    }
+
+    /** A stale completion may release its own sampler, never one installed by its successor. */
+    private CompletableFuture<Void> discardRuntimeSetup(Executor executor, PreviewRuntimeCache.Setup setup) {
+        if (closed) return CompletableFuture.completedFuture(null);
+        return submitSetup(executor, () -> {
+            synchronized (workManager) {
+                synchronized (runtimeBuildGuard) {
+                    if (closed || runtimeBuilding || !workManager.hasRuntimeSetup(setup)) return (Void) null;
+                    runtimeBuilding = true;
+                }
+                try { workManager.cancel(); }
+                finally { synchronized (runtimeBuildGuard) { runtimeBuilding = false; } }
+                return (Void) null;
+            }
+        });
+    }
+
+    /** A running setup cleans up after its actual drain; do not tear it down concurrently. */
+    private void cancelIdleWorldgen() {
+        synchronized (runtimeBuildGuard) {
+            if (runtimeBuilding) return;
+            runtimeBuilding = true;
+        }
+        try { workManager.cancel(); }
+        finally { synchronized (runtimeBuildGuard) { runtimeBuilding = false; } }
     }
 
     /** Render-thread tail of a setup: everything that touches widgets or lists. */
@@ -1061,8 +1238,7 @@ public class PreviewContainer implements AutoCloseable, PreviewDisplayDataProvid
         previewDisplay.setHighlightCaves(false);
         previewDisplay.resetGenerationTimer();
         toggleCaves.selected = false;
-        lastSetupInputs = computeSetupInputs(pending.wcContext());
-        LOGGER.info("[WP-Update] setup complete: previewStorage={}", workManager.previewStorage() != null);
+        LOGGER.info("[WP-Update] setup UI prepared: previewStorage={}", workManager.previewStorage() != null);
     }
 
     private void updateSeedAndConfigUI() {
@@ -1088,6 +1264,7 @@ public class PreviewContainer implements AutoCloseable, PreviewDisplayDataProvid
      * identity change, before the old context is cancelled.
      */
     private void invalidateWorldScopedTasks() {
+        previewDisplay.clearLocationMarker();
         // Drop the stale factories first so no new task can capture them.
         terrainExport.invalidate();
         seedSearch.clearFactory();
@@ -1213,45 +1390,21 @@ public class PreviewContainer implements AutoCloseable, PreviewDisplayDataProvid
 
         seedSearch.setFactory(seed -> {
             // Create lightweight RandomState per seed, no DummyMinecraftServer needed
-            net.minecraft.world.level.levelgen.RandomState randomState;
-            if (chunkGenerator instanceof net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator noiseBasedChunkGenerator) {
-                randomState = net.minecraft.world.level.levelgen.RandomState.create(
-                    compositeRegistryAccess.lookupOrThrow(net.minecraft.core.registries.Registries.NOISE),
-                    seed,
-                    noiseBasedChunkGenerator.generatorSettings().value()
-                );
-            } else {
-                randomState = net.minecraft.world.level.levelgen.RandomState.create(
-                    compositeRegistryAccess.lookupOrThrow(net.minecraft.core.registries.Registries.NOISE),
-                    seed,
-                    caeruleusTait.world.preview.backend.worker.SampleUtils.fallbackNoiseSettings(compositeRegistryAccess)
-                );
-            }
-
-            return new caeruleusTait.world.preview.backend.analysis.LightweightSeedSampler(
+            final RandomState randomState = caeruleusTait.world.preview.backend.worker.SampleUtils.createRandomState(
+                    compositeRegistryAccess, seed, chunkGenerator, probeHeightFinal);
+            return new LightweightSeedSampler(
                     biomeSource, chunkGenerator, probeRegistriesFinal, randomState, seed, probeHeightFinal, probeTemplatesFinal);
         });
 
-        // Set up terrain export sampler
-        final long currentSeed = worldgenContext.seed();
-        final var terrainRandomState = (chunkGenerator instanceof net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator nbg2)
-            ? net.minecraft.world.level.levelgen.RandomState.create(
-                compositeRegistryAccess.lookupOrThrow(net.minecraft.core.registries.Registries.NOISE),
-                currentSeed,
-                nbg2.generatorSettings().value())
-            : net.minecraft.world.level.levelgen.RandomState.create(
-                compositeRegistryAccess.lookupOrThrow(net.minecraft.core.registries.Registries.NOISE),
-                currentSeed,
-                caeruleusTait.world.preview.backend.worker.SampleUtils.fallbackNoiseSettings(compositeRegistryAccess));
+        final var exportSampleUtils = workManager.sampleUtils();
+        final var terrainRandomState = exportSampleUtils.randomState();
         // One cached climate context per export worker thread: the context's
         // cache cells are mutable and unsynchronized, so a single shared
         // resolver would race across the export pool (torn cells, wrong
         // biomes). Export worker threads are short-lived, so the per-thread
         // resolver dies with them instead of leaking across worlds.
-        final ThreadLocal<net.minecraft.world.level.biome.BiomeResolver> terrainResolverLocal =
-                ThreadLocal.withInitial(() -> biomeSource.createResolver(
-                        terrainRandomState.createClimateSampler(
-                                net.minecraft.world.level.levelgen.densityfunction.SamplerContext.builder().enableCaches().build())));
+        final ThreadLocal<net.minecraft.world.level.biome.NoiseBiomeResolver> terrainResolverLocal =
+                ThreadLocal.withInitial(() -> biomeSource.createCachingResolver(terrainRandomState));
         // The export layer is chosen per export (the preview center's Y at
         // start time, spec.exportY), so only the quart-space resolver query
         // is captured here.
@@ -1263,7 +1416,6 @@ public class PreviewContainer implements AutoCloseable, PreviewDisplayDataProvid
         // SampleUtils (the worldgen context caches it) rather than a RandomState.
         caeruleusTait.world.preview.backend.export.NoiseHeightSampler26 heightSampler26 = null;
         try {
-            final var exportSampleUtils = worldgenContext.createSampleUtils();
             heightSampler26 = new caeruleusTait.world.preview.backend.export.NoiseHeightSampler26(
                     exportSampleUtils,
                     worldgenContext.dimensionType().minY(),
@@ -1343,12 +1495,31 @@ public class PreviewContainer implements AutoCloseable, PreviewDisplayDataProvid
             java.util.function.Consumer<SeedSearchResult> onComplete,
             java.util.function.Consumer<Integer> onProgress
     ) {
+        return startSeedSearch(request, criteriaLabel, result -> { }, onComplete, onProgress);
+    }
+
+    /** Completion effects are run-owned; reattaching replaces only the UI observers. */
+    boolean startSeedSearch(
+            SeedSearchRequest request,
+            String criteriaLabel,
+            Consumer<SeedSearchResult> onFinished,
+            Consumer<SeedSearchResult> onComplete,
+            Consumer<Integer> onProgress
+    ) {
         return seedSearch.start(request, criteriaLabel,
                 result -> {
-                    onComplete.accept(result);
-                    announceSeedSearchResult(result);
-                },
-                onProgress);
+                    try {
+                        onFinished.accept(result);
+                    } finally {
+                        announceSeedSearchResult(result);
+                    }
+                }, onComplete, onProgress);
+    }
+
+    /** Immutable parameters of the latest accepted run, including an in-progress search. */
+    @Nullable
+    SeedSearchCoordinator.SearchMetadata seedSearchMetadata() {
+        return seedSearch.metadata();
     }
 
     /**
@@ -1464,9 +1635,18 @@ public class PreviewContainer implements AutoCloseable, PreviewDisplayDataProvid
 
     private void buildStructureEntries(Registry<Structure> strucutreRegistry,
                                        LayeredRegistryAccess<RegistryLayer> layeredRegistryAccess) {
+        final var oldEntries = allStructures;
         allStructures = SidebarEntryFactory.buildStructureEntries(structuresList, worldPreview, previewData,
                 icons.structureIcons(), strucutreRegistry, layeredRegistryAccess);
-        structuresList.replaceEntries(new ArrayList<>());
+        structuresList.replaceEntries(List.of());
+        closeStructureEntryTextures(oldEntries);
+    }
+
+    private static void closeStructureEntryTextures(@Nullable StructuresList.StructureEntry[] entries) {
+        if (entries != null) {
+            caeruleusTait.world.preview.client.gui.ResourceCleanup.forEach(
+                    entries, StructuresList.StructureEntry::closeIconTexture);
+        }
     }
 
     private void applySamplingFeatureToggles() {
@@ -1588,18 +1768,19 @@ public class PreviewContainer implements AutoCloseable, PreviewDisplayDataProvid
      * debounced so a burst of calls starts exactly one reload.
      */
     public void setSeed(String seed) {
-        if (Objects.equals(dataProvider.seed(), seed) || !dataProvider.seedIsEditable()) {
-            return;
-        }
-        pendingSeedEditValue = seed;
+        if (closed || !dataProvider.seedIsEditable()) return;
         if (pendingSeedEditCommit != null) {
             pendingSeedEditCommit.cancel(false);
+            pendingSeedEditCommit = null;
         }
-        if (closed) {
-            return;
-        }
+        // Typing back to the live seed also cancels the pending change. A task
+        // already handed to the client thread must not commit an older edit.
+        pendingSeedEditValue = Objects.equals(dataProvider.seed(), seed) ? null : seed;
+        if (pendingSeedEditValue == null) return;
         pendingSeedEditCommit = reloadExecutor.schedule(
-                () -> minecraft.execute(() -> setSeedImmediate(seed)),
+                () -> minecraft.execute(() -> {
+                    if (Objects.equals(seed, pendingSeedEditValue)) commitSeedEdit();
+                }),
                 SEED_EDIT_DEBOUNCE_MS, TimeUnit.MILLISECONDS);
     }
 
@@ -1609,15 +1790,17 @@ public class PreviewContainer implements AutoCloseable, PreviewDisplayDataProvid
      * (the debounced commit only updates dataProvider.seed() ~300ms later).
      */
     public String randomizeSeed(Button btn) {
+        String seed = randomSeedText();
+        setSeed(seed);
+        return seed;
+    }
+
+    static String randomSeedText() {
         UUID uuid = UUID.randomUUID();
         ByteBuffer bb = ByteBuffer.allocate(Long.BYTES * 2);
         bb.putLong(uuid.getMostSignificantBits());
         bb.putLong(uuid.getLeastSignificantBits());
-
-        String uuidSeed = Base64.getEncoder().encodeToString(bb.array()).substring(0, 16);
-        setSeed(uuidSeed);
-        // setSeed(String.valueOf(WorldOptions.randomSeed()));
-        return uuidSeed;
+        return Base64.getEncoder().encodeToString(bb.array()).substring(0, 16);
     }
 
     /**
@@ -1691,11 +1874,14 @@ public class PreviewContainer implements AutoCloseable, PreviewDisplayDataProvid
 
     /** Records the sampling inputs that force a rebuild when they change. */
     private void captureSamplingSnapshot() {
+        structuralCompressionSnapshot = cfg.enableCompression;
+        structuralThreadCountSnapshot = cfg.numThreads();
         structuralHeightmapMinSnapshot = cfg.heightmapMinY;
         structuralHeightmapMaxSnapshot = cfg.heightmapMaxY;
         structuralStoreNoiseSnapshot = cfg.storeNoiseSamples;
         structuralOnlyVisualSnapshot = cfg.onlySampleInVisualRange;
         structuralNoiseOverlaySnapshot = cfg.noiseTerrainOverlay;
+        structuralTerrainPaletteSnapshot = cfg.biomeTerrainPalette;
         structuralColorMapSnapshot = cfg.colorMap;
     }
 
@@ -1703,6 +1889,8 @@ public class PreviewContainer implements AutoCloseable, PreviewDisplayDataProvid
     private boolean structuralSnapshotDiffers() {
         return structuralStrideSnapshot == -1
                 || structuralFullVertSnapshot != cfg.buildFullVertChunk
+                || structuralCompressionSnapshot != cfg.enableCompression
+                || structuralThreadCountSnapshot != cfg.numThreads()
                 || structuralStrideSnapshot != renderSettings.quartStride()
                 || structuralSamplerSnapshot != renderSettings.samplerType
                 || !Objects.equals(structuralDimensionSnapshot, renderSettings.dimension)
@@ -1714,6 +1902,7 @@ public class PreviewContainer implements AutoCloseable, PreviewDisplayDataProvid
                 || structuralStoreNoiseSnapshot != cfg.storeNoiseSamples
                 || structuralOnlyVisualSnapshot != cfg.onlySampleInVisualRange
                 || structuralNoiseOverlaySnapshot != cfg.noiseTerrainOverlay
+                || structuralTerrainPaletteSnapshot != cfg.biomeTerrainPalette
                 || !Objects.equals(structuralColorMapSnapshot, cfg.colorMap);
     }
 
@@ -1726,8 +1915,9 @@ public class PreviewContainer implements AutoCloseable, PreviewDisplayDataProvid
     private void invalidatePendingUpdates() {
         synchronized (reloadRevision) {
             reloadRevision.incrementAndGet();
+            isUpdating = false;
+            PreviewSetupProgress.end();
         }
-        isUpdating = false;
     }
 
     /**
@@ -1756,12 +1946,12 @@ public class PreviewContainer implements AutoCloseable, PreviewDisplayDataProvid
      *                      session (they must be pushed into the color mapping)
      */
     public synchronized void onSettingsClosed(boolean colorsChanged) {
+        requestSourcePackReload();
+        workManager.applyGpuPolicy();
         if (!workManager.isSuspended()) {
-            // A settings page (e.g. ResolutionSettingsPage) already rebuilt the
-            // preview via its own cancel+start.  The pending structural values
-            // only land on the live settings when onDone applies them (after
-            // that rebuild), and biome color edits still need to be pushed into
-            // the color mapping -- so fall back to the existing full-apply path.
+            // A lifecycle transition may already have resumed the preview.
+            // Apply any remaining structural or color changes without resuming
+            // it again; resolution controls only edit their draft until Done.
             if (colorsChanged) {
                 patchColorData();
             } else if (structuralSnapshotDiffers()) {
@@ -1898,32 +2088,38 @@ public void onScreenReentry() {
      */
     public synchronized void start() {
         LOGGER.info("Start generating biome data...");
-        if (dataProvider.seed().isEmpty()) {
-            randomizeSeed(null);
+        if (closed) return;
+        // Activating a blank seed notifies the create-world listeners synchronously.
+        // Decide once below whether to keep the preload or launch a replacement.
+        final String previousSeed = dataProvider.seed();
+        final boolean matches;
+        inhibitUpdates = true;
+        try {
+            matches = dataProvider.activatePreview();
+        } finally {
+            inhibitUpdates = false;
         }
-        inhibitUpdates = false;
+        if (!Objects.equals(previousSeed, dataProvider.seed())) updateSeedAndConfigUI();
+        // Source packs are revalidated, but the still-current preload is allowed
+        // to finish first instead of being cancelled by this notification.
+        requestSourcePackReload();
         if (workManager.isSuspended()) {
-            // Resuming after stop(): the world settings may have changed while
-            // updates were inhibited (tab was switched away), so invalidate the
-            // structural snapshot and take the full rebuild path.
-            structuralStrideSnapshot = -1;
-            if (structuralSnapshotDiffers()) {
-                resumeForRebuild(false);
-            } else {
+            if ((!dataProvider.seedIsEditable() && !structuralSnapshotDiffers())
+                    || (matches && Objects.equals(preparedSamplingInputs, samplingInputs()))) {
                 resumeLight();
+            } else {
+                // Settings changed while listeners were inhibited; the next setup
+                // must consume the provider's current state.
+                resumeForRebuild(false);
             }
             return;
         }
-        if (workManager.isSetup() && workManager.previewStorage() != null && !structuralSnapshotDiffers()) {
-            // A5: re-entry after a sub-screen round trip -- the tab manager
-            // re-registers the preview tab and calls start() again.  When
-            // onSettingsClosed already resumed the suspended WorkManager and no
-            // structural setting changed, a full updateSettings() here would
-            // tear the preserved state down again (and kill running analysis
-            // sessions) for nothing.  Only re-apply the sampling feature
-            // toggles; the viewport is re-queued by the render loop.
-            applySamplingFeatureToggles();
-            return;
+        if (matches && Objects.equals(preparedSamplingInputs, samplingInputs())) {
+            if (isUpdating) return; // The current revision will finish the UI and queue the map.
+            if (!setupFailed && lastSetupInputs != null && workManager.isSetup() && workManager.previewStorage() != null) {
+                applySamplingFeatureToggles();
+                return;
+            }
         }
         updateSettings();
     }
@@ -1978,6 +2174,21 @@ public void onScreenReentry() {
         return Math.min(FLOATING_PANEL_WIDTH, Math.max(MIN_FLOATING_PANEL_WIDTH, preferredWidth));
     }
 
+    /** Lays out the optional rail buttons and returns the next free row for Find. */
+    static int layoutRailActions(int x, int y, int width, Button seedSearch, Button analysis,
+                                 boolean showSeedSearch, boolean showAnalysis) {
+        y = layoutRailAction(seedSearch, x, y, width, showSeedSearch);
+        return layoutRailAction(analysis, x, y, width, showAnalysis);
+    }
+
+    private static int layoutRailAction(Button button, int x, int y, int width, boolean visible) {
+        button.setPosition(x, y);
+        button.setWidth(width);
+        button.setVisible(visible);
+        button.active = visible;
+        return visible ? y + RAIL_STEP : y;
+    }
+
     /**
      * Collapsed layout: narrow 28px icon rail on the left edge.
      * The map fills the rest of the screen.  Clicking a rail icon
@@ -2002,12 +2213,12 @@ public void onScreenReentry() {
         previewDisplay.setSize(mapWidth, mapHeight);
 
         // Bug 2 fix: explicitly set all control buttons visible and active
-        settings.visible = true;
-        resetToZeroZero.visible = true;
-        toggleShowStructures.visible = true;
-        toggleCaves.visible = true;
-        toggleExpand.visible = true;
-        toggleSetSpawn.visible = (dataProvider.minecraftServer() == null);
+        settings.setVisible(true);
+        resetToZeroZero.setVisible(true);
+        toggleShowStructures.setVisible(true);
+        toggleCaves.setVisible(true);
+        toggleExpand.setVisible(true);
+        toggleSetSpawn.setVisible(dataProvider.minecraftServer() == null);
 
         // --- Top control buttons (right-aligned over the map) ---
         int ctrlRight = screenRectangle.right() - 4;
@@ -2035,36 +2246,38 @@ public void onScreenReentry() {
             toggleHeightmap.setPosition(viewBtnX + BUTTON_GRID_STEP * vi++, top);
             toggleNoise.setPosition(viewBtnX + BUTTON_GRID_STEP * vi++, top);
             noiseCycleButton.setPosition(viewBtnX + BUTTON_GRID_STEP * vi++, top);
-            toggleBiomes.visible = true;
-            toggleIntersections.visible = true;
-            toggleHeightmap.visible = true;
-            toggleNoise.visible = true;
-            noiseCycleButton.visible = true;
+            toggleBiomes.setVisible(true);
+            toggleIntersections.setVisible(true);
+            toggleHeightmap.setVisible(true);
+            toggleNoise.setVisible(true);
+            noiseCycleButton.setVisible(true);
         } else {
-            toggleBiomes.visible = false;
-            toggleIntersections.visible = false;
-            toggleHeightmap.visible = false;
-            toggleNoise.visible = false;
-            noiseCycleButton.visible = false;
+            toggleBiomes.setVisible(false);
+            toggleIntersections.setVisible(false);
+            toggleHeightmap.setVisible(false);
+            toggleNoise.setVisible(false);
+            noiseCycleButton.setVisible(false);
         }
 
         // --- Rail icons (vertical stack, rendered ON TOP of the map) ---
         int railY = top + 2;
-        int switchHeight = LINE_HEIGHT - 2;
         int maxSwitchWidth = RAIL_WIDTH - 2;
         // The seed search and analysis buttons share the rail, so their labels
         // count toward the shared auto width (computed before the setWidth calls).
         seedSearchButton.updateAutoWidth();
         maxSwitchWidth = Math.max(maxSwitchWidth, seedSearchButton.getWidth());
+        findTarget.updateAutoWidth();
+        maxSwitchWidth = Math.max(maxSwitchWidth, findTarget.getWidth());
         openAnalysis.updateAutoWidth();
         maxSwitchWidth = Math.max(maxSwitchWidth, openAnalysis.getWidth());
         if (switchBiomes instanceof TranslucentButton tb) { tb.updateAutoWidth(); maxSwitchWidth = Math.max(maxSwitchWidth, tb.getWidth()); }
         if (switchStructures instanceof TranslucentButton ts) { ts.updateAutoWidth(); maxSwitchWidth = Math.max(maxSwitchWidth, ts.getWidth()); }
         switchBiomes.setWidth(maxSwitchWidth);
         switchStructures.setWidth(maxSwitchWidth);
+        findTarget.setWidth(maxSwitchWidth);
         switchBiomes.setPosition(railLeft, railY);
         switchBiomes.active = true;
-        railY += switchHeight + 4;
+        railY += RAIL_STEP;
         switchStructures.setPosition(railLeft, railY);
         // Structures require the structure layer: with sampling off the list is
         // permanently empty, so the rail button must not open it.
@@ -2072,16 +2285,7 @@ public void onScreenReentry() {
         switchStructures.setTooltip(cfg.sampleStructures
                 ? null
                 : Tooltip.create(BTN_TOGGLE_STRUCTURES_DISABLED));
-        railY += switchHeight + 4;
-        // Seed search button directly below the two rail buttons.
-        seedSearchButton.setPosition(railLeft, railY);
-        seedSearchButton.setWidth(maxSwitchWidth);
-        seedSearchButton.visible = cfg.showSeedSearchButton;
-        railY += switchHeight + 4;
-        // Analysis button below the seed search button.
-        openAnalysis.setPosition(railLeft, railY);
-        openAnalysis.setWidth(maxSwitchWidth);
-        openAnalysis.visible = cfg.showAnalysisButton;
+        final int actionY = railY + RAIL_STEP;
 
         // Reset structures visibility (compact, at bottom of rail)
         resetDefaultStructureVisibility.setPosition(railLeft, bottom - BUTTON_GRID_STEP);
@@ -2149,33 +2353,56 @@ public void onScreenReentry() {
         // Seed search / analysis always sit below either anchor button; the
         // structures switch is additionally covered by the biomes panel.
         boolean panelOpen = showBiomesList || showStructuresList;
-        seedSearchButton.visible = cfg.showSeedSearchButton && !panelOpen;
-        seedSearchButton.active = seedSearchButton.visible;
-        openAnalysis.visible = cfg.showAnalysisButton && !panelOpen;
-        openAnalysis.active = openAnalysis.visible;
-        switchStructures.visible = !showBiomesList;
-        switchStructures.active = switchStructures.visible;
+        int findY = layoutRailActions(railLeft, actionY, maxSwitchWidth, seedSearchButton, openAnalysis,
+                cfg.showSeedSearchButton && !panelOpen, cfg.showAnalysisButton && !panelOpen);
+        switchStructures.setVisible(!showBiomesList);
+        switchStructures.active = switchStructures.isVisible() && cfg.sampleStructures;
+
+        // Keep Find off the scale slider and reset button. In a short
+        // viewport it moves beside the rail; if that slot cannot fit above
+        // the scale bar, hide it so the map control cannot steal clicks.
+        int findHeight = findTarget.getHeight();
+        int scaleTop = previewDisplay.getY() + previewDisplay.getHeight();
+        if (previewDisplay.getWidth() >= 120) {
+            scaleTop -= 19; // top of the scale-bar / zoom-slider hit region
+        }
+        if (resetDefaultStructureVisibility.isVisible()) {
+            scaleTop = Math.min(scaleTop, resetDefaultStructureVisibility.getY());
+        }
+        int findX = railLeft;
+        boolean showFind = !panelOpen;
+        if (showFind && findY + findHeight > scaleTop) {
+            int minSideY = top + BUTTON_GRID_STEP;
+            int maxSideY = scaleTop - findHeight;
+            if (maxSideY >= minSideY) {
+                findX = railLeft + maxSwitchWidth + 2;
+                findY = Math.min(Math.max(actionY, minSideY), maxSideY);
+            } else {
+                showFind = false;
+            }
+        }
+        layoutMapTools(findX, findY, maxSwitchWidth, showFind);
 
         if (showBiomesList) {
             biomesList.setPosition(panelX, panelTop);
             biomesList.setSize(clampFloatingPanelWidth(
                     biomesList.preferredContentWidth(minecraft.font, cfg.showBiomeCounts)), panelHeight);
-            biomesList.visible = true;
+            biomesList.setVisible(true);
             biomesList.active = true;
-            structuresList.visible = false;
+            structuresList.setVisible(false);
             structuresList.active = false;
         } else if (showStructuresList) {
             structuresList.setPosition(panelX, panelTop);
             structuresList.setSize(clampFloatingPanelWidth(
                     structuresList.preferredContentWidth(minecraft.font)), panelHeight);
-            structuresList.visible = true;
+            structuresList.setVisible(true);
             structuresList.active = true;
-            biomesList.visible = false;
+            biomesList.setVisible(false);
             biomesList.active = false;
         } else {
-            biomesList.visible = false;
+            biomesList.setVisible(false);
             biomesList.active = false;
-            structuresList.visible = false;
+            structuresList.setVisible(false);
             structuresList.active = false;
         }
     }
@@ -2228,7 +2455,7 @@ public void onScreenReentry() {
         toggleMeasure.setWidth(thirdWidth);
         toggleSetSpawn.setPosition(left + BUTTON_GRID_STEP + thirdWidth * 2 + 4, top);
         toggleSetSpawn.setWidth(Math.max(20, spawnStretch - thirdWidth * 2 - 4));
-        toggleSetSpawn.visible = (dataProvider.minecraftServer() == null);
+        toggleSetSpawn.setVisible(dataProvider.minecraftServer() == null);
 
         int i = 0;
         toggleShowStructures.setPosition(btnStart + BUTTON_GRID_STEP * i++, top);
@@ -2264,13 +2491,23 @@ public void onScreenReentry() {
         // button below it; the lists start below whichever rows are shown.
         seedSearchButton.setPosition(left, top + LINE_HEIGHT + LINE_VSPACE);
         seedSearchButton.setWidth(leftWidth);
-        seedSearchButton.visible = cfg.showSeedSearchButton;
+        seedSearchButton.setVisible(cfg.showSeedSearchButton);
         openAnalysis.setPosition(left, top + (cfg.showSeedSearchButton ? 2 : 1) * (LINE_HEIGHT + LINE_VSPACE));
         openAnalysis.setWidth(leftWidth);
-        openAnalysis.visible = cfg.showAnalysisButton;
+        openAnalysis.setVisible(cfg.showAnalysisButton);
 
         //  - new row
         top += ((cfg.showSeedSearchButton ? 2 : 1) + (cfg.showAnalysisButton ? 1 : 0)) * (LINE_HEIGHT + LINE_VSPACE);
+
+        // Find shares the left action-column width. Keep a little room for
+        // the list on short windows instead of covering its first rows.
+        int findY = top;
+        boolean showFind = findY + findTarget.getHeight()
+                <= bottom - 2 * (LINE_HEIGHT + LINE_VSPACE);
+        layoutMapTools(left, findY, leftWidth, showFind);
+        if (showFind) {
+            top += LINE_HEIGHT + LINE_VSPACE;
+        }
 
         biomesList.setPosition(left, top);
         biomesList.setSize(leftWidth, bottom - top - LINE_VSPACE);
@@ -2288,15 +2525,14 @@ public void onScreenReentry() {
 
     @Override
     public void close() {
-        if (closed) {
-            return;
+        synchronized (reloadRevision) {
+            if (closed) return;
+            closed = true;
+            // Linearize close against both revision advancement and cache acceptance.
+            invalidatePendingUpdates();
         }
-        closed = true;
-        // Kill any in-flight updateSettings chain first: a continuation already
-        // posted to the render thread would otherwise pass its revision check
-        // after this close, rebuild the worker pools and reallocate icons that
-        // are then never released.
-        invalidatePendingUpdates();
+        if (pendingSourcePackCheck != null) pendingSourcePackCheck.cancel(false);
+        queuedSetupTasks.forEach(QueuedSetupTask::cancelQueued);
         RuntimeException closeError = null;
         try {
             if (pendingSeedEditCommit != null) {
@@ -2313,7 +2549,7 @@ public void onScreenReentry() {
                 // Keep going: workManager.cancel() below must still run.
                 closeError = e;
             }
-            workManager.cancel();
+            cancelIdleWorldgen();
         } catch (RuntimeException e) {
             if (closeError == null) {
                 closeError = e;
@@ -2329,6 +2565,15 @@ public void onScreenReentry() {
                 previewDisplay.close();
             } catch (RuntimeException e) {
                 releaseError = e;
+            }
+            try {
+                closeStructureEntryTextures(allStructures);
+            } catch (RuntimeException e) {
+                if (releaseError == null) {
+                    releaseError = e;
+                } else {
+                    releaseError.addSuppressed(e);
+                }
             }
             try {
                 icons.freeStructureIcons();
@@ -2354,6 +2599,50 @@ public void onScreenReentry() {
         }
         if (closeError != null) {
             throw closeError;
+        }
+    }
+
+    // Executor shutdown may silently remove queued work. Complete only tasks
+    // that never started; a claimed task releases its lease after actual drain.
+    private final Set<QueuedSetupTask> queuedSetupTasks = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+    private <T> CompletableFuture<T> submitSetup(Executor executor, java.util.function.Supplier<T> supplier) {
+        var future = new CompletableFuture<T>();
+        var task = new QueuedSetupTask(queuedSetupTasks, () -> {
+            try { future.complete(supplier.get()); }
+            catch (Throwable failure) { future.completeExceptionally(failure); }
+        }, () -> future.completeExceptionally(new java.util.concurrent.CancellationException("Preview setup closed")));
+        queuedSetupTasks.add(task);
+        if (closed) task.cancelQueued();
+        else {
+            try { executor.execute(task); }
+            catch (RuntimeException | Error failure) {
+                queuedSetupTasks.remove(task);
+                future.completeExceptionally(failure);
+            }
+        }
+        return future;
+    }
+
+    static final class QueuedSetupTask implements Runnable {
+        private final Set<QueuedSetupTask> queue;
+        private final java.util.concurrent.atomic.AtomicBoolean claimed = new java.util.concurrent.atomic.AtomicBoolean();
+        private final Runnable work;
+        private final Runnable cancelled;
+        QueuedSetupTask(Set<QueuedSetupTask> queue, Runnable work, Runnable cancelled) {
+            this.queue = queue;
+            this.work = work;
+            this.cancelled = cancelled;
+        }
+        @Override public void run() {
+            if (!claimed.compareAndSet(false, true)) return;
+            queue.remove(this);
+            work.run();
+        }
+        void cancelQueued() {
+            if (!claimed.compareAndSet(false, true)) return;
+            queue.remove(this);
+            cancelled.run();
         }
     }
 
@@ -2716,10 +3005,10 @@ public void onScreenReentry() {
      * through to normal dispatch.
      */
     public boolean beginListScrollPan(double mouseX, double mouseY) {
-        if (biomesList.visible && biomesList.isMouseOver(mouseX, mouseY)) {
+        if (biomesList.isVisible() && biomesList.isMouseOver(mouseX, mouseY)) {
             return biomesList.beginScrollPan(mouseY);
         }
-        if (structuresList.visible && structuresList.isMouseOver(mouseX, mouseY)) {
+        if (structuresList.isVisible() && structuresList.isMouseOver(mouseX, mouseY)) {
             return structuresList.beginScrollPan(mouseY);
         }
         return false;

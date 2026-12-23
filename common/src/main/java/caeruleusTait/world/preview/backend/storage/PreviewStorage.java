@@ -62,12 +62,20 @@ public class PreviewStorage {
 
     private final int yMin;
     private final int yMax;
+    private final PreviewBlock.Layout sectionLayout;
+    private final PreviewStorageCacheManager.CacheTarget cacheTarget;
 
     // Incremented whenever worker threads write biome/structure data.
     // The render thread compares this value between frames to detect
     // whether a re-render is necessary (skip the expensive generateRenderData
     // + updateTexture + upload cycle when nothing changed).
     private AtomicLong writeCounter;
+
+    // Only sections with live SINGLE/QUARTER marks, including ones that left the viewport.
+    private final StagedSections stagedSections = new StagedSections();
+
+    // Session-local, single active layer: do not retain bounds for every Y visited.
+    private final MinimapBoundsCache minimapBoundsCache = new MinimapBoundsCache();
 
     // Snapshot of writeCounter taken when this storage was last persisted to
     // disk.  A storage whose counter still matches would reproduce the same
@@ -77,15 +85,26 @@ public class PreviewStorage {
     // the write.  Only advanced by markSaved() after a successful store.
     private volatile long savedWriteCounter;
 
-    @SuppressWarnings("unchecked")
     public PreviewStorage(int yMin, int yMax) {
+        this(yMin, yMax, null);
+    }
+
+    @SuppressWarnings("unchecked")
+    PreviewStorage(int yMin, int yMax, PreviewStorageCacheManager.CacheTarget cacheTarget) {
+        this.cacheTarget = cacheTarget;
+        sectionLayout = cacheTarget == null ? PreviewBlock.Layout.current() : cacheTarget.shape().layout();
         blocks = new Long2ObjectMap[((yMax - yMin) >> Y_BLOCK_SHIFT) + 1];
         for (int i = 0; i < blocks.length; ++i) {
-            blocks[i] = new Long2ObjectOpenHashMap<>(1024, Hash.FAST_LOAD_FACTOR);
+            blocks[i] = new Long2ObjectOpenHashMap<>(16, Hash.FAST_LOAD_FACTOR);
         }
         this.yMin = yMin;
         this.yMax = yMax;
         writeCounter = new AtomicLong(0);
+    }
+
+    java.nio.file.Path cacheWritePath(long seed, PreviewStorageCacheManager.SamplingShape shape) {
+        return cacheTarget != null && cacheTarget.seed() == seed && cacheTarget.shape().equals(shape)
+                ? cacheTarget.path() : null;
     }
 
     public PreviewSection section4(BlockPos bp, long flags) {
@@ -94,7 +113,7 @@ public class PreviewStorage {
         final int quartZ = QuartPos.fromBlock(bp.getZ());
         final PreviewBlock block;
         synchronized (blocks[indexY]) {
-            block = blocks[indexY].computeIfAbsent(quartPosToSectionLong(quartX, quartZ, flags), x -> new PreviewBlock(flags));
+            block = blocks[indexY].computeIfAbsent(quartPosToSectionLong(quartX, quartZ, flags), x -> new PreviewBlock(flags, stagedSections, sectionLayout));
         }
         return block.get(quartX, quartZ);
     }
@@ -105,7 +124,7 @@ public class PreviewStorage {
         final int quartZ = QuartPos.fromSection(chunkPos.z());
         final PreviewBlock block;
         synchronized (blocks[indexY]) {
-            block = blocks[indexY].computeIfAbsent(quartPosToSectionLong(quartX, quartZ, flags), x -> new PreviewBlock(flags));
+            block = blocks[indexY].computeIfAbsent(quartPosToSectionLong(quartX, quartZ, flags), x -> new PreviewBlock(flags, stagedSections, sectionLayout));
         }
         return block.get(quartX, quartZ);
     }
@@ -114,14 +133,22 @@ public class PreviewStorage {
         final int indexY = requireIndexY(QuartPos.toBlock(quartY));
         final PreviewBlock block;
         synchronized (blocks[indexY]) {
-            block = blocks[indexY].computeIfAbsent(quartPosToSectionLong(quartX, quartZ, flags), x -> new PreviewBlock(flags));
+            block = blocks[indexY].computeIfAbsent(quartPosToSectionLong(quartX, quartZ, flags), x -> new PreviewBlock(flags, stagedSections, sectionLayout));
         }
         return block.get(quartX, quartZ);
     }
 
-    /**
-     * Returns {@link Short#MIN_VALUE} when not found. Only use this when querying a single position!
-     */
+    /** Read-only section lookup; never creates a block or section. */
+    public PreviewSection getSectionIfExists(int quartX, int quartY, int quartZ, long flags) {
+        final int indexY = indexYOrNegative(QuartPos.toBlock(quartY));
+        if (indexY < 0) return null;
+        final PreviewBlock block;
+        synchronized (blocks[indexY]) {
+            block = blocks[indexY].get(quartPosToSectionLong(quartX, quartZ, flags));
+        }
+        return block == null ? null : block.getIfExists(quartX, quartZ);
+    }
+
     public short getBiome4(BlockPos bp) {
         final int quartX = QuartPos.fromBlock(bp.getX());
         final int quartY = QuartPos.fromBlock(bp.getY());
@@ -383,8 +410,12 @@ public class PreviewStorage {
         if (completionIndex < 0) {
             return;
         }
-        final boolean[] completed = new boolean[width * height];
+        final boolean[] completed;
         synchronized (blocks[completionIndex]) {
+            if (blocks[completionIndex].isEmpty()) {
+                return;
+            }
+            completed = new boolean[width * height];
             for (int row = 0; row < height; row++) {
                 final int sampleZ = minZ + row * step;
                 final int qz = blockCoordinates ? QuartPos.fromBlock(sampleZ) : sampleZ;
@@ -436,22 +467,32 @@ public class PreviewStorage {
     }
 
     /**
-     * Batch query: fetch biome, height, and all 6 noise channels for a single
-     * quart position in a single synchronized block, avoiding 8 separate
-     * lock acquire/release cycles.
+     * Batch query: fetch biome, height, and optionally all 6 noise channels
+     * for a single quart position, avoiding one layer-map lookup per channel.
      *
      * @return a short[8] array: [biome, height, temperature, humidity,
      *         continentalness, erosion, depth, weirdness].
      *         Each element is {@link Short#MIN_VALUE} when not found.
      */
     public short[] getBatchRawData4(int quartX, int quartY, int quartZ) {
-        final short[] result = new short[8];
-        java.util.Arrays.fill(result, Short.MIN_VALUE);
+        return getBatchRawData4(quartX, quartY, quartZ, true);
+    }
+
+    /** Reads optional noise channels when requested by the caller. */
+    public short[] getBatchRawData4(int quartX, int quartY, int quartZ, boolean includeNoise) {
+        return getBatchRawData4(quartX, quartY, quartZ, includeNoise, new short[8]);
+    }
+
+    /** Reads batch data into a caller-owned buffer to avoid a per-query allocation. */
+    public short[] getBatchRawData4(int quartX, int quartY, int quartZ, boolean includeNoise, short[] result) {
+        if (result.length < 8) {
+            throw new IllegalArgumentException("Batch result buffer must contain at least 8 values");
+        }
+        java.util.Arrays.fill(result, 0, 8, Short.MIN_VALUE);
 
         final int blockIndexY = indexYOrNegative(QuartPos.toBlock(quartY));
         final int heightIndexY = indexYOrNegative(0); // height uses y=0
 
-        // Query biome from the y-layer
         if (blockIndexY >= 0) {
             synchronized (blocks[blockIndexY]) {
                 final PreviewBlock biomeBlock = blocks[blockIndexY].get(quartPosToSectionLong(quartX, quartZ, FLAG_BIOME));
@@ -461,32 +502,41 @@ public class PreviewStorage {
                         result[0] = section.get(quartX - section.quartX(), quartZ - section.quartZ());
                     }
                 }
-            }
-        }
 
-        // Query height (uses y=0 layer)
-        if (heightIndexY >= 0) {
-            synchronized (blocks[heightIndexY]) {
-                final PreviewBlock heightBlock = blocks[heightIndexY].get(quartPosToSectionLong(quartX, quartZ, FLAG_HEIGHT));
-                if (heightBlock != null) {
-                    final PreviewSection section = heightBlock.getIfExists(quartX, quartZ);
-                    if (section != null) {
-                        result[1] = section.get(quartX - section.quartX(), quartZ - section.quartZ());
+                if (includeNoise) {
+                    for (int i = 0; i < NOISE_CHANNEL_FLAGS.length; i++) {
+                        final PreviewBlock noiseBlock = blocks[blockIndexY].get(
+                                quartPosToSectionLong(quartX, quartZ, NOISE_CHANNEL_FLAGS[i]));
+                        if (noiseBlock != null) {
+                            final PreviewSection section = noiseBlock.getIfExists(quartX, quartZ);
+                            if (section != null) {
+                                result[2 + i] = section.get(quartX - section.quartX(), quartZ - section.quartZ());
+                            }
+                        }
+                    }
+                }
+
+                if (heightIndexY == blockIndexY) {
+                    final PreviewBlock heightBlock = blocks[heightIndexY].get(
+                            quartPosToSectionLong(quartX, quartZ, FLAG_HEIGHT));
+                    if (heightBlock != null) {
+                        final PreviewSection section = heightBlock.getIfExists(quartX, quartZ);
+                        if (section != null) {
+                            result[1] = section.get(quartX - section.quartX(), quartZ - section.quartZ());
+                        }
                     }
                 }
             }
         }
 
-        // Query noise channels (same y-layer as biome)
-        if (blockIndexY >= 0) {
-            synchronized (blocks[blockIndexY]) {
-                for (int i = 0; i < NOISE_CHANNEL_FLAGS.length; i++) {
-                    final PreviewBlock noiseBlock = blocks[blockIndexY].get(quartPosToSectionLong(quartX, quartZ, NOISE_CHANNEL_FLAGS[i]));
-                    if (noiseBlock != null) {
-                        final PreviewSection section = noiseBlock.getIfExists(quartX, quartZ);
-                        if (section != null) {
-                            result[2 + i] = section.get(quartX - section.quartX(), quartZ - section.quartZ());
-                        }
+        if (heightIndexY >= 0 && heightIndexY != blockIndexY) {
+            synchronized (blocks[heightIndexY]) {
+                final PreviewBlock heightBlock = blocks[heightIndexY].get(
+                        quartPosToSectionLong(quartX, quartZ, FLAG_HEIGHT));
+                if (heightBlock != null) {
+                    final PreviewSection section = heightBlock.getIfExists(quartX, quartZ);
+                    if (section != null) {
+                        result[1] = section.get(quartX - section.quartX(), quartZ - section.quartZ());
                     }
                 }
             }
@@ -592,24 +642,24 @@ public class PreviewStorage {
         out.writeInt(yMin);
         out.writeInt(yMax);
 
+        // Count and emit the same layers. A layer first used during the write
+        // must not add an uncounted record or displace a layer already counted.
+        final int[] layers = new int[blocks.length];
         int layerCount = 0;
-        for (Long2ObjectMap<PreviewBlock> layer : blocks) {
+        for (int yIndex = 0; yIndex < blocks.length; yIndex++) {
+            final var layer = blocks[yIndex];
             synchronized (layer) {
-                if (!layer.isEmpty()) {
-                    layerCount++;
-                }
+                if (!layer.isEmpty()) layers[layerCount++] = yIndex;
             }
         }
         out.writeInt(layerCount);
 
-        for (int yIndex = 0; yIndex < blocks.length; yIndex++) {
+        for (int index = 0; index < layerCount; index++) {
+            final int yIndex = layers[index];
             final Long2ObjectMap<PreviewBlock> layer = blocks[yIndex];
             final long[] keys;
             final PreviewBlock[] values;
             synchronized (layer) {
-                if (layer.isEmpty()) {
-                    continue;
-                }
                 final var entrySet = layer.long2ObjectEntrySet();
                 keys = new long[entrySet.size()];
                 values = new PreviewBlock[entrySet.size()];
@@ -634,6 +684,11 @@ public class PreviewStorage {
      * magic/version/y-range mismatch or truncated data.
      */
     public static PreviewStorage readBinary(DataInputStream in, int expectedYMin, int expectedYMax) throws IOException {
+        return readBinary(in, expectedYMin, expectedYMax, null);
+    }
+
+    static PreviewStorage readBinary(DataInputStream in, int expectedYMin, int expectedYMax,
+                                     PreviewStorageCacheManager.CacheTarget target) throws IOException {
         final int magic = in.readInt();
         if (magic != BINARY_CACHE_MAGIC) {
             throw new IOException("Bad preview cache magic: 0x" + Integer.toHexString(magic));
@@ -649,7 +704,7 @@ public class PreviewStorage {
                     + "] expected [" + expectedYMin + "," + expectedYMax + "]");
         }
 
-        final PreviewStorage storage = new PreviewStorage(yMin, yMax);
+        final PreviewStorage storage = new PreviewStorage(yMin, yMax, target);
         final int layerCount = in.readInt();
         if (layerCount < 0 || layerCount > storage.blocks.length) {
             throw new IOException("Invalid layerCount: " + layerCount);
@@ -669,7 +724,8 @@ public class PreviewStorage {
                 for (int j = 0; j < entryCount; j++) {
                     final long key = in.readLong();
                     final long flags = (key >> FLAG_SHIFT) & FLAG_MASK;
-                    final PreviewBlock block = PreviewBlock.readBinary(in, flags);
+                    final PreviewBlock block = PreviewBlock.readBinary(in, flags, storage.stagedSections,
+                            storage.sectionLayout, target != null);
                     layer.put(key, block);
                 }
             }
@@ -807,11 +863,10 @@ public class PreviewStorage {
      * Drops every drag-tier coarse completion mark across all layers and
      * blocks.  Called synchronously by the drag release (WorkManager.exitDragTier)
      * under the completion lock, so the coarse-touched chunks are re-issued
-     * for full-resolution sampling by the very next queue pass.  Sections
-     * without coarse marks are cheap no-ops (BitSet.clear on an empty set).
+     * for full-resolution sampling by the very next queue pass.
      */
     public void clearCoarseCompletions() {
-        forEachSection(PreviewSection::clearCoarseCompletions);
+        forEachStagedSection(PreviewSection::clearCoarseCompletions);
     }
 
     /**
@@ -820,7 +875,7 @@ public class PreviewStorage {
      * staged initial fill.
      */
     public void clearQuarterCompletions() {
-        forEachSection(PreviewSection::clearQuarterCompletions);
+        forEachStagedSection(PreviewSection::clearQuarterCompletions);
     }
 
     /**
@@ -829,7 +884,7 @@ public class PreviewStorage {
      * resolution by then, so the marks are only bookkeeping.
      */
     public void clearStagedMarks() {
-        forEachSection(PreviewSection::clearStagedMarks);
+        forEachStagedSection(PreviewSection::clearStagedMarks);
     }
 
     /**
@@ -838,7 +893,13 @@ public class PreviewStorage {
      * re-sampled at full resolution on the next pass.
      */
     public void clearStagedCompletions() {
-        forEachSection(PreviewSection::clearStagedCompletions);
+        forEachStagedSection(PreviewSection::clearStagedCompletions);
+    }
+
+    private void forEachStagedSection(java.util.function.Consumer<PreviewSection> action) {
+        // WorkManager serializes its sweep and completion publication. Other
+        // callers only get a membership snapshot, not a storage-wide atomic clear.
+        for (PreviewSection section : stagedSections.snapshot()) action.accept(section);
     }
 
     /**
@@ -881,38 +942,34 @@ public class PreviewStorage {
      * floating in dead space.
      */
     public int[] minimapBounds(int y) {
-        final int indexY = (y - yMin) >> Y_BLOCK_SHIFT;
-        if (indexY < 0 || indexY >= blocks.length) return null;
+        return minimapSnapshot(y).bounds();
+    }
 
-        int minX = Integer.MAX_VALUE;
-        int minZ = Integer.MAX_VALUE;
-        int maxX = Integer.MIN_VALUE;
-        int maxZ = Integer.MIN_VALUE;
-        synchronized (blocks[indexY]) {
-            for (var entry : blocks[indexY].long2ObjectEntrySet()) {
+    /** Bounds and exact biome dependencies captured together, before rasterisation. */
+    public MinimapSnapshot minimapSnapshot(int y) {
+        final int indexY = (y - yMin) >> Y_BLOCK_SHIFT;
+        if (indexY < 0 || indexY >= blocks.length) {
+            return new MinimapSnapshot(this, null, new java.util.IdentityHashMap<>(), null, true);
+        }
+
+        final List<PreviewSection> sections = new ArrayList<>();
+        final Long2ObjectMap<PreviewBlock> layer = blocks[indexY];
+        synchronized (layer) {
+            for (var entry : layer.long2ObjectEntrySet()) {
                 if (((entry.getLongKey() >> FLAG_SHIFT) & FLAG_MASK) != FLAG_BIOME) continue;
-                for (PreviewSection section : entry.getValue().sectionsRaw()) {
-                    if (section == null) continue;
-                    final int originX = QuartPos.toBlock(section.quartX());
-                    final int originZ = QuartPos.toBlock(section.quartZ());
-                    // Walk the stored lattice, not every quart: a compressed
-                    // section holds one value per stride-sized cell anyway.
-                    final int stride = PreviewSection.SIZE / section.size();
-                    for (int x = 0; x < PreviewSection.SIZE; x += stride) {
-                        for (int z = 0; z < PreviewSection.SIZE; z += stride) {
-                            if (section.get(x, z) < 0) continue;
-                            final int blockX = originX + (x << 2);
-                            final int blockZ = originZ + (z << 2);
-                            if (blockX < minX) minX = blockX;
-                            if (blockZ < minZ) minZ = blockZ;
-                            if (blockX + 4 > maxX) maxX = blockX + 4;
-                            if (blockZ + 4 > maxZ) maxZ = blockZ + 4;
-                        }
+                final PreviewBlock block = entry.getValue();
+                // Section creation locks the block after releasing the layer.
+                // Capture membership under that same monitor, but never read cells here.
+                synchronized (block) {
+                    for (PreviewSection section : block.sectionsRaw()) {
+                        if (section != null) sections.add(section);
                     }
                 }
             }
         }
-        return minX == Integer.MAX_VALUE ? null : new int[]{minX, minZ, maxX, maxZ};
+        // Cache locking and every per-cell read happen after releasing the layer lock.
+        // Writers must publish bumpWriteVersion() after changing an existing section.
+        return minimapBoundsCache.snapshot(this, layer, sections);
     }
 
     /**

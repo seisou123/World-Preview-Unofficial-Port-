@@ -44,7 +44,7 @@ class GpuSurfaceSampler26Test {
         for (var key : List.of(NoiseGeneratorSettings.OVERWORLD, NoiseGeneratorSettings.AMPLIFIED,
                 NoiseGeneratorSettings.LARGE_BIOMES)) {
             final var settings = lookup.lookupOrThrow(Registries.NOISE_SETTINGS).getOrThrow(key).value();
-            final var state = RandomState.create(lookup.lookupOrThrow(Registries.NOISE), 10292992L, settings);
+            final var state = RandomState.createForTesting(lookup.lookupOrThrow(Registries.NOISE), 10292992L, settings);
             final var reference = state.samplersWithContext(SamplerContext.builder().enableCaches().build())
                     .get(settings.noiseRouter().chunkSurfaceLevel());
             final var graph = DensityGraph26.buildPoint(state, settings.noiseRouter().chunkSurfaceLevel());
@@ -67,7 +67,7 @@ class GpuSurfaceSampler26Test {
             for (var key : List.of(NoiseGeneratorSettings.OVERWORLD, NoiseGeneratorSettings.AMPLIFIED,
                     NoiseGeneratorSettings.LARGE_BIOMES, NoiseGeneratorSettings.NETHER)) {
                 final var settings = lookup.lookupOrThrow(Registries.NOISE_SETTINGS).getOrThrow(key).value();
-                final var state = RandomState.create(lookup.lookupOrThrow(Registries.NOISE), 42L, settings);
+                final var state = RandomState.createForTesting(lookup.lookupOrThrow(Registries.NOISE), 42L, settings);
                 final var bound = state.samplersWithContext(SamplerContext.builder().enableCaches().build())
                         .get(settings.noiseRouter().chunkSurfaceLevel());
                 final var sampler = GpuSurfaceSampler26.create(gpu, state, settings);
@@ -97,7 +97,7 @@ class GpuSurfaceSampler26Test {
     void searchCorrectionsCoverStrictZeroQuantizationAndNonfiniteDensity() {
         final var settings = lookup.lookupOrThrow(Registries.NOISE_SETTINGS)
                 .getOrThrow(NoiseGeneratorSettings.OVERWORLD).value();
-        final var state = RandomState.create(lookup.lookupOrThrow(Registries.NOISE), 42L, settings);
+        final var state = RandomState.createForTesting(lookup.lookupOrThrow(Registries.NOISE), 42L, settings);
         try (var gpu = VulkanGpu.createOrNull()) {
             Assumptions.assumeTrue(gpu != null && gpu.supportsFloat64(), "Vulkan float64 unavailable");
             final DensityFunction ground = DensityFunctions.yClampedGradient(-64, 64, 1.0F, -1.0F);
@@ -109,7 +109,7 @@ class GpuSurfaceSampler26Test {
                         DensityFunctions.constant(Float.NEGATIVE_INFINITY))) {
                     final DensityFunction search = DensityFunctions.findTopSurface(density,
                             DensityFunctions.constant(upper), -64, 8);
-                    final DensityFunction function = DensityFunctions.interpolated(search, 16, 1);
+                    final DensityFunction function = DensityFunctions.linearUpscale(search, 16, 1);
                     final var sampler = GpuSurfaceSampler26.create(gpu, state, function);
                     assertNotNull(sampler);
                     final float[] actual = sampler.tryGrid(-17, 15, 7, 3, 3, () -> false);
@@ -128,7 +128,7 @@ class GpuSurfaceSampler26Test {
     void sharedScannerSurfaceGridAndHeightScanKeepSeparateResults() {
         final var settings = lookup.lookupOrThrow(Registries.NOISE_SETTINGS)
                 .getOrThrow(NoiseGeneratorSettings.OVERWORLD).value();
-        final var state = RandomState.create(lookup.lookupOrThrow(Registries.NOISE), 42L, settings);
+        final var state = RandomState.createForTesting(lookup.lookupOrThrow(Registries.NOISE), 42L, settings);
         final var scanner = GpuHeightScan26.create(state, settings);
         Assumptions.assumeTrue(scanner != null, "Vulkan unavailable");
         try (scanner) {
@@ -153,7 +153,7 @@ class GpuSurfaceSampler26Test {
     void benchmarkUltraRegionAgainstCompiledPointSampler() {
         final var settings = lookup.lookupOrThrow(Registries.NOISE_SETTINGS)
                 .getOrThrow(NoiseGeneratorSettings.OVERWORLD).value();
-        final var state = RandomState.create(lookup.lookupOrThrow(Registries.NOISE), 42L, settings);
+        final var state = RandomState.createForTesting(lookup.lookupOrThrow(Registries.NOISE), 42L, settings);
         final var bound = state.samplersWithContext(SamplerContext.builder().enableCaches().build())
                 .get(settings.noiseRouter().chunkSurfaceLevel());
         try (var gpu = VulkanGpu.createOrNull()) {

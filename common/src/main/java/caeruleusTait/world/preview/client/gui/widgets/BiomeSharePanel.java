@@ -185,7 +185,9 @@ public final class BiomeSharePanel extends AbstractWidget {
     }
 
     @Override
-    protected void extractWidgetRenderState(GuiGraphicsExtractor graphics, int mouseX, int mouseY, float partialTick) {
+    protected void extractWidgetRenderState(GuiGraphicsExtractor graphics) {
+        int mouseX = graphics.mouseX();
+        int mouseY = graphics.mouseY();
         Font font = Minecraft.getInstance().font;
         graphics.fill(getX(), getY(), getX() + width, getY() + height, 0xAA101418);
         graphics.text(font, TITLE, getX() + 6, getY() + 6, TEXT);
@@ -432,20 +434,17 @@ public final class BiomeSharePanel extends AbstractWidget {
     }
 
     /**
-     * A hit target only while visible: the 1.21.11+ pipeline resolves a
-     * single click/scroll winner through {@code isMouseOver}, whose
-     * vanilla default ignores {@code visible}, so a hidden panel would
-     * otherwise swallow clicks and scrolls meant for the widgets sharing
-     * this rectangle.
+     * A hit target only while visible, so a hidden panel does not swallow
+     * clicks and scrolls meant for the widgets sharing this rectangle.
      */
     @Override
     public boolean isMouseOver(double mouseX, double mouseY) {
-        return visible && super.isMouseOver(mouseX, mouseY);
+        return isVisible() && super.isMouseOver(mouseX, mouseY);
     }
 
     @Override
     public boolean mouseClicked(MouseButtonEvent event, boolean doubleClick) {
-        if (!visible || event.button() != InputConstants.MOUSE_BUTTON_LEFT) {
+        if (!isVisible() || event.button() != InputConstants.MOUSE_BUTTON_LEFT) {
             return false;
         }
         double mouseX = event.x();
@@ -505,7 +504,7 @@ public final class BiomeSharePanel extends AbstractWidget {
      */
     @Override
     public boolean mouseDragged(MouseButtonEvent event, double dragX, double dragY) {
-        if (!visible || !scrolling || event.button() != InputConstants.MOUSE_BUTTON_LEFT) {
+        if (!isVisible() || !scrolling || event.button() != InputConstants.MOUSE_BUTTON_LEFT) {
             return false;
         }
         Font font = Minecraft.getInstance().font;
@@ -562,7 +561,7 @@ public final class BiomeSharePanel extends AbstractWidget {
      * releases to the focused child.
      */
     public boolean beginScrollPan(double mouseY) {
-        if (!visible || rows.isEmpty()) {
+        if (!isVisible() || rows.isEmpty()) {
             return false;
         }
         panActive = true;
@@ -577,7 +576,7 @@ public final class BiomeSharePanel extends AbstractWidget {
 
     @Override
     public boolean mouseScrolled(double mouseX, double mouseY, double deltaX, double deltaY) {
-        if (!visible || rows.isEmpty() || !isMouseOver(mouseX, mouseY)) {
+        if (!isVisible() || rows.isEmpty() || !isMouseOver(mouseX, mouseY)) {
             return false;
         }
         int steps = (int) deltaY * WHEEL_STEP_ROWS;

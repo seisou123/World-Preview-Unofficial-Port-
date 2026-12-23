@@ -9,8 +9,10 @@ import net.minecraft.core.registries.Registries;
 import net.minecraft.data.registries.VanillaRegistries;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.world.level.levelgen.NoiseGeneratorSettings;
+import net.minecraft.world.level.levelgen.NoiseRouter;
 import net.minecraft.world.level.levelgen.RandomState;
 import net.minecraft.world.level.levelgen.densityfunction.DensityFunction;
+import net.minecraft.world.level.levelgen.densityfunction.DensityFunctions;
 import net.minecraft.world.level.levelgen.densityfunction.DensitySamplerSet;
 import net.minecraft.world.level.levelgen.densityfunction.SamplerContext;
 
@@ -60,7 +62,7 @@ class GpuUpperGraphEquivalenceTest {
         int mismatches = 0;
 
         for (long seed : SEEDS) {
-            final RandomState state = RandomState.create(
+            final RandomState state = RandomState.createForTesting(
                     lookup.lookupOrThrow(Registries.NOISE), seed, overworld);
             final DensityFunction root = overworld.noiseRouter().finalDensity();
             final GpuHeightScan26 gpuUpper = GpuHeightScan26.create(state, overworld, true);
@@ -118,8 +120,40 @@ class GpuUpperGraphEquivalenceTest {
     }
 
     @Test
+    void bulkUpscaleDoesNotAccumulateRoundedSteps() {
+        // Repeatedly adding the old per-block step never leaves 1.0 here.
+        // The new bulk formula rounds to 1 + 2 ULPs at Y=5. Scale the
+        // difference so CPU uncertainty correction cannot hide a wrong sign.
+        final var gradient = DensityFunctions.yClampedGradient(0, 8, 1.0F,
+                Float.intBitsToFloat(0x3f800003));
+        final var root = DensityFunctions.linearUpscale(gradient, 4, 8)
+                .sub(Math.nextUp(1.0F)).mul(0x1.0p20F);
+        final var router = overworld.noiseRouter();
+        final var settings = new NoiseGeneratorSettings(overworld.noiseSettings(), overworld.defaultFluid(),
+                new NoiseRouter(router.temperature(), router.vegetation(), router.continents(), router.erosion(),
+                        router.depth(), router.ridges(), router.chunkSurfaceLevel(), root),
+                overworld.materialRule(), overworld.spawnTarget(), overworld.seaLevel(),
+                overworld.disableMobGeneration(), overworld.aquifers(), overworld.useLegacyRandomSource(),
+                overworld.debugFunctions());
+        final var state = RandomState.createForTesting(lookup.lookupOrThrow(Registries.NOISE), 0L, settings);
+        final var density = state.samplersWithContext(SamplerContext.EMPTY_UNCACHED).get(root);
+        final int expected = BulkDensityScan.topSolidHeights(density, 0, 0, 1, 4, 0, 5)[0];
+        assertEquals(6, expected, "the last block in this partial cell is solid in vanilla");
+        for (boolean gpuUpper : new boolean[]{true, false}) {
+            try (var scanner = GpuHeightScan26.create(state, settings, gpuUpper)) {
+                Assumptions.assumeTrue(scanner != null, "Vulkan GPU scanner unavailable");
+                assertEquals(gpuUpper, scanner.usesGpuUpperGraph());
+                final int[] heights = scanner.tryTopSolidHeights(0, 0, 1, 4, 0, 5);
+                assertNotNull(heights);
+                assertEquals(expected, heights[0]);
+                assertEquals(0, scanner.lastRecheckedColumns);
+            }
+        }
+    }
+
+    @Test
     void unalignedLatticeFallsBackInsteadOfInterpolatingWrongCorners() {
-        final RandomState state = RandomState.create(
+        final RandomState state = RandomState.createForTesting(
                 lookup.lookupOrThrow(Registries.NOISE), SEEDS[0], overworld);
         final GpuHeightScan26 scanner = GpuHeightScan26.create(state, overworld, true);
         Assumptions.assumeTrue(scanner != null, "Vulkan GPU scanner unavailable");

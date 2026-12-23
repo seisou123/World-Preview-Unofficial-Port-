@@ -17,7 +17,6 @@ import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.LevelHeightAccessor;
 import net.minecraft.world.level.WorldGenLevel;
 import net.minecraft.world.level.biome.Biome;
-import net.minecraft.world.level.biome.BiomeManager;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
@@ -240,12 +239,13 @@ public class PreviewLevel implements WorldGenLevel {
     }
 
     @Override
-    public BiomeManager getBiomeManager() {
-        throw new NotImplementedException("Not implemented");
+    public Holder<Biome> getBiome(int x, int y, int z) {
+        // The throwaway chunks this level creates have no generated biomes.
+        return getUncachedBiome(x, y, z);
     }
 
     @Override
-    public Holder<Biome> getUncachedNoiseBiome(int x, int y, int z) {
+    public Holder<Biome> getUncachedBiome(int x, int y, int z) {
         throw new NotImplementedException("Not implemented");
     }
 

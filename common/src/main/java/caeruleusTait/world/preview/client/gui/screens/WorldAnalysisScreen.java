@@ -8,6 +8,7 @@ import caeruleusTait.world.preview.backend.analysis.AnalysisSession;
 import caeruleusTait.world.preview.backend.analysis.AnalysisStatus;
 import caeruleusTait.world.preview.backend.analysis.BiomeRarity;
 import caeruleusTait.world.preview.backend.analysis.ProfileRequest;
+import caeruleusTait.world.preview.backend.analysis.ProfilePoint;
 import caeruleusTait.world.preview.backend.analysis.ProfileResult;
 import caeruleusTait.world.preview.backend.analysis.Region;
 import caeruleusTait.world.preview.domain.waypoint.WaypointStore;
@@ -135,6 +136,8 @@ public final class WorldAnalysisScreen extends Screen {
     private final TranslucentButton exportReportButton;
     private final TranslucentButton terrainExportButton;
     private final TranslucentButton structureWaypointsButton;
+    private final TranslucentButton saveProfileWaypointButton;
+    @Nullable private ProfilePoint selectedProfilePoint;
     /** The single overlay trigger: Expand in the toolbar row, Collapse in the overlay band. */
     private final TranslucentButton overlayButton;
     private TranslucentButton closeButton;
@@ -248,11 +251,17 @@ public final class WorldAnalysisScreen extends Screen {
         this.exportReportButton = new TranslucentButton(font, 0, 0, 90, 20,
                 WorldPreviewComponents.ANALYSIS_EXPORT_REPORT, ignored -> exportReport());
         this.exportReportButton.active = false;
+        this.exportReportButton.setTooltip(Tooltip.create(WorldPreviewComponents.ANALYSIS_EXPORT_REPORT));
         this.terrainExportButton = new TranslucentButton(font, 0, 0, 90, 20,
                 WorldPreviewComponents.TERRAIN_EXPORT_FROM_ANALYSIS, ignored -> openTerrainExport());
+        this.terrainExportButton.setTooltip(Tooltip.create(WorldPreviewComponents.TERRAIN_EXPORT_FROM_ANALYSIS));
         this.structureWaypointsButton = new TranslucentButton(font, 0, 0, 90, 20,
                 WorldPreviewComponents.ANALYSIS_SAVE_STRUCTURE_WAYPOINTS, ignored -> saveStructureWaypoints());
         this.structureWaypointsButton.setTooltip(Tooltip.create(WorldPreviewComponents.ANALYSIS_SAVE_STRUCTURE_WAYPOINTS_TOOLTIP));
+        this.saveProfileWaypointButton = new TranslucentButton(font, 0, 0, 90, 20,
+                Component.translatable("world_preview.analysis.profile.save_waypoint"), ignored -> saveProfileWaypoint());
+        this.saveProfileWaypointButton.active = false;
+        this.saveProfileWaypointButton.setTooltip(Tooltip.create(Component.translatable("world_preview.analysis.profile.save_waypoint")));
         this.overlayButton = new TranslucentButton(font, 0, 0, 56, 20,
                 WorldPreviewComponents.ANALYSIS_ACTION_EXPAND, ignored -> toggleOverlay());
     }
@@ -348,13 +357,19 @@ public final class WorldAnalysisScreen extends Screen {
         syncBoxSelectState();
     }
 
-    /** Centers the map on the current region's center at the analysis Y layer. */
+    /** Centers the map on the region without changing the displayed Y layer. */
     private void locateCenter() {
         Region target = regionSelector.currentRegion().orElse(region);
-        previewContainer.previewDisplay().locateTo(new BlockPos(
-                (target.minX() + target.maxX()) / 2,
-                session.request().y(),
-                (target.minZ() + target.maxZ()) / 2));
+        navigateToTarget((target.minX() + target.maxX()) / 2,
+                (target.minZ() + target.maxZ()) / 2);
+    }
+
+    private void navigateToTarget(int x, int z) {
+        if (stale || session.isStale(previewContainer.workManager().epoch())) return;
+        selectedProfilePoint = null;
+        previewContainer.navigateToTarget(x, z);
+        switchToTab(ChartTab.MAP);
+        refreshTargetActions();
     }
 
     private void startAnalysis() {
@@ -380,6 +395,7 @@ public final class WorldAnalysisScreen extends Screen {
             showStatus(WorldPreviewComponents.ANALYSIS_RESTART_FAILED, STATUS_BAD);
             return;
         }
+        selectedProfilePoint = null;
         // Show the analyzed region as a green rectangle on the map.
         previewContainer.previewDisplay().setAnalysisRegionOverlay(session.request().region());
         // Overwrite whatever the field callback last stored: the session's
@@ -421,21 +437,35 @@ public final class WorldAnalysisScreen extends Screen {
             showStatus(WorldPreviewComponents.ANALYSIS_RESTART_FAILED, STATUS_BAD);
             return null;
         }
+        selectedProfilePoint = null;
         session = restarted;
         stale = false;
         profileChart.setResult(null);
         return restarted.request().region();
     }
 
-    /** Wires the overview panel's structure-row clicks to the map locate. */
+    /** Wires the overview panel's structure-row clicks to map navigation. */
     private void wireStructureRowClicks() {
-        overviewPanel.setStructureClickCallback(pos -> previewContainer.previewDisplay().locateTo(new BlockPos(
-                pos.getX(), session.request().y(), pos.getZ())));
+        overviewPanel.setStructureClickCallback(pos -> navigateToTarget(pos.getX(), pos.getZ()));
+    }
+
+    private void saveProfileWaypoint() {
+        ProfilePoint point = selectedProfilePoint;
+        if (point == null || point.state() != AnalysisDataState.SAMPLED || stale || !previewContainer.mapReady()
+                || session.isStale(previewContainer.workManager().epoch())) {
+            showStatus(Component.translatable("world_preview.analysis.profile.waypoint_invalid"), STATUS_BAD);
+            return;
+        }
+        selectedProfilePoint = null;
+        saveProfileWaypointButton.active = false;
+        minecraft.gui.setScreen(new WaypointNameScreen(this, previewContainer,
+                new BlockPos(point.x(), point.y(), point.z())));
     }
 
     /** Records every probed structure as a waypoint for the current seed+dimension. */
     private void saveStructureWaypoints() {
-        if (nearestStructures == null || nearestStructures.isEmpty()) {
+        if (stale || session.isStale(previewContainer.workManager().epoch()) || !previewContainer.mapReady()
+                || nearestStructures == null || nearestStructures.isEmpty()) {
             return;
         }
         int[] palette = WaypointStore.PALETTE;
@@ -512,6 +542,7 @@ public final class WorldAnalysisScreen extends Screen {
 
     /** Cycles diagonal, east-west, north-south and rebuilds the profile along the new line. */
     private void cycleProfileDirection() {
+        selectedProfilePoint = null;
         profileDirection = switch (profileDirection) {
             case DIAGONAL -> ProfileChart.Direction.EAST_WEST;
             case EAST_WEST -> ProfileChart.Direction.NORTH_SOUTH;
@@ -777,11 +808,19 @@ public final class WorldAnalysisScreen extends Screen {
 
     /** Shows the active tab's right-column content and hides the rest. */
     private void applyTabVisibility() {
-        previewContainer.previewDisplay().visible = activeTab == ChartTab.MAP;
-        profileChart.visible = activeTab == ChartTab.PROFILE;
-        histogramChart.visible = activeTab == ChartTab.HEIGHT;
-        sharePanel.visible = activeTab == ChartTab.BIOMES;
-        directionButton.visible = activeTab == ChartTab.PROFILE;
+        previewContainer.previewDisplay().setVisible(activeTab == ChartTab.MAP);
+        profileChart.setVisible(activeTab == ChartTab.PROFILE);
+        histogramChart.setVisible(activeTab == ChartTab.HEIGHT);
+        sharePanel.setVisible(activeTab == ChartTab.BIOMES);
+        directionButton.setVisible(activeTab == ChartTab.PROFILE);
+        refreshTargetActions();
+    }
+
+    private void refreshTargetActions() {
+        boolean baseVisible = !overlayOpen && !stale;
+        saveProfileWaypointButton.setVisible(baseVisible && selectedProfilePoint != null
+                && (activeTab == ChartTab.PROFILE || activeTab == ChartTab.MAP));
+        saveProfileWaypointButton.active = saveProfileWaypointButton.isVisible() && previewContainer.mapReady();
     }
 
     private void toggleOverlay() {
@@ -908,6 +947,7 @@ public final class WorldAnalysisScreen extends Screen {
         addRenderableWidget(exportReportButton);
         addRenderableWidget(terrainExportButton);
         addRenderableWidget(structureWaypointsButton);
+        addRenderableWidget(saveProfileWaypointButton);
         addRenderableWidget(overlayButton);
         closeButton = new TranslucentButton(Minecraft.getInstance().font, 0, 0, 90, 20,
                 CommonComponents.GUI_BACK, ignored -> onClose());
@@ -966,6 +1006,13 @@ public final class WorldAnalysisScreen extends Screen {
         widget.setY(y);
         widget.setWidth(width);
         widget.setHeight(height);
+    }
+
+    private Component footerLabel(Component full, String shortKey, int width) {
+        if (font.width(full) <= width - 6) return full;
+        Component brief = Component.translatable(shortKey);
+        if (font.width(brief) <= width - 6) return brief;
+        return Component.literal(font.plainSubstrByWidth(brief.getString(), Math.max(1, width - 6)));
     }
 
     private void layoutWidgets() {
@@ -1053,11 +1100,21 @@ public final class WorldAnalysisScreen extends Screen {
         place(directionButton, rightX + rightW - dirW - 4, contentY + 2, dirW, 20);
         profileChart.setCompactTitle(rightW < 200);
 
-        place(exportReportButton, left, footerTop, 90, 20);
-        place(terrainExportButton, left + 94, footerTop, 90, 20);
-        place(structureWaypointsButton, left + 188, footerTop, 90, 20);
-        if (closeButton != null) {
-            place(closeButton, width - 98, footerTop, 90, 20);
+        int footerCount = 5;
+        int footerGap = 2;
+        int footerCell = Math.max(1, (width - 16 - footerGap * (footerCount - 1)) / footerCount);
+        exportReportButton.setMessage(footerLabel(WorldPreviewComponents.ANALYSIS_EXPORT_REPORT,
+                "world_preview.analysis.footer.report.short", footerCell));
+        terrainExportButton.setMessage(footerLabel(WorldPreviewComponents.TERRAIN_EXPORT_FROM_ANALYSIS,
+                "world_preview.analysis.footer.terrain.short", footerCell));
+        structureWaypointsButton.setMessage(footerLabel(WorldPreviewComponents.ANALYSIS_SAVE_STRUCTURE_WAYPOINTS,
+                "world_preview.analysis.footer.structures.short", footerCell));
+        saveProfileWaypointButton.setMessage(footerLabel(Component.translatable("world_preview.analysis.profile.save_waypoint"),
+                "world_preview.analysis.profile.save_waypoint.short", footerCell));
+        AbstractWidget[] footer = {exportReportButton, terrainExportButton, structureWaypointsButton,
+                saveProfileWaypointButton, closeButton};
+        for (int i = 0; i < footer.length; i++) {
+            if (footer[i] != null) place(footer[i], left + i * (footerCell + footerGap), footerTop, footerCell, 20);
         }
 
         // Single layout exit: with the overlay open the geometry above is
@@ -1079,23 +1136,23 @@ public final class WorldAnalysisScreen extends Screen {
      * them back regardless of who hid them.
      */
     private void restoreBaseVisibility() {
-        regionSelector.visible = true;
+        regionSelector.setVisible(true);
         for (AbstractWidget field : selectorFields) {
-            field.visible = true;
+            field.setVisible(true);
         }
-        overviewPanel.visible = true;
-        startButton.visible = true;
-        pauseButton.visible = true;
-        cancelButton.visible = true;
-        alignViewportButton.visible = true;
-        presetButton.visible = true;
-        boxSelectButton.visible = true;
-        locateButton.visible = true;
-        exportReportButton.visible = true;
-        terrainExportButton.visible = true;
-        structureWaypointsButton.visible = true;
+        overviewPanel.setVisible(true);
+        startButton.setVisible(true);
+        pauseButton.setVisible(true);
+        cancelButton.setVisible(true);
+        alignViewportButton.setVisible(true);
+        presetButton.setVisible(true);
+        boxSelectButton.setVisible(true);
+        locateButton.setVisible(true);
+        exportReportButton.setVisible(true);
+        terrainExportButton.setVisible(true);
+        structureWaypointsButton.setVisible(true);
         if (closeButton != null) {
-            closeButton.visible = true;
+            closeButton.setVisible(true);
         }
     }
 
@@ -1119,23 +1176,24 @@ public final class WorldAnalysisScreen extends Screen {
 
         // Hide every base widget; the tab buttons, the direction button, the
         // display and the charts are moved / managed below.
-        regionSelector.visible = false;
+        regionSelector.setVisible(false);
         for (AbstractWidget field : selectorFields) {
-            field.visible = false;
+            field.setVisible(false);
         }
-        overviewPanel.visible = false;
-        startButton.visible = false;
-        pauseButton.visible = false;
-        cancelButton.visible = false;
-        alignViewportButton.visible = false;
-        presetButton.visible = false;
-        boxSelectButton.visible = false;
-        locateButton.visible = false;
-        exportReportButton.visible = false;
-        terrainExportButton.visible = false;
-        structureWaypointsButton.visible = false;
+        overviewPanel.setVisible(false);
+        startButton.setVisible(false);
+        pauseButton.setVisible(false);
+        cancelButton.setVisible(false);
+        alignViewportButton.setVisible(false);
+        presetButton.setVisible(false);
+        boxSelectButton.setVisible(false);
+        locateButton.setVisible(false);
+        exportReportButton.setVisible(false);
+        terrainExportButton.setVisible(false);
+        structureWaypointsButton.setVisible(false);
+        saveProfileWaypointButton.setVisible(false);
         if (closeButton != null) {
-            closeButton.visible = false;
+            closeButton.setVisible(false);
         }
 
         // Tab band across the top of the overlay rectangle.
@@ -1190,6 +1248,7 @@ public final class WorldAnalysisScreen extends Screen {
     @Override
     public void tick() {
         super.tick();
+        refreshTargetActions();
         // Vanilla draws the EditBox text highlight regardless of focus, so a
         // selection left on a coordinate field (double-click, shift-click)
         // would keep rendering a phantom band after the field loses focus.
@@ -1296,7 +1355,7 @@ public final class WorldAnalysisScreen extends Screen {
     }
 
     @Override
-    public void extractRenderState(GuiGraphicsExtractor graphics, int mouseX, int mouseY, float partialTick) {
+    public void extractRenderState(GuiGraphicsExtractor graphics) {
         // Box-select highlight follows the live mode flag every frame: the mode
         // can also exit via callback completion or a right-click on the map
         // (handled inside MapInteractionController).
@@ -1312,7 +1371,7 @@ public final class WorldAnalysisScreen extends Screen {
                     session.request().y(), session.request().sampleStep());
             graphics.text(font, viewInfo, Math.max(0, width - 8 - font.width(viewInfo)), TOOLBAR_TOP + 6, 0xFF999999);
         }
-        super.extractRenderState(graphics, mouseX, mouseY, partialTick);
+        super.extractRenderState(graphics);
         // Green selection line under the active chart tab (SeedSearchScreen pattern).
         PanelRenderer.tabSelectionLine(graphics, activeTabButton());
         // Shared status line (region validation / clamping / export), 6s expiry.
@@ -1338,21 +1397,40 @@ public final class WorldAnalysisScreen extends Screen {
         // release: vanilla's container does not forward non-primary releases
         // to the focused child.
         if (event.button() == InputConstants.MOUSE_BUTTON_MIDDLE
-                && sharePanel.visible
+                && sharePanel.isVisible()
                 && sharePanel.isMouseOver(event.x(), event.y())
                 && sharePanel.beginScrollPan(event.y())) {
             sharePanActive = true;
             return true;
         }
         if (event.button() == InputConstants.MOUSE_BUTTON_MIDDLE
-                && overviewPanel.visible
+                && overviewPanel.isVisible()
                 && overviewPanel.isMouseOver(event.x(), event.y())
                 && overviewPanel.beginScrollPan(event.y())) {
             overviewPanActive = true;
             return true;
         }
+        // Profile chart clicks navigate only for a valid sampled point. A click is
+        // consumed here, distinct from the explicit save button, so it cannot
+        // accidentally create a waypoint through the map's placement gesture.
+        if (event.button() == InputConstants.MOUSE_BUTTON_LEFT
+                && activeTab == ChartTab.PROFILE && profileChart.isVisible()) {
+            ProfilePoint hit = profileChart.hitPoint(event.x(), event.y());
+            if (hit != null) {
+                if (hit.state() == AnalysisDataState.SAMPLED && previewContainer.mapReady()
+                        && !stale && !session.isStale(previewContainer.workManager().epoch())) {
+                    selectedProfilePoint = hit;
+                    previewContainer.navigateToTarget(hit.x(), hit.z());
+                    switchToTab(ChartTab.MAP);
+                    showStatus(Component.translatable("world_preview.analysis.profile.point_located", hit.x(), hit.z()), STATUS_GOOD);
+                } else {
+                    showStatus(Component.translatable("world_preview.analysis.profile.point_invalid"), STATUS_INFO);
+                }
+                return true;
+            }
+        }
         // Prefer the back button even if a large display widget still overlaps it.
-        if (closeButton != null && closeButton.visible && closeButton.active
+        if (closeButton != null && closeButton.isVisible() && closeButton.active
                 && closeButton.isMouseOver(event.x(), event.y())) {
             return closeButton.mouseClicked(event, doubleClick);
         }
@@ -1416,7 +1494,7 @@ public final class WorldAnalysisScreen extends Screen {
         display.setAnalysisRegionOverlay(null);
         // The display widget is a single instance shared with the main
         // preview screen, which expects it visible.
-        display.visible = true;
+        display.setVisible(true);
         // init() re-armed the display's occluder-yield list for this
         // screen; hand the main screen's list back before leaving.
         previewContainer.rearmDisplayOccluders();
