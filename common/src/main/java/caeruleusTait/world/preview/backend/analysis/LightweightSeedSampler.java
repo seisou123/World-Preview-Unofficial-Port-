@@ -1,5 +1,7 @@
 package caeruleusTait.world.preview.backend.analysis;
 
+import caeruleusTait.world.preview.backend.worker.gpu.GpuClimateSampler26;
+import caeruleusTait.world.preview.backend.worker.gpu.GpuPolicy;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.QuartPos;
@@ -11,10 +13,13 @@ import net.minecraft.resources.ResourceKey;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.LevelHeightAccessor;
 import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.biome.BiomeResolver;
 import net.minecraft.world.level.biome.BiomeSource;
 import net.minecraft.world.level.biome.Climate;
+import net.minecraft.world.level.biome.MultiNoiseBiomeSource;
 import net.minecraft.world.level.chunk.ChunkGenerator;
 import net.minecraft.world.level.chunk.ChunkGeneratorStructureState;
+import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
 import net.minecraft.world.level.levelgen.RandomState;
 import net.minecraft.world.level.levelgen.densityfunction.SamplerContext;
 import net.minecraft.world.level.levelgen.structure.Structure;
@@ -66,9 +71,25 @@ public final class LightweightSeedSampler implements SeedSearchService.BiomeSamp
 
     /** Climate sampler for biome checks + GenerationContext, bound to a caching context. */
     private final Climate.Sampler climateSampler;
+    /** Cached only for the immutable vanilla source; wrappers retain their resolver lifecycle. */
+    private final @Nullable BiomeResolver biomeResolver;
 
     /** Per-seed structure state: computes placement grids lazily and caches them. */
     private ChunkGeneratorStructureState structureState;
+
+    private @Nullable GpuClimateSampler26 gpuClimate;
+    private boolean gpuClimateTried;
+    private volatile boolean closed;
+    /** Explicit benchmark scope only; default seed-search workers never install a session. */
+    private static final ThreadLocal<GpuClimateSampler26.Session> GPU_SESSION = new ThreadLocal<>();
+
+    static AutoCloseable useGpuSession(GpuClimateSampler26.Session session) {
+        var previous = GPU_SESSION.get();
+        GPU_SESSION.set(session);
+        return () -> {
+            if (previous == null) GPU_SESSION.remove(); else GPU_SESSION.set(previous);
+        };
+    }
 
     /** Memoized possible-biome holders for the single-pass holder sampling path. */
     @Nullable
@@ -97,6 +118,9 @@ public final class LightweightSeedSampler implements SeedSearchService.BiomeSamp
         this.heightAccessor = heightAccessor;
         this.templateManager = templateManager;
         this.climateSampler = randomState.createClimateSampler(SamplerContext.builder().enableCaches().build());
+        this.biomeResolver = biomeSource.getClass() == MultiNoiseBiomeSource.class
+                ? biomeSource.createResolver(climateSampler)
+                : null;
     }
 
     @Override
@@ -106,7 +130,7 @@ public final class LightweightSeedSampler implements SeedSearchService.BiomeSamp
 
     @Override
     public Holder<Biome> biomeHolderAt(int x, int y, int z) {
-        return biomeSource.createResolver(climateSampler).getNoiseBiome(
+        return biomeResolver().getNoiseBiome(
                 QuartPos.fromBlock(x),
                 QuartPos.fromBlock(y),
                 QuartPos.fromBlock(z)
@@ -123,9 +147,83 @@ public final class LightweightSeedSampler implements SeedSearchService.BiomeSamp
         return possibleBiomesCache;
     }
 
+    /** The default CPU resolver consumes integer coordinates without materializing the viewport. */
+    @Override
+    public @Nullable Holder<Biome>[] biomeHoldersOnGrid(SeedSearchGrid points, BooleanSupplier cancelled) {
+        return null;
+    }
+
+    /** Batch only the exact vanilla source; wrappers retain their resolver. */
+    @Override
+    public @Nullable Holder<Biome>[] biomeHoldersAt(BlockPos[] points, BooleanSupplier cancelled) {
+        // Complete per-candidate measurements lost to the cached CPU resolver
+        // at every tested size (16/256/768/4096), even with a reused device.
+        // Do not build a graph/device or infer a win at an unmeasured size.
+        return null;
+    }
+
+    /** Explicit parity/benchmark seam; not selected by seed-search workers. */
+    @SuppressWarnings("unchecked")
+    @Nullable Holder<Biome>[] biomeHoldersAtUnselected(BlockPos[] points, BooleanSupplier cancelled) {
+        if (!GpuPolicy.enabled() || closed || cancelled.getAsBoolean() || Thread.currentThread().isInterrupted()
+                || points == null || points.length == 0 || biomeSource.getClass() != MultiNoiseBiomeSource.class
+                || chunkGenerator.getClass() != NoiseBasedChunkGenerator.class) return null;
+        final GpuClimateSampler26 sampler = gpuClimateSampler();
+        if (sampler == null) return null;
+        final Holder<Biome>[] results = new Holder[points.length];
+        final MultiNoiseBiomeSource source = (MultiNoiseBiomeSource) biomeSource;
+        for (int offset = 0; offset < points.length; offset += GpuClimateSampler26.MAX_POINTS) {
+            if (cancelled.getAsBoolean() || closed || !GpuPolicy.enabled() || Thread.currentThread().isInterrupted()) return null;
+            final int count = Math.min(points.length - offset, GpuClimateSampler26.MAX_POINTS);
+            final double[] packed = new double[count * 3];
+            int p = 0;
+            for (int i = 0; i < count; i++) {
+                var pos = points[offset + i];
+                if (pos == null) return null;
+                packed[p++] = QuartPos.toBlock(QuartPos.fromBlock(pos.getX()));
+                packed[p++] = QuartPos.toBlock(QuartPos.fromBlock(pos.getY()));
+                packed[p++] = QuartPos.toBlock(QuartPos.fromBlock(pos.getZ()));
+            }
+            final float[] climate = sampler.trySample(packed, count, cancelled);
+            if (climate == null) return null;
+            for (int i = 0; i < count; i++) {
+                if ((i & 63) == 0 && (cancelled.getAsBoolean() || closed || !GpuPolicy.enabled())) return null;
+                int c = i * GpuClimateSampler26.CHANNELS;
+                results[offset + i] = source.getNoiseBiome(Climate.target(climate[c], climate[c + 1],
+                        climate[c + 2], climate[c + 3], climate[c + 4], climate[c + 5]));
+            }
+        }
+        return cancelled.getAsBoolean() || closed || !GpuPolicy.enabled() ? null : results;
+    }
+
+    private synchronized @Nullable GpuClimateSampler26 gpuClimateSampler() {
+        return gpuClimateSampler(() -> {
+            final var router = ((NoiseBasedChunkGenerator) chunkGenerator).generatorSettings().value().noiseRouter();
+            var session = GPU_SESSION.get();
+            return session == null ? GpuClimateSampler26.tryCreate(randomState, router)
+                    : GpuClimateSampler26.tryCreate(session, randomState, router);
+        });
+    }
+
+    /** Preserve the creation outcome instead of inferring it from the current policy value. */
+    synchronized @Nullable GpuClimateSampler26 gpuClimateSampler(
+            java.util.function.Supplier<GpuClimateSampler26.Creation> factory) {
+        if (closed || !GpuPolicy.enabled()) return null;
+        if (!gpuClimateTried) {
+            final GpuClimateSampler26.Creation result = factory.get();
+            gpuClimate = result.sampler();
+            gpuClimateTried = result.attempted();
+        }
+        return gpuClimate;
+    }
+
+    private BiomeResolver biomeResolver() {
+        return biomeResolver != null ? biomeResolver : biomeSource.createResolver(climateSampler);
+    }
+
     @Override
     public boolean sampleContains(int x, int y, int z, Identifier targetBiome) {
-        var biomeHolder = biomeSource.createResolver(climateSampler).getNoiseBiome(
+        var biomeHolder = biomeResolver().getNoiseBiome(
                 QuartPos.fromBlock(x),
                 QuartPos.fromBlock(y),
                 QuartPos.fromBlock(z)
@@ -140,7 +238,7 @@ public final class LightweightSeedSampler implements SeedSearchService.BiomeSamp
         // One noise lookup per point for the whole group instead of one per
         // group member (the interface default calls sampleContains k times,
         // each triggering a full getNoiseBiome evaluation).
-        var biomeHolder = biomeSource.createResolver(climateSampler).getNoiseBiome(
+        var biomeHolder = biomeResolver().getNoiseBiome(
                 QuartPos.fromBlock(x),
                 QuartPos.fromBlock(y),
                 QuartPos.fromBlock(z)
@@ -155,7 +253,7 @@ public final class LightweightSeedSampler implements SeedSearchService.BiomeSamp
     public Identifier biomeAt(int x, int y, int z) {
         // Mirrors sampleContains() but returns the biome identifier instead of
         // comparing against a target; null when the key cannot be resolved.
-        return biomeSource.createResolver(climateSampler).getNoiseBiome(
+        return biomeResolver().getNoiseBiome(
                 QuartPos.fromBlock(x),
                 QuartPos.fromBlock(y),
                 QuartPos.fromBlock(z)
@@ -198,7 +296,7 @@ public final class LightweightSeedSampler implements SeedSearchService.BiomeSamp
             return null;
         }
 
-        return scanPlacements(byPlacement, seed, anchor, maxDistanceBlocks, cancelled,
+        return scanPlacementsWithState(byPlacement, seed, anchor, maxDistanceBlocks, cancelled, structureState(),
                 (holder, chunkPos) -> isValidAt(holder.value(), chunkPos));
     }
 
@@ -211,6 +309,29 @@ public final class LightweightSeedSampler implements SeedSearchService.BiomeSamp
     static <T> BlockPos scanPlacements(Map<RandomSpreadStructurePlacement, Set<T>> byPlacement,
                                       long seed, BlockPos anchor, int maxDistanceBlocks,
                                       BooleanSupplier cancelled, BiPredicate<T, ChunkPos> validAt) {
+        return scanPlacements(byPlacement, seed, anchor, maxDistanceBlocks, cancelled,
+                (placement, pos) -> true, validAt);
+    }
+
+    /** Production/headless seam: delegate placement, frequency and exclusion-zone
+     * decisions to vanilla with the candidate seed's real structure state. The
+     * traversal-only overload above intentionally has no worldgen-state policy. */
+    @Nullable
+    static <T> BlockPos scanPlacementsWithState(Map<RandomSpreadStructurePlacement, Set<T>> byPlacement,
+                                               long seed, BlockPos anchor, int maxDistanceBlocks,
+                                               BooleanSupplier cancelled, ChunkGeneratorStructureState state,
+                                               BiPredicate<T, ChunkPos> validAt) {
+        java.util.Objects.requireNonNull(state, "state");
+        return scanPlacements(byPlacement, seed, anchor, maxDistanceBlocks, cancelled,
+                (placement, pos) -> placement.isStructureChunk(state, pos.x(), pos.z()), validAt);
+    }
+
+    @Nullable
+    private static <T> BlockPos scanPlacements(Map<RandomSpreadStructurePlacement, Set<T>> byPlacement,
+                                              long seed, BlockPos anchor, int maxDistanceBlocks,
+                                              BooleanSupplier cancelled,
+                                              BiPredicate<RandomSpreadStructurePlacement, ChunkPos> allowedAt,
+                                              BiPredicate<T, ChunkPos> validAt) {
         checkCancelled(cancelled);
         int maxRings = 0;
         for (RandomSpreadStructurePlacement placement : byPlacement.keySet()) {
@@ -242,9 +363,19 @@ public final class LightweightSeedSampler implements SeedSearchService.BiomeSamp
                         BlockPos locatePos = placement.getLocatePos(chunkPos);
                         long dx = (long) locatePos.getX() - anchor.getX();
                         long dz = (long) locatePos.getZ() - anchor.getZ();
-                        if (dx * dx + dz * dz > maxDistanceSq) {
+                        if (Math.abs(dx) > maxDistanceBlocks || Math.abs(dz) > maxDistanceBlocks
+                                || dx * dx + dz * dz > maxDistanceSq) {
                             continue;
                         }
+                        // A potential grid chunk is not necessarily a placed
+                        // structure: vanilla additionally applies frequency and
+                        // inter-set exclusion zones before generation. Evaluate
+                        // the gate once per placement/candidate, never once per
+                        // holder and never by duplicating its random formula.
+                        checkCancelled(cancelled);
+                        final boolean allowed = allowedAt.test(placement, chunkPos);
+                        checkCancelled(cancelled);
+                        if (!allowed) continue;
                         for (T holder : entry.getValue()) {
                             checkCancelled(cancelled);
                             boolean valid = validAt.test(holder, chunkPos);
@@ -271,7 +402,14 @@ public final class LightweightSeedSampler implements SeedSearchService.BiomeSamp
 
     @Override
     public void close() {
-        // RandomState and structure state need no explicit cleanup.
+        final GpuClimateSampler26 sampler;
+        synchronized (this) {
+            if (closed) return;
+            closed = true;
+            sampler = gpuClimate;
+            gpuClimate = null;
+        }
+        if (sampler != null) sampler.close();
     }
 
     private boolean isValidAt(Structure structure, ChunkPos chunkPos) {

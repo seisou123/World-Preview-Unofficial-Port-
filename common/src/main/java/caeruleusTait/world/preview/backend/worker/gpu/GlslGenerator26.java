@@ -74,6 +74,94 @@ final class GlslGenerator26 {
         return generateRoots(roots, -1, false, true, true);
     }
 
+    /** Same arithmetic and root order as packed corners; only coordinate decoding differs. */
+    static Kernel generateCornerGrid(List<DensityGraph26.Node> roots, boolean lazy) {
+        return generateRoots(roots, -1, false, true, lazy, true);
+    }
+
+    /**
+     * Corner input: [levels, positions, columns, width, stride, minX, minZ, yStart,
+     * mode, rowMajor], followed by active original-column indices (mode 1), or
+     * sorted X then Z corner coordinates (mode 2). Mode 0 is a regular lattice.
+     * A position is always column * levels + level, including sparse grids.
+     */
+    private static void cornerGridCoordinates(StringBuilder s, boolean columnPass) {
+        s.append("  uint column = ").append(columnPass ? "i" : "i / uint(inBuf.pos[0])").append(";\n");
+        s.append("  int y = int(inBuf.pos[7])");
+        if (!columnPass) s.append(" + int(i % uint(inBuf.pos[0])) * 8");
+        s.append(";\n");
+        s.append("  int width = int(inBuf.pos[3]);\n");
+        s.append("  int mode = int(inBuf.pos[8]);\n");
+        s.append("  int x; int z;\n");
+        s.append("  if (mode == 2) {\n");
+        s.append("    x = int(inBuf.pos[10u + column % uint(width)]);\n");
+        s.append("    z = int(inBuf.pos[10u + uint(width) + column / uint(width)]);\n");
+        s.append("  } else {\n");
+        s.append("    uint original = mode == 1 ? uint(inBuf.pos[10u + column]) : column;\n");
+        s.append("    bool rowMajor = int(inBuf.pos[9]) != 0;\n");
+        s.append("    int cx = int(original / uint(width));\n");
+        s.append("    int cz = int(original % uint(width));\n");
+        s.append("    x = int(inBuf.pos[5]) + (rowMajor ? cz : cx) * int(inBuf.pos[4]);\n");
+        s.append("    z = int(inBuf.pos[6]) + (rowMajor ? cx : cz) * int(inBuf.pos[4]);\n");
+        s.append("  }\n");
+    }
+
+    /**
+     * Point-climate kernel. Binary32 arithmetic is rounded through binary64,
+     * with exception-domain points marked for a compiled CPU recheck. The
+     * normal binary32 quotient needs 53 >= 2*24+2 working bits: a quotient
+     * of two p-bit significands that is not a binary32 midpoint is separated
+     * from that midpoint by more than binary64 rounding error; an exact
+     * midpoint is representable in binary64. Underflow/overflow/nonfinite
+     * operands are not covered and are marked for CPU evaluation instead.
+     * No empirical quantization tolerance is used. Callers require shaderFloat64.
+     */
+    static Kernel generateMultiLazyExactUnbounded(List<DensityGraph26.Node> roots) {
+        Kernel kernel = generateRoots(roots, -1, false, false, true);
+        String source = kernel.glsl().replace(
+                "float fmul(float a, float b) { return float(double(a) * double(b)); }",
+                "bool climateUncertain = false;\n" + exactFloatHelpers());
+        source = source.replace(
+                "float fadd(float a, float b) { return float(double(a) + double(b)); }\n", "")
+                .replace("float fsub(float a, float b) { return float(double(a) - double(b)); }\n", "")
+                .replace("float fdiv(float a, float b) { return float(double(a) / double(b)); }\n", "");
+        source = source.replace("void main() {\n", "void main() {\n  climateUncertain = false;\n");
+        // Every channel is re-evaluated on the CPU if any arithmetic operation
+        // left the supported finite normal-or-zero domain. NaN is only a marker.
+        int end = source.lastIndexOf('}');
+        source = source.substring(0, end) + "  if (climateUncertain) outBuf.vals[i * "
+                + roots.size() + "u] = uintBitsToFloat(0x7fc00000u);\n" + source.substring(end);
+        return new Kernel(source, kernel.layerBytes(), kernel.layerCount(), kernel.nodeCount(), kernel.nodes());
+    }
+
+    /** Package-visible so the precision fixture tests the production helpers. */
+    static String exactFloatHelpers() {
+        return """
+                bool normalOrZero(float v) {
+                  uint magnitude = floatBitsToUint(v) & 0x7fffffffu;
+                  return magnitude == 0u || (magnitude >= 0x00800000u && magnitude < 0x7f800000u);
+                }
+                float checkedFloat(double v, float a, float b) {
+                  precise float r = float(v);
+                  if (!normalOrZero(a) || !normalOrZero(b) || !normalOrZero(r)
+                      || (v != 0.0LF && abs(v) < 1.1754943508222875e-38LF)) climateUncertain = true;
+                  return r;
+                }
+                precise float fmul(float a, float b) {
+                  precise double r = double(a) * double(b); return checkedFloat(r, a, b);
+                }
+                precise float fadd(float a, float b) {
+                  precise double r = double(a) + double(b); return checkedFloat(r, a, b);
+                }
+                precise float fsub(float a, float b) {
+                  precise double r = double(a) - double(b); return checkedFloat(r, a, b);
+                }
+                precise float fdiv(float a, float b) {
+                  precise double r = double(a) / double(b); return checkedFloat(r, a, b);
+                }
+                """;
+    }
+
     /** Conservative, bit-preserving invariance on the aligned corner lattice. */
     static Set<DensityGraph26.Node> yInvariantNodes(List<DensityGraph26.Node> order) {
         Set<DensityGraph26.Node> invariant = Collections.newSetFromMap(new IdentityHashMap<>());
@@ -85,6 +173,7 @@ final class GlslGenerator26 {
                 case NOISE -> node.noise instanceof NoiseStack && node.d1 == 0.0
                         && Double.isFinite(node.d0) && children;
                 case SHIFT, BLENDED_NOISE, INTERPOLATED -> false;
+                case SLICE -> node.i0 == 1 || children;
                 default -> children;
             };
             if (independent) invariant.add(node);
@@ -95,6 +184,17 @@ final class GlslGenerator26 {
     /** Column metadata precedes packed positions: levels, positions, columns. */
     static ColumnKernel generateColumnCached(List<DensityGraph26.Node> roots,
                                               Set<DensityGraph26.Node> invariant) {
+        return generateColumnCached(roots, invariant, false);
+    }
+
+    static ColumnKernel generateColumnCachedGrid(List<DensityGraph26.Node> roots,
+                                                  Set<DensityGraph26.Node> invariant) {
+        return generateColumnCached(roots, invariant, true);
+    }
+
+    private static ColumnKernel generateColumnCached(List<DensityGraph26.Node> roots,
+                                                      Set<DensityGraph26.Node> invariant,
+                                                      boolean gridCoordinates) {
         Kernel reference = generateMultiLazyUnbounded(roots);
         List<DensityGraph26.Node> order = reference.nodes();
         Map<DensityGraph26.Node, Integer> ids = new IdentityHashMap<>();
@@ -130,13 +230,19 @@ final class GlslGenerator26 {
         StringBuilder columns = new StringBuilder(65_536);
         header(columns, true);
         splineFunctions(columns, order, ids);
+        sliceFunctions(columns, order, ids, ranges);
         columns.append("void main() {\n");
         columns.append("  uint i = gl_GlobalInvocationID.x;\n");
         columns.append("  if (i >= uint(inBuf.pos[2])) return;\n");
-        columns.append("  uint p = 3u + i * uint(inBuf.pos[0]) * 3u;\n");
-        columns.append("  int x = int(inBuf.pos[p]);\n");
-        columns.append("  int y = int(inBuf.pos[p + 1u]);\n");
-        columns.append("  int z = int(inBuf.pos[p + 2u]);\n");
+        if (gridCoordinates) {
+            cornerGridCoordinates(columns, true);
+        } else {
+            columns.append("  uint p = 3u + i * uint(inBuf.pos[0]) * 3u;\n");
+            columns.append("  int x = int(inBuf.pos[p]);\n");
+            columns.append("  int y = int(inBuf.pos[p + 1u]);\n");
+            columns.append("  int z = int(inBuf.pos[p + 2u]);\n");
+        }
+
         new LazyEmitter(columns, order, ids, ranges, cached).emit();
         columns.append("  uint base = uint(inBuf.pos[1]) * ").append(roots.size())
                 .append("u + i * ").append(cached.size()).append("u;\n");
@@ -149,13 +255,19 @@ final class GlslGenerator26 {
         StringBuilder corners = new StringBuilder(65_536);
         header(corners, true);
         splineFunctions(corners, order, ids);
+        sliceFunctions(corners, order, ids, ranges);
         corners.append("void main() {\n");
         corners.append("  uint i = gl_GlobalInvocationID.x;\n");
         corners.append("  if (i >= uint(inBuf.pos[1])) return;\n");
-        corners.append("  uint p = 3u + i * 3u;\n");
-        corners.append("  int x = int(inBuf.pos[p]);\n");
-        corners.append("  int y = int(inBuf.pos[p + 1u]);\n");
-        corners.append("  int z = int(inBuf.pos[p + 2u]);\n");
+        if (gridCoordinates) {
+            cornerGridCoordinates(corners, false);
+        } else {
+            corners.append("  uint p = 3u + i * 3u;\n");
+            corners.append("  int x = int(inBuf.pos[p]);\n");
+            corners.append("  int y = int(inBuf.pos[p + 1u]);\n");
+            corners.append("  int z = int(inBuf.pos[p + 2u]);\n");
+        }
+
         corners.append("  uint cacheBase = uint(inBuf.pos[1]) * ").append(roots.size())
                 .append("u + (i / uint(inBuf.pos[0])) * ").append(cached.size()).append("u;\n");
         Map<DensityGraph26.Node, String> external = new IdentityHashMap<>();
@@ -237,6 +349,7 @@ final class GlslGenerator26 {
         StringBuilder s = new StringBuilder(65_536);
         header(s, true, true);
         splineFunctions(s, order, ids);
+        sliceFunctions(s, order, ids, ranges);
         s.append("struct Corners {\n");
         for (int r = 0; r < roots.size(); r++) {
             s.append("  float v").append(r).append(";\n");
@@ -609,6 +722,11 @@ final class GlslGenerator26 {
 
     private static Kernel generateRoots(List<DensityGraph26.Node> roots, int invocationCount,
                                         boolean trace, boolean fastFloat, boolean lazy) {
+        return generateRoots(roots, invocationCount, trace, fastFloat, lazy, false);
+    }
+
+    private static Kernel generateRoots(List<DensityGraph26.Node> roots, int invocationCount,
+                                        boolean trace, boolean fastFloat, boolean lazy, boolean gridCoordinates) {
         List<DensityGraph26.Node> order = new ArrayList<>();
         Map<DensityGraph26.Node, Integer> ids = new IdentityHashMap<>();
         for (DensityGraph26.Node root : roots) {
@@ -633,16 +751,23 @@ final class GlslGenerator26 {
         StringBuilder s = new StringBuilder(65_536);
         header(s, fastFloat);
         splineFunctions(s, order, ids);
+        sliceFunctions(s, order, ids, ranges);
         s.append("void main() {\n");
         s.append("  uint i = gl_GlobalInvocationID.x;\n");
-        if (invocationCount > 0) {
-            s.append("  if (i >= ").append(invocationCount).append("u) return;\n");
+        if (gridCoordinates) {
+            s.append("  if (i >= uint(inBuf.pos[1])) return;\n");
+            cornerGridCoordinates(s, false);
         } else {
-            s.append("  if (i * 3u + 2u >= uint(inBuf.pos.length())) return;\n");
+            if (invocationCount > 0) {
+                s.append("  if (i >= ").append(invocationCount).append("u) return;\n");
+            } else {
+                s.append("  if (i * 3u + 2u >= uint(inBuf.pos.length())) return;\n");
+            }
+            s.append("  int x = int(inBuf.pos[i * 3u]);\n");
+            s.append("  int y = int(inBuf.pos[i * 3u + 1u]);\n");
+            s.append("  int z = int(inBuf.pos[i * 3u + 2u]);\n");
         }
-        s.append("  int x = int(inBuf.pos[i * 3u]);\n");
-        s.append("  int y = int(inBuf.pos[i * 3u + 1u]);\n");
-        s.append("  int z = int(inBuf.pos[i * 3u + 2u]);\n");
+
         if (lazy) {
             new LazyEmitter(s, order, ids, ranges, roots).emit();
         } else {
@@ -693,6 +818,7 @@ final class GlslGenerator26 {
         StringBuilder s = new StringBuilder(65_536);
         header(s, true);
         splineFunctions(s, order, ids);
+        sliceFunctions(s, order, ids, ranges);
         s.append("bool surfaceUncertain;\n");
         Map<DensityGraph26.Node, String> external = new IdentityHashMap<>();
         for (DensityGraph26.Node node : order) {
@@ -785,6 +911,9 @@ final class GlslGenerator26 {
                 Scope scope = placement.get(node);
                 if (scope == null || external.containsKey(node)) continue;
                 switch (node.kind) {
+                    // Slice dependencies execute in a different coordinate
+                    // scope inside sliceFunctions, not again at the outer point.
+                    case SLICE -> { }
                     case RANGE_CHOICE, LERP, INTERVAL_SELECT -> {
                         demand(node.in.get(0), scope);
                         List<Scope> branches = new ArrayList<>();
@@ -1095,7 +1224,8 @@ final class GlslGenerator26 {
     }
 
     private static byte[] layerBytes(List<LayerData> layers) {
-        ByteBuffer buffer = ByteBuffer.allocate(layers.size() * LAYER_BYTES)
+        // Even a noise-free graph has a storage descriptor in the shader header.
+        ByteBuffer buffer = ByteBuffer.allocate(Math.max(1, layers.size()) * LAYER_BYTES)
                 .order(ByteOrder.LITTLE_ENDIAN);
         for (LayerData layer : layers) {
             buffer.putDouble(layer.ox());
@@ -1293,6 +1423,42 @@ final class GlslGenerator26 {
         s.append("float linearExtend(float splineInput, float location, float value, float derivative) {\n");
         s.append("  return derivative == 0.0 ? value : fadd(value, fmul(derivative, fsub(splineInput, location)));\n");
         s.append("}\n");
+    }
+
+    private static void sliceFunctions(StringBuilder s, List<DensityGraph26.Node> order,
+                                        Map<DensityGraph26.Node, Integer> ids,
+                                        Map<Noise, int[]> ranges) {
+        for (DensityGraph26.Node slice : order) {
+            if (slice.kind != DensityGraph26.Kind.SLICE) continue;
+            s.append("float slice").append(ids.get(slice)).append("(int x, int y, int z);\n");
+        }
+        for (DensityGraph26.Node slice : order) {
+            if (slice.kind != DensityGraph26.Kind.SLICE) continue;
+            s.append("float slice").append(ids.get(slice)).append("(int x, int y, int z) {\n  ")
+                    .append(switch (slice.i0) { case 0 -> "x"; case 1 -> "y"; default -> "z"; })
+                    .append(" = ").append(slice.i1).append(";\n");
+            List<DensityGraph26.Node> subtree = new ArrayList<>();
+            collectSliceInput(slice.in.get(0), subtree, Collections.newSetFromMap(new IdentityHashMap<>()));
+            // Reuse exactly the ordinary node expressions; nested slices call
+            // helpers with local coordinates, so shared DAG nodes cannot leak
+            // values from outside this coordinate scope.
+            new LazyEmitter(s, order, ids, ranges, List.of(slice.in.get(0))).emit();
+            s.append("  return n").append(ids.get(slice.in.get(0))).append(";\n}\n");
+        }
+    }
+
+    private static void collectSliceInput(DensityGraph26.Node node, List<DensityGraph26.Node> order,
+                                          Set<DensityGraph26.Node> seen) {
+        if (!seen.add(node)) return;
+        if (node.kind != DensityGraph26.Kind.SLICE) {
+            for (DensityGraph26.Node child : LazyEmitter.dependencies(node)) collectSliceInput(child, order, seen);
+        }
+        if (node.kind == DensityGraph26.Kind.INTERPOLATED
+                || node.kind == DensityGraph26.Kind.BLENDED_NOISE
+                || node.kind == DensityGraph26.Kind.FIND_TOP_SURFACE) {
+            throw new UnsupportedOperationException("unsupported slice input " + node.kind);
+        }
+        order.add(node);
     }
 
     private static void splineFunctions(StringBuilder s, List<DensityGraph26.Node> order,
@@ -1557,6 +1723,8 @@ final class GlslGenerator26 {
                     s.append("  ").append(out).append(" = ").append(call).append(";\n");
                 }
             }
+            case SLICE -> s.append("  ").append(out).append(" = slice").append(id)
+                    .append("(x, y, z);\n");
             case NOISE -> {
                 int[] range = ranges.get(node.noise);
                 if (!node.shifted && !node.pointSampling) {

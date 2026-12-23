@@ -35,6 +35,11 @@ public class PreviewSectionStructure extends PreviewSection {
         structures = List.copyOf(next);
     }
 
+    /** Installs the decoded list on a new, unpublished section; live writes still use addStructure. */
+    final void installRestoredStructures(List<PreviewStruct> restored) {
+        structures = List.copyOf(restored);
+    }
+
     @Override
     public short get(int x, int z) {
         throw new NotImplementedException();

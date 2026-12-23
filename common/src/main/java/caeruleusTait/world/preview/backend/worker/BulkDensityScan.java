@@ -23,11 +23,12 @@ import java.util.function.BooleanSupplier;
  * <p>The scan evaluates Y in slabs from the top down, so lower slabs are
  * skipped once every column has found its surface. It assumes the empty
  * aquifer configuration ({@code density > 0} == solid), which is what the fast
- * height path uses.</p>
+ * height path uses. The default path retains a 32-block slab; larger slabs
+ * are available only through the explicit measurement overload.</p>
  */
 public final class BulkDensityScan {
 
-    /** Y blocks per volume; bounds buffer memory and allows early stop. */
+    /** Default Y blocks per volume; bounds buffer memory and allows early stop. */
     private static final int SLAB_HEIGHT = 32;
 
     private BulkDensityScan() {
@@ -46,7 +47,7 @@ public final class BulkDensityScan {
                                         int ptsPerAxis, int stride,
                                         int minBlockY, int maxBlockY) {
         return topSolidHeights(density, minBlockX, minBlockZ, ptsPerAxis, stride,
-                minBlockY, maxBlockY, SLAB_HEIGHT, () -> false);
+                minBlockY, maxBlockY, () -> false, SLAB_HEIGHT);
     }
 
     public static int[] topSolidHeights(DensitySampler.Bound density,
@@ -55,21 +56,21 @@ public final class BulkDensityScan {
                                         int minBlockY, int maxBlockY,
                                         BooleanSupplier isCanceled) {
         return topSolidHeights(density, minBlockX, minBlockZ, ptsPerAxis, stride,
-                minBlockY, maxBlockY, SLAB_HEIGHT, isCanceled);
+                minBlockY, maxBlockY, isCanceled, SLAB_HEIGHT);
     }
 
     static int[] topSolidHeights(DensitySampler.Bound density,
                                  int minBlockX, int minBlockZ,
                                  int ptsPerAxis, int stride, int minBlockY, int maxBlockY, int slabHeight) {
         return topSolidHeights(density, minBlockX, minBlockZ, ptsPerAxis, stride,
-                minBlockY, maxBlockY, slabHeight, () -> false);
+                minBlockY, maxBlockY, () -> false, slabHeight);
     }
 
     private static int[] topSolidHeights(DensitySampler.Bound density,
                                          int minBlockX, int minBlockZ,
                                          int ptsPerAxis, int stride,
-                                         int minBlockY, int maxBlockY, int slabHeight,
-                                         BooleanSupplier isCanceled) {
+                                         int minBlockY, int maxBlockY,
+                                         BooleanSupplier isCanceled, int slabHeight) {
         final int[] heights = new int[ptsPerAxis * ptsPerAxis];
         Arrays.fill(heights, Integer.MIN_VALUE);
         final boolean[] done = new boolean[heights.length];

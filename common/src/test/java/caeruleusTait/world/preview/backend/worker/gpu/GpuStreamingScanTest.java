@@ -290,9 +290,9 @@ class GpuStreamingScanTest {
         final var interpolations = GpuHeightScan26.outermostInterpolations(graph);
         for (int i = 0; i < interpolations.size(); i++) interpolations.get(i).gpuRootIndex = i;
         final var fillers = interpolations.stream().map(n -> n.in.get(0)).toList();
-        final var kernel = GlslGenerator26.generateMultiLazyUnbounded(fillers);
+        final var kernel = GlslGenerator26.generateCornerGrid(fillers, true);
         final var upper = GlslGenerator26.generateUpperScan(interpolations, graph.root());
-        final var columns = GlslGenerator26.generateColumnCached(
+        final var columns = GlslGenerator26.generateColumnCachedGrid(
                 fillers, GlslGenerator26.yInvariantNodes(kernel.nodes()));
         final var invalid = new GlslGenerator26.Kernel(
                 "#version 450\n#error streaming scan test failure\nvoid main() {}\n",

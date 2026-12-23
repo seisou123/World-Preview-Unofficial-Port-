@@ -64,10 +64,10 @@ public class WorkBatch {
         this.workUnits = workUnits;
         this.completedSynchro = completedSynchro;
         this.previewData = previewData;
-        this.taskGroup = new TaskGroup();
-        for (WorkUnit unit : workUnits) {
-            taskGroup.add(unit);
-        }
+        // TaskGroup uses a copy-on-write list. Register the initial membership
+        // in one copy, retaining the old constructor's rejection of null units.
+        for (WorkUnit unit : workUnits) java.util.Objects.requireNonNull(unit, "task");
+        this.taskGroup = new TaskGroup().addAll(workUnits);
     }
 
     public boolean isCanceled() {
@@ -104,8 +104,15 @@ public class WorkBatch {
         return tierSupplier != null && tierSupplier.getAsLong() != tierAtQueue;
     }
 
+    private BatchClimate openClimate() {
+        if (isCanceled() || workUnits.isEmpty()) return null;
+        final WorkUnit first = workUnits.getFirst();
+        return first.sampleUtils != null && (first instanceof LayerChunkWorkUnit || first instanceof FullChunkWorkUnit)
+                ? first.sampleUtils.openBatchClimate() : null;
+    }
+
     public void process() {
-        try {
+        try (BatchClimate ignored = openClimate()) {
             if (isCanceled()) {
                 return;
             }
@@ -125,8 +132,8 @@ public class WorkBatch {
             // added to doneUnits, so it keeps no completion bit and is
             // re-sampled by a later pass; the finally block still marks the
             // batch finished, so this cannot become an unbounded retry.
-            List<WorkResult> res = new ArrayList<>();
-            List<WorkUnit> doneUnits = new ArrayList<>();
+            List<WorkResult> res = new ArrayList<>(workUnits.size());
+            List<WorkUnit> doneUnits = new ArrayList<>(workUnits.size());
             int failures = 0;
             for (WorkUnit unit : workUnits) {
                 if (isCanceled()) {

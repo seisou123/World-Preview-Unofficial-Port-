@@ -43,17 +43,12 @@ class BulkDensityScanTest {
 
     @BeforeAll
     static void bootstrap() {
-        try {
-            SharedConstants.tryDetectVersion();
-            Bootstrap.bootStrap();
-            lookup = VanillaRegistries.createWorldLookup();
-            overworld = lookup.lookupOrThrow(Registries.NOISE_SETTINGS)
-                    .getOrThrow(NoiseGeneratorSettings.OVERWORLD)
-                    .value();
-        } catch (Throwable t) {
-            org.junit.jupiter.api.Assumptions.abort(
-                    "Worldgen bootstrap unavailable in this headless test env: " + t);
-        }
+        SharedConstants.tryDetectVersion();
+        Bootstrap.bootStrap();
+        lookup = VanillaRegistries.createWorldLookup();
+        overworld = lookup.lookupOrThrow(Registries.NOISE_SETTINGS)
+                .getOrThrow(NoiseGeneratorSettings.OVERWORLD)
+                .value();
     }
 
     @Test
@@ -125,6 +120,82 @@ class BulkDensityScanTest {
         assertTrue(Arrays.equals(reference, bulk), "bulk and per-block heights must agree");
         System.out.printf("BULK timing: per-block %.3f ms, bulk %.3f ms (%d columns)%n",
                 (blockEnd - blockStart) / 1e6, (bulkEnd - bulkStart) / 1e6, reference.length);
+    }
+
+    @Test
+    void productionSlabSelectionMatchesPerBlockAcrossAlignedAndPartialRanges() {
+        final RandomState randomState = RandomState.create(
+                lookup.lookupOrThrow(Registries.NOISE), SEED, overworld);
+        final DensitySamplerSet samplers = randomState.samplersWithContext(
+                SamplerContext.builder().enableCaches().build());
+        final DensitySampler.Bound density =
+                samplers.get(overworld.noiseRouter().finalDensity());
+        final int[][] ranges = {{-64, 319}, {-61, 251}, {-64, 127}};
+        final int[][] origins = {{0, 0}, {-32, 16}};
+
+        for (int[] range : ranges) {
+            for (int[] origin : origins) {
+                final int[] expected = blockHeights(density, origin[0], origin[1],
+                        16, 4, range[0], range[1]);
+                final int[] actual = BulkDensityScan.topSolidHeights(density,
+                        origin[0], origin[1], 16, 4, range[0], range[1]);
+                assertTrue(Arrays.equals(expected, actual),
+                        "default slab selection must match per-block range "
+                                + Arrays.toString(range) + " at " + Arrays.toString(origin));
+            }
+        }
+    }
+
+    @Test
+    void benchmarkProductionSizedAlignedSlabs() {
+        org.junit.jupiter.api.Assumptions.assumeTrue(Boolean.getBoolean("worldpreview.bulkScanBench"),
+                "set -Dworldpreview.bulkScanBench=true to run the production-sized slab benchmark");
+        final int minY = overworld.noiseSettings().minY();
+        final int maxY = minY + overworld.noiseSettings().height() - 1;
+        final RandomState randomState = RandomState.create(
+                lookup.lookupOrThrow(Registries.NOISE), SEED, overworld);
+        final DensitySamplerSet samplers = randomState.samplersWithContext(
+                SamplerContext.builder().enableCaches().build());
+        final DensitySampler.Bound density =
+                samplers.get(overworld.noiseRouter().finalDensity());
+        final int pts = 64;
+        final int stride = 4;
+        final int[] expected = blockHeights(density, 0, 0, pts, stride, minY, maxY);
+        final int[] slabHeights = {32, 64, 128};
+        final java.util.Map<Integer, java.util.List<Double>> samples = new java.util.LinkedHashMap<>();
+        for (int slabHeight : slabHeights) {
+            samples.put(slabHeight, new java.util.ArrayList<>());
+        }
+
+        final int warmups = 5;
+        final int repeats = Math.max(15, Integer.getInteger("worldpreview.bulkScanBenchRepeats", 20));
+        for (int round = 0; round < warmups + repeats; round++) {
+            final int[] order = (round & 1) == 0
+                    ? new int[]{32, 64, 128}
+                    : new int[]{128, 64, 32};
+            for (int slabHeight : order) {
+                final long start = System.nanoTime();
+                final int[] result = BulkDensityScan.topSolidHeights(
+                        density, 0, 0, pts, stride, minY, maxY, slabHeight);
+                final long elapsed = System.nanoTime() - start;
+                assertTrue(Arrays.equals(expected, result),
+                        "slab height " + slabHeight + " must match the per-block oracle");
+                if (round >= warmups) {
+                    samples.get(slabHeight).add(elapsed / 1_000_000.0);
+                }
+            }
+        }
+
+        for (int slabHeight : slabHeights) {
+            final java.util.List<Double> values = samples.get(slabHeight);
+            final java.util.List<Double> sorted = new java.util.ArrayList<>(values);
+            sorted.sort(Double::compareTo);
+            final double median = sorted.get(sorted.size() / 2);
+            System.out.printf("BULK-SLAB-BENCH seed=%d pts=%d stride=%d minY=%d maxY=%d slab=%d"
+                            + " repeats=%d medianMs=%.3f minMs=%.3f maxMs=%.3f%n",
+                    SEED, pts, stride, minY, maxY, slabHeight, sorted.size(), median,
+                    sorted.get(0), sorted.get(sorted.size() - 1));
+        }
     }
 
     @Test

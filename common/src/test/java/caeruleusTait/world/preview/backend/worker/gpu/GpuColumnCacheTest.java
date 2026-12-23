@@ -213,9 +213,9 @@ class GpuColumnCacheTest {
         final var interpolations = GpuHeightScan26.outermostInterpolations(graph);
         for (int i = 0; i < interpolations.size(); i++) interpolations.get(i).gpuRootIndex = i;
         final var roots = interpolations.stream().map(n -> n.in.get(0)).toList();
-        final var kernel = GlslGenerator26.generateMultiLazyUnbounded(roots);
+        final var kernel = GlslGenerator26.generateCornerGrid(roots, true);
         final var upper = GlslGenerator26.generateUpperScan(interpolations, graph.root());
-        final var validCache = GlslGenerator26.generateColumnCached(
+        final var validCache = GlslGenerator26.generateColumnCachedGrid(
                 roots, GlslGenerator26.yInvariantNodes(kernel.nodes()));
         assertNotNull(validCache);
         final var invalid = new GlslGenerator26.ColumnKernel(

@@ -7,7 +7,6 @@ import org.jetbrains.annotations.NotNull;
 
 import java.util.Arrays;
 
-import static caeruleusTait.world.preview.backend.storage.PreviewStorage.FLAG_HEIGHT;
 import static caeruleusTait.world.preview.backend.storage.PreviewStorage.FLAG_STRUCT_START;
 
 public class PreviewBlock {
@@ -17,17 +16,36 @@ public class PreviewBlock {
     public static final int PREVIEW_BLOCK_MASK = 0b11111;
 
     private final long flags;
+    private final StagedSections stagedSections;
+    private final Layout layout;
     private final PreviewSection[] sections = new PreviewSection[PREVIEW_BLOCK_SIZE * PREVIEW_BLOCK_SIZE];
 
+    record Layout(int stride, boolean compressed) {
+        static Layout current() {
+            var preview = WorldPreview.get();
+            return preview == null || preview.renderSettings() == null || preview.cfg() == null
+                    ? new Layout(1, false)
+                    : new Layout(preview.renderSettings().quartStride(), preview.cfg().enableCompression);
+        }
+    }
+
     public PreviewBlock(long flags) {
+        this(flags, null, Layout.current());
+    }
+
+    PreviewBlock(long flags, StagedSections stagedSections, Layout layout) {
         this.flags = flags;
+        this.stagedSections = stagedSections;
+        this.layout = layout;
     }
 
     public synchronized @NotNull PreviewSection get(int quartX, int quartZ) {
         final int idx = (((quartX >> PreviewSection.SHIFT) & PREVIEW_BLOCK_MASK) * PREVIEW_BLOCK_SIZE) + ((quartZ >> PreviewSection.SHIFT) & PREVIEW_BLOCK_MASK);
         PreviewSection section = sections[idx];
         if (section == null) {
-            section = sections[idx] = sectionFactory(quartX, quartZ);
+            section = sectionFactory(quartX, quartZ);
+            if (stagedSections != null) section.attachStagedSections(stagedSections);
+            sections[idx] = section;
         }
         return section;
     }
@@ -36,21 +54,8 @@ public class PreviewBlock {
         if (flags == FLAG_STRUCT_START) {
             return new PreviewSectionStructure(quartX, quartZ);
         }
-        // Resolve rendering-derived section resolution from the global mod
-        // instance. In headless environments (unit tests, tools) there is no
-        // mod instance; fall back to full resolution and no compression so the
-        // storage stays usable without a Fabric runtime.
-        final WorldPreview preview = WorldPreview.get();
-        final int quartStride;
-        final boolean compression;
-        if (preview != null && preview.renderSettings() != null && preview.cfg() != null) {
-            quartStride = preview.renderSettings().quartStride();
-            compression = preview.cfg().enableCompression;
-        } else {
-            quartStride = 1;
-            compression = false;
-        }
-        if (compression) {
+        final int quartStride = layout.stride();
+        if (layout.compressed()) {
             return switch (quartStride) {
                 case 1 -> new PreviewSectionCompressed.Full(quartX, quartZ);
                 case 2 -> new PreviewSectionCompressed.Half(quartX, quartZ);
@@ -114,8 +119,9 @@ public class PreviewBlock {
     /**
      * Reads sections for the safe binary disk cache.
      */
-    static PreviewBlock readBinary(java.io.DataInputStream in, long flags) throws java.io.IOException {
-        final PreviewBlock block = new PreviewBlock(flags);
+    static PreviewBlock readBinary(java.io.DataInputStream in, long flags, StagedSections stagedSections,
+                                   Layout layout, boolean checkLayout) throws java.io.IOException {
+        final PreviewBlock block = new PreviewBlock(flags, stagedSections, layout);
         final int count = in.readInt();
         if (count < 0 || count > PREVIEW_BLOCK_SIZE * PREVIEW_BLOCK_SIZE) {
             throw new java.io.IOException("Invalid section count in PreviewBlock: " + count);
@@ -125,7 +131,13 @@ public class PreviewBlock {
             if (idx < 0 || idx >= block.sections.length) {
                 throw new java.io.IOException("Invalid section index in PreviewBlock: " + idx);
             }
-            block.sections[idx] = PreviewSection.readBinary(in);
+            final PreviewSection section = PreviewSection.readBinary(in);
+            if (checkLayout && !(section instanceof PreviewSectionStructure)
+                    && section.size() != PreviewSection.SIZE / layout.stride()) {
+                throw new java.io.IOException("Preview cache section does not match the expected sampling stride");
+            }
+            section.attachStagedSections(stagedSections);
+            block.sections[idx] = section;
         }
         return block;
     }

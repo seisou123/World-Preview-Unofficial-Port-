@@ -29,6 +29,7 @@ import net.minecraft.world.level.levelgen.densityfunction.op.FindTopSurfaceFunct
 import net.minecraft.world.level.levelgen.densityfunction.op.IntervalSelectFunction;
 import net.minecraft.world.level.levelgen.densityfunction.op.LerpFunction;
 import net.minecraft.world.level.levelgen.densityfunction.op.RangeChoiceFunction;
+import net.minecraft.world.level.levelgen.densityfunction.op.SliceFunction;
 import net.minecraft.world.level.levelgen.densityfunction.op.SplineFunction;
 import net.minecraft.world.level.levelgen.densityfunction.op.UnaryFunction;
 import net.minecraft.world.level.levelgen.synth.BlendedNoise;
@@ -67,7 +68,7 @@ public final class DensityGraph26 {
         IDENTITY,
         ADD, SUB, MUL, DIV, MIN, MAX,
         ABS, SQUARE, CUBE, HALF_NEGATIVE, QUARTER_NEGATIVE, SQUEEZE,
-        CLAMP, RANGE_CHOICE, LERP, INTERVAL_SELECT, SPLINE,
+        CLAMP, RANGE_CHOICE, LERP, INTERVAL_SELECT, SPLINE, SLICE,
         NOISE, SHIFT, SHIFT_A, SHIFT_B, GRADIENT, BLENDED_NOISE,
         INTERPOLATED, FIND_TOP_SURFACE
     }
@@ -268,6 +269,15 @@ public final class DensityGraph26 {
             } else if (function instanceof SplineFunction spline) {
                 node.kind = Kind.SPLINE;
                 node.spline = buildSpline(spline.spline());
+            } else if (function instanceof SliceFunction slice) {
+                node.kind = Kind.SLICE;
+                node.i0 = switch (slice.axis()) {
+                    case X -> 0;
+                    case Y -> 1;
+                    case Z -> 2;
+                };
+                node.i1 = slice.coordinate();
+                node.in.add(build(slice.input()));
             } else if (function instanceof NoiseFunction noiseFunction) {
                 node.kind = Kind.NOISE;
                 node.noise = resolveNoise(noiseFunction.noise());
@@ -460,6 +470,9 @@ public final class DensityGraph26 {
             }
             case SPLINE:
                 return evalSpline(node.spline, x, y, z);
+            case SLICE:
+                return evalNode(node.in.get(0), node.i0 == 0 ? node.i1 : x,
+                        node.i0 == 1 ? node.i1 : y, node.i0 == 2 ? node.i1 : z);
             case NOISE:
                 return evalNoise(node, x, y, z);
             case SHIFT:

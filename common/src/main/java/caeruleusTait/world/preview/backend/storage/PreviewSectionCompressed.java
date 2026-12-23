@@ -288,7 +288,17 @@ public abstract class PreviewSectionCompressed extends PreviewSection {
             if (s.data[0] == biome) {
                 // Nothing to do
             } else if (s.data[0] == Short.MIN_VALUE) {
-                s.data[0] = biome;
+                if (biome != Short.MIN_VALUE) {
+                    // The initial scalar sentinel represents every cell as unsampled.
+                    // Preserve it in reserved slot 0, then update only this cell.
+                    CompactState expanded = new CompactState(
+                            new short[]{Short.MIN_VALUE, biome, Short.MIN_VALUE, Short.MIN_VALUE},
+                            new short[(size * size) >> 3]
+                    );
+                    short mapIdx = cacheMapIdx(expanded, biome);
+                    internalSetData(expanded, x, z, mapIdx);
+                    this.state = expanded;
+                }
             } else {
                 // new value --> expand to first level compression
                 // Slot 0 is the reserved sentinel; the previous uniform value keeps

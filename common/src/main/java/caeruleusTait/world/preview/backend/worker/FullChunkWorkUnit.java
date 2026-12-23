@@ -5,6 +5,11 @@ package caeruleusTait.world.preview.backend.worker;
 import caeruleusTait.world.preview.backend.WorkManager;
 import caeruleusTait.world.preview.backend.color.PreviewData;
 import caeruleusTait.world.preview.backend.sampler.ChunkSampler;
+import caeruleusTait.world.preview.backend.sampler.FullQuartSampler;
+import caeruleusTait.world.preview.backend.sampler.QuarterQuartSampler;
+import caeruleusTait.world.preview.backend.sampler.RefineFullSampler;
+import caeruleusTait.world.preview.backend.sampler.RefineQuarterSampler;
+import caeruleusTait.world.preview.backend.sampler.SingleQuartSampler;
 import caeruleusTait.world.preview.backend.storage.PreviewStorage;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.QuartPos;
@@ -31,15 +36,61 @@ public class FullChunkWorkUnit extends WorkUnit {
 
     @Override
     protected List<WorkResult> doWork() {
-        if (sampleUtils.hasRawNoiseInfo()) {
-            return doRawNoiseWork();
-        } else {
-            return doNormalWork();
+        // Only an already-open compatible biome batch can prepare a table.
+        // Keep both consumers (and their Y/X/Z biome lookup/cancellation order)
+        // unchanged; this scope merely supplies precomputed scalar floats.
+        try (var column = BatchClimate.openColumn(sampleUtils, sampler, chunkPos,
+                yMin, yMax, yStride, this::isCanceled)) {
+            if (sampleUtils.hasRawNoiseInfo()) {
+                return doRawNoiseWork();
+            } else {
+                return doNormalWork();
+            }
         }
     }
 
+    private record ClimateBatch(List<List<BlockPos>> levels, SampleUtils.BiomeResult[] results) {}
+
+    private ClimateBatch sampleClimateBatch() {
+        // Only fixed-count built-in samplers can be admitted before allocating
+        // all layers. Unknown samplers retain the original scalar path rather
+        // than guessing their point count from stride or collecting to find out.
+        int perLayer = pointsPerLayer(sampler);
+        long layers = yStride > 0 && yMax >= yMin ? ((long) yMax - yMin) / yStride + 1 : 0;
+        long count = layers * perLayer;
+        if (perLayer < 0 || count < SampleUtils.MIN_CLIMATE_BATCH_POINTS
+                || count > caeruleusTait.world.preview.backend.worker.gpu.GpuClimateSampler26.MAX_POINTS
+                || !caeruleusTait.world.preview.backend.worker.gpu.GpuPolicy.enabled()) return null;
+        // The cached CPU path wins for a normal 48/49-layer column. Decide before
+        // collecting all layers or initializing a Vulkan climate kernel. Other
+        // graphs and larger columns retain the existing dispatch policy.
+        if (count <= 784 && BatchClimate.activeFor(sampleUtils)) return null;
+        final List<List<BlockPos>> levels = new ArrayList<>((int) layers);
+        final List<BlockPos> points = new ArrayList<>((int) count);
+        for (int y = yMin; y <= yMax; y += yStride) {
+            if (isCanceled()) return new ClimateBatch(levels, null);
+            var level = sampler.blocksForChunk(chunkPos, y);
+            levels.add(level);
+            points.addAll(level);
+        }
+        return new ClimateBatch(levels, sampleUtils.doSampleAll(points, this::isCanceled));
+    }
+
+    /** Counts are exact only for these implementations, not their subclasses. */
+    private static int pointsPerLayer(ChunkSampler sampler) {
+        Class<?> type = sampler.getClass();
+        if (type == FullQuartSampler.class) return 16;
+        if (type == QuarterQuartSampler.class) return 4;
+        if (type == SingleQuartSampler.class) return 1;
+        if (type == RefineFullSampler.class) return 12;
+        if (type == RefineQuarterSampler.class) return 3;
+        return -1;
+    }
+
     private List<WorkResult> doRawNoiseWork() {
-        List<WorkResult> results = new ArrayList<>((yMax - yMin) / yStride);
+        final ClimateBatch batch = sampleClimateBatch();
+        int levelIndex = 0, sampleIndex = 0;
+        List<WorkResult> results = new ArrayList<>((((yMax - yMin) / yStride) + 1) * 7);
         for (int y = yMin; y <= yMax; y += yStride) {
             if (isCanceled()) {
                 markInterrupted();
@@ -52,12 +103,13 @@ public class FullChunkWorkUnit extends WorkUnit {
             WorkResult erosion         = new WorkResult(this, QuartPos.fromBlock(y), storage.section4(chunkPos, y, PreviewStorage.FLAG_NOISE_EROSION),         new BlockResultBuffer(16), List.of());
             WorkResult depth           = new WorkResult(this, QuartPos.fromBlock(y), storage.section4(chunkPos, y, PreviewStorage.FLAG_NOISE_DEPTH),           new BlockResultBuffer(16), List.of());
             WorkResult weirdness       = new WorkResult(this, QuartPos.fromBlock(y), storage.section4(chunkPos, y, PreviewStorage.FLAG_NOISE_WEIRDNESS),       new BlockResultBuffer(16), List.of());
-            for (BlockPos p : sampler.blocksForChunk(chunkPos, y)) {
+            List<BlockPos> level = batch == null ? sampler.blocksForChunk(chunkPos, y) : batch.levels().get(levelIndex++);
+            for (BlockPos p : level) {
                 if (isCanceled()) {
                     markInterrupted();
                     break;
                 }
-                final var sample = sampleUtils.doSample(p);
+                final var sample = batch == null || batch.results() == null ? sampleUtils.doSample(p) : batch.results()[sampleIndex++];
                 sampler.expandRaw(p, biomeIdFrom(sample.biome()), res);
                 if(sample.noiseResult() != null) {
                     sampler.expandRaw(p, sample.noiseResult()[0], temperature);
@@ -80,7 +132,7 @@ public class FullChunkWorkUnit extends WorkUnit {
     }
 
     private List<WorkResult> doNormalWork() {
-        List<WorkResult> results = new ArrayList<>(((yMax - yMin) / yStride) * 7);
+        List<WorkResult> results = new ArrayList<>(((yMax - yMin) / yStride) + 1);
         for (int y = yMin; y <= yMax; y += yStride) {
             if (isCanceled()) {
                 markInterrupted();

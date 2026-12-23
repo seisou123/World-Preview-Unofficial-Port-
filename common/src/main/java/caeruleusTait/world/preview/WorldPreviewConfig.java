@@ -140,6 +140,14 @@ public class WorldPreviewConfig {
      * that must be rebuilt for each preview.
      */
     public boolean cachePreviewRuntime = true;
+    /**
+     * Run the GPU-accelerated sampling passes (Vulkan compute) when a
+     * compatible device is found. Results are identical to the CPU paths,
+     * which run automatically when there is no usable device or the world's
+     * generator is not supported. Off forces the CPU paths, e.g. on a
+     * misbehaving driver.
+     */
+    public boolean gpuAcceleration = true;
     public boolean cacheInGame = true;
     public boolean cacheInNew = false;
     public boolean enableCompression = true;
@@ -225,6 +233,7 @@ public class WorldPreviewConfig {
         biomeTerrainShadingQuality = source.biomeTerrainShadingQuality;
         biomeTerrainPalette = source.biomeTerrainPalette;
         cachePreviewRuntime = source.cachePreviewRuntime;
+        gpuAcceleration = source.gpuAcceleration;
         sampleIntersections = source.sampleIntersections;
         storeNoiseSamples = source.storeNoiseSamples;
         usePerNoiseTypeGradients = source.usePerNoiseTypeGradients;

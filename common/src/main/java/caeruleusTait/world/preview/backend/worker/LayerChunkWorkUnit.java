@@ -33,7 +33,8 @@ public class LayerChunkWorkUnit extends WorkUnit {
 
     private List<WorkResult> doNormalWork() {
         WorkResult res = new WorkResult(this, QuartPos.fromBlock(y), primarySection, new BlockResultBuffer(16), List.of());
-        for (BlockPos p : sampler.blocksForChunk(chunkPos, y)) {
+        final List<BlockPos> points = sampler.blocksForChunk(chunkPos, y);
+        for (BlockPos p : points) {
             if (isCanceled()) {
                 markInterrupted();
                 break;
@@ -52,12 +53,16 @@ public class LayerChunkWorkUnit extends WorkUnit {
         WorkResult erosion         = new WorkResult(this, QuartPos.fromBlock(y), storage.section4(chunkPos, y, PreviewStorage.FLAG_NOISE_EROSION),         new BlockResultBuffer(16), List.of());
         WorkResult depth           = new WorkResult(this, QuartPos.fromBlock(y), storage.section4(chunkPos, y, PreviewStorage.FLAG_NOISE_DEPTH),           new BlockResultBuffer(16), List.of());
         WorkResult weirdness       = new WorkResult(this, QuartPos.fromBlock(y), storage.section4(chunkPos, y, PreviewStorage.FLAG_NOISE_WEIRDNESS),       new BlockResultBuffer(16), List.of());
-        for (BlockPos p : sampler.blocksForChunk(chunkPos, y)) {
+        final List<BlockPos> points = sampler.blocksForChunk(chunkPos, y);
+        final SampleUtils.BiomeResult[] batch = points.size() < SampleUtils.MIN_CLIMATE_BATCH_POINTS
+                ? null : sampleUtils.doSampleAll(points, this::isCanceled);
+        int sampleIndex = 0;
+        for (BlockPos p : points) {
             if (isCanceled()) {
                 markInterrupted();
                 break;
             }
-            final var sample = sampleUtils.doSample(p);
+            final var sample = batch == null ? sampleUtils.doSample(p) : batch[sampleIndex++];
             sampler.expandRaw(p, biomeIdFrom(sample.biome()), res);
             sampler.expandRaw(p, sample.noiseResult()[0], temperature);
             sampler.expandRaw(p, sample.noiseResult()[1], humidity);

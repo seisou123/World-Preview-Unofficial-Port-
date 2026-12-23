@@ -479,8 +479,22 @@ public final class VulkanGpu implements AutoCloseable {
     synchronized float[] dispatchColumnCached(String columnGlsl, String cornerGlsl,
                                               double[] input, int cornerCount,
                                               int valuesPerColumn, byte[] layerData) {
+        return dispatchColumnCached(columnGlsl, cornerGlsl, input, cornerCount, valuesPerColumn, layerData, false);
+    }
+
+    synchronized float[] dispatchColumnCachedGrid(String columnGlsl, String cornerGlsl,
+                                                  double[] input, int cornerCount,
+                                                  int valuesPerColumn, byte[] layerData) {
+        return dispatchColumnCached(columnGlsl, cornerGlsl, input, cornerCount, valuesPerColumn, layerData, true);
+    }
+
+    private float[] dispatchColumnCached(String columnGlsl, String cornerGlsl,
+                                         double[] input, int cornerCount, int valuesPerColumn,
+                                         byte[] layerData, boolean gridCoordinates) {
         ensureAvailable();
-        final ColumnDimensions dimensions = validateColumnCache(input, cornerCount, valuesPerColumn, layerData);
+        final ColumnDimensions dimensions = gridCoordinates
+                ? validateColumnGrid(input, cornerCount, valuesPerColumn, layerData)
+                : validateColumnCache(input, cornerCount, valuesPerColumn, layerData);
         validateInvocations(dimensions.columns());
         validateInvocations(dimensions.positions());
         try (MemoryStack stack = stackPush()) {
@@ -501,9 +515,27 @@ public final class VulkanGpu implements AutoCloseable {
                                                       double[] input, int cornerCount, int valuesPerColumn,
                                                       byte[] layerData, int[] params,
                                                       BooleanSupplier isCanceled) {
+        return dispatchHeightColumnCached(columnGlsl, cornerGlsl, scanGlsl, input, cornerCount,
+                valuesPerColumn, layerData, params, isCanceled, false);
+    }
+
+    synchronized int[] dispatchHeightGridColumnCached(String columnGlsl, String cornerGlsl, String scanGlsl,
+                                                      double[] input, int cornerCount, int valuesPerColumn,
+                                                      byte[] layerData, int[] params,
+                                                      BooleanSupplier isCanceled) {
+        return dispatchHeightColumnCached(columnGlsl, cornerGlsl, scanGlsl, input, cornerCount,
+                valuesPerColumn, layerData, params, isCanceled, true);
+    }
+
+    private int[] dispatchHeightColumnCached(String columnGlsl, String cornerGlsl, String scanGlsl,
+                                             double[] input, int cornerCount, int valuesPerColumn,
+                                             byte[] layerData, int[] params,
+                                             BooleanSupplier isCanceled, boolean gridCoordinates) {
         ensureAvailable();
         checkCanceled(isCanceled);
-        final ColumnDimensions dimensions = validateColumnCache(input, cornerCount, valuesPerColumn, layerData);
+        final ColumnDimensions dimensions = gridCoordinates
+                ? validateColumnGrid(input, cornerCount, valuesPerColumn, layerData)
+                : validateColumnCache(input, cornerCount, valuesPerColumn, layerData);
         if (params == null || params.length < 11) {
             throw new IllegalArgumentException("height scan requires at least 11 parameters");
         }
@@ -551,6 +583,60 @@ public final class VulkanGpu implements AutoCloseable {
         }
         if (layerData == null || layerData.length == 0) {
             throw new IllegalArgumentException("column cache requires layer data for binding 2");
+        }
+        final int capacity = Math.addExact(cornerCount, Math.multiplyExact(columns, valuesPerColumn));
+        return new ColumnDimensions(levels, positions, columns, capacity);
+    }
+
+    /** Grid kernels retain the packed cache's first three dimensions, without its xyz tail. */
+    private static ColumnDimensions validateColumnGrid(double[] input, int cornerCount,
+                                                        int valuesPerColumn, byte[] layerData) {
+        if (input == null || input.length < 10) {
+            throw new IllegalArgumentException("corner grid requires ten metadata values");
+        }
+        for (double value : input) {
+            if (!Double.isFinite(value) || value < Integer.MIN_VALUE || value > Integer.MAX_VALUE
+                    || value != (int) value) {
+                throw new IllegalArgumentException("corner grid metadata must be int coordinates and dimensions");
+            }
+        }
+        final int levels = positiveIntMetadata(input[0], "levels");
+        final int positions = positiveIntMetadata(input[1], "positions");
+        final int columns = positiveIntMetadata(input[2], "columns");
+        final int width = positiveIntMetadata(input[3], "width");
+        if (Math.multiplyExact(levels, columns) != positions || cornerCount <= 0
+                || cornerCount % positions != 0 || valuesPerColumn <= 0
+                || layerData == null || layerData.length == 0
+                || input[7] + (long) (levels - 1) * 8 > Integer.MAX_VALUE
+                || (input[9] != 0 && input[9] != 1)) {
+            throw new IllegalArgumentException("corner grid dimensions do not match the cache");
+        }
+        final int mode = (int) input[8];
+        if (mode == 2) {
+            if (columns % width != 0 || input.length != 10L + width + columns / width) {
+                throw new IllegalArgumentException("sparse corner grid requires complete X/Z axes");
+            }
+        } else {
+            if ((mode != 0 && mode != 1) || input[4] <= 0
+                    || input.length != 10L + (mode == 1 ? columns : 0)) {
+                throw new IllegalArgumentException("corner grid requires a regular lattice or active-column mapping");
+            }
+            // Check the same integer domain as the old host-expanded coordinates.
+            final int checks = mode == 1 ? columns : 1;
+            for (int i = 0; i < checks; i++) {
+                final int original = mode == 1 ? (int) input[10 + i] : columns - 1;
+                if (original < 0) throw new IllegalArgumentException("negative active column");
+                final long major = (long) (original / width) * (int) input[4];
+                // For a regular lattice, the last column need not be at its widest row.
+                final long minor = (long) (mode == 1 ? original % width : Math.min(width, columns) - 1)
+                        * (int) input[4];
+                final long dx = input[9] == 1 ? minor : major;
+                final long dz = input[9] == 1 ? major : minor;
+                if (dx > Integer.MAX_VALUE || dz > Integer.MAX_VALUE
+                        || input[5] + dx > Integer.MAX_VALUE || input[6] + dz > Integer.MAX_VALUE) {
+                    throw new IllegalArgumentException("corner grid coordinates exceed int range");
+                }
+            }
         }
         final int capacity = Math.addExact(cornerCount, Math.multiplyExact(columns, valuesPerColumn));
         return new ColumnDimensions(levels, positions, columns, capacity);

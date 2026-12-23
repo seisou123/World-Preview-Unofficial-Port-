@@ -21,6 +21,7 @@ import net.minecraft.world.level.levelgen.Aquifer;
 import net.minecraft.world.level.levelgen.NoiseGeneratorSettings;
 import net.minecraft.world.level.levelgen.RandomState;
 import net.minecraft.world.level.levelgen.densityfunction.DensityBuffer;
+import net.minecraft.world.level.levelgen.densityfunction.DensityBufferPool;
 import net.minecraft.world.level.levelgen.densityfunction.DensityFunction;
 import net.minecraft.world.level.levelgen.densityfunction.DensitySampler;
 import net.minecraft.world.level.levelgen.densityfunction.DensityVolume;
@@ -44,6 +45,7 @@ import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 import java.util.function.IntPredicate;
 
@@ -194,13 +196,20 @@ class NoiseHeightSampler26CpuTest {
     }
 
     @Test
-    void failedUpperSlabKeepsEstimateRatherThanPublishingUnverifiedLowerHit() throws Exception {
-        final SyntheticUtils utils = synthetic(y -> y == 80 || y == 180);
-        utils.rejectVolume = volume -> volume.minBlockY() == 188;
-        final int[] out = {-777};
-        new NoiseHeightSampler26(utils, -61, 251).fillGrid(0, 0, 1, 1, 1, out, () -> false);
-        assertEquals(-777, out[0]);
-        assertEquals(2, utils.volumes.size());
+    void failedUpperSlabReturnsItsBufferAndKeepsUnresolvedEstimate() throws Exception {
+        final SyntheticUtils utils = synthetic((x, y, z) -> y == (x == 126 ? 231 : x == 127 ? 180 : 220)
+                ? 1.0f : -1.0f);
+        final TrackingPool pool = new TrackingPool();
+        utils.pool = pool;
+        utils.rejectVolume = volume -> volume.minBlockX() == 126 && volume.minBlockY() == 188;
+        final int[] out = {-777, -777, -777};
+        new NoiseHeightSampler26(utils, -61, 251).fillGrid(126, 0, 1, 3, 1, out, () -> false);
+        assertArrayEquals(new int[]{232, -777, 221}, out);
+        assertEquals(List.of(220, 188, 220), utils.volumes.stream().map(DensityVolume::minBlockY).toList(),
+                "do not descend past the failed slab; do continue with the next region");
+        assertEquals(3, pool.loans);
+        assertEquals(pool.loans, pool.returns);
+        assertTrue(pool.active.isEmpty(), "even the buffer passed to the failed bulk sampler is returned");
     }
 
     @Test
@@ -223,6 +232,201 @@ class NoiseHeightSampler26CpuTest {
             assertTrue(utils.volumes.stream().allMatch(v -> v.sizeX() > 1 || v.stepBlockX() == 1));
             assertTrue(utils.volumes.stream().allMatch(v -> v.sizeZ() > 1 || v.stepBlockZ() == 1));
         }
+    }
+
+    @Test
+    void sparseExtremeGridsVisitOnlyRequestedGroupsInOriginalOrder() throws Exception {
+        for (int[] grid : new int[][]{
+                {Integer.MIN_VALUE, Integer.MIN_VALUE, 2, 2, Integer.MAX_VALUE},
+                {0, 0, 2, 2, Integer.MAX_VALUE},
+                {-1, -129, 2, 3, 1_000_000_000},
+                {Integer.MAX_VALUE - 600_000_000, Integer.MIN_VALUE, 2, 3, 300_000_000},
+                {-257, -385, 4, 3, 129},
+                {Integer.MAX_VALUE - 1000, Integer.MAX_VALUE - 1000, 3, 3, 499}}) {
+            final SyntheticUtils utils = synthetic((x, y, z) -> y == syntheticHeight(x, z) - 1 ? 1.0f : -1.0f);
+            final int count = grid[2] * grid[3];
+            final int[] actual = new int[count + 1];
+            Arrays.fill(actual, -777);
+            final int[] expected = actual.clone();
+            final List<ChunkPos> expectedGroups = new ArrayList<>();
+            // Independent point-space oracle: no scanGroup/fromX arithmetic.
+            for (int ix = 0; ix < grid[2]; ix++) {
+                final int x = Math.toIntExact(grid[0] + (long) ix * grid[4]);
+                for (int iz = 0; iz < grid[3]; iz++) {
+                    final int z = Math.toIntExact(grid[1] + (long) iz * grid[4]);
+                    expected[iz * grid[2] + ix] = syntheticHeight(x, z);
+                    expectedGroups.add(new ChunkPos(Math.floorDiv(x, NoiseHeightSampler26.REGION_BLOCKS) * 8,
+                            Math.floorDiv(z, NoiseHeightSampler26.REGION_BLOCKS) * 8));
+                }
+            }
+            final AtomicInteger cancellationProbes = new AtomicInteger();
+            final int budget = 32 * count;
+            new NoiseHeightSampler26(utils, -7, 21).fillGrid(grid[0], grid[1], grid[4],
+                    grid[2], grid[3], actual, () -> cancellationProbes.incrementAndGet() > budget);
+            assertArrayEquals(expected, actual, "sparse grid=" + Arrays.toString(grid));
+            assertEquals(expectedGroups, utils.regions, "same nonempty X-outer/Z-inner group order");
+            assertEquals(count, utils.regionRequests);
+            assertEquals(count, utils.volumes.size(), "one 29-layer slab per requested point");
+            assertTrue(cancellationProbes.get() <= budget, "work must not grow with empty coordinate span");
+        }
+    }
+
+    @Test
+    void denseAndBoundaryStepsKeepContiguousGroupGeometryAndOrder() throws Exception {
+        for (int step : new int[]{1, 3, 64, 127, 128}) {
+            final int originX = -129, originZ = 127, width = 4, height = 3;
+            final SyntheticUtils utils = synthetic(y -> y == 5);
+            final int[] actual = new int[width * height];
+            Arrays.fill(actual, -777);
+            new NoiseHeightSampler26(utils, -7, 21).fillGrid(originX, originZ, step,
+                    width, height, actual, () -> false);
+            final List<ChunkPos> expectedGroups = new ArrayList<>();
+            final List<DensityVolume> expectedVolumes = new ArrayList<>();
+            // Enumerate requested points per group independently of the production
+            // floorMod alignment calculation, retaining the old contiguous walk.
+            final int groupBlocks = NoiseHeightSampler26.REGION_BLOCKS;
+            for (int gx = Math.floorDiv(originX, groupBlocks);
+                 gx <= Math.floorDiv(originX + (width - 1) * step, groupBlocks); gx++) {
+                for (int gz = Math.floorDiv(originZ, groupBlocks);
+                     gz <= Math.floorDiv(originZ + (height - 1) * step, groupBlocks); gz++) {
+                    final List<Integer> xs = new ArrayList<>(), zs = new ArrayList<>();
+                    for (int ix = 0; ix < width; ix++) {
+                        int x = originX + ix * step;
+                        if (Math.floorDiv(x, groupBlocks) == gx) xs.add(x);
+                    }
+                    for (int iz = 0; iz < height; iz++) {
+                        int z = originZ + iz * step;
+                        if (Math.floorDiv(z, groupBlocks) == gz) zs.add(z);
+                    }
+                    assertTrue(!xs.isEmpty() && !zs.isEmpty());
+                    expectedGroups.add(new ChunkPos(gx * 8, gz * 8));
+                    expectedVolumes.add(new DensityVolume(xs.size(), 29, zs.size(), xs.getFirst(), -7,
+                            zs.getFirst(), xs.size() == 1 ? 1 : step, 1, zs.size() == 1 ? 1 : step));
+                }
+            }
+            for (int value : actual) assertEquals(6, value);
+            assertEquals(expectedGroups, utils.regions, "dense group order step=" + step);
+            assertEquals(expectedVolumes, utils.volumes, "dense slab geometry step=" + step);
+        }
+    }
+
+    @Test
+    void sparseCancellationStopsBeforeLaterGroupsAndScratchCanBeReused() throws Exception {
+        final SyntheticUtils utils = synthetic(y -> y == 5);
+        final AtomicBoolean cancelled = new AtomicBoolean();
+        utils.afterVolume = () -> cancelled.set(true);
+        final NoiseHeightSampler26 probe = new NoiseHeightSampler26(utils, -7, 21);
+        final int[] out = {-777, -777, -777, -777};
+        assertThrows(CancellationException.class,
+                () -> probe.fillGrid(-1, -129, Integer.MAX_VALUE, 2, 2, out, cancelled::get));
+        assertArrayEquals(new int[]{-777, -777, -777, -777}, out);
+        assertEquals(List.of(new ChunkPos(-8, -16)), utils.regions);
+        utils.afterVolume = () -> {};
+        utils.regions.clear();
+        probe.fillGrid(-1, -129, Integer.MAX_VALUE, 2, 2, out, () -> false);
+        assertArrayEquals(new int[]{6, 6, 6, 6}, out);
+        assertEquals(4, utils.regions.size());
+    }
+
+    @Test
+    void failedSparseGroupKeepsOnlyItsEstimateAndContinuesInOrder() throws Exception {
+        final SyntheticUtils utils = synthetic(y -> y == 5);
+        utils.rejectVolume = volume -> volume.minBlockX() == -1 && volume.minBlockZ() == -129;
+        final int[] out = {-777, -777, -777, -777};
+        new NoiseHeightSampler26(utils, -7, 21).fillGrid(-1, -129, Integer.MAX_VALUE,
+                2, 2, out, () -> false);
+        assertArrayEquals(new int[]{-777, 6, 6, 6}, out);
+        assertEquals(4, utils.regionRequests);
+        assertEquals(4, utils.volumes.size());
+    }
+
+    @Test
+    void sparseRealWorldgenMatchesIndependentPerColumnSlabOracle() throws Exception {
+        for (var preset : List.of(NoiseGeneratorSettings.OVERWORLD, NoiseGeneratorSettings.NETHER,
+                NoiseGeneratorSettings.END, NoiseGeneratorSettings.FLOATING_ISLANDS)) {
+            final NoiseGeneratorSettings presetSettings = lookup.lookupOrThrow(Registries.NOISE_SETTINGS).getOrThrow(preset).value();
+            for (long seed : new long[]{10292992L, -1L}) {
+                final SampleUtils utils = worldState(seed, presetSettings);
+                for (int[] grid : new int[][]{{-257, -385, 3, 2, 129}, {127, -129, 2, 3, 257},
+                        {-32769, 16383, 2, 2, 65537}}) {
+                    final int[] range = {-61, 251};
+                    final int[] expected = vanillaSlabReference(utils, grid, range);
+                    final int[] actual = new int[expected.length];
+                    Arrays.fill(actual, -777);
+                    new NoiseHeightSampler26(utils, range[0], range[1]).fillGrid(
+                            grid[0], grid[1], grid[4], grid[2], grid[3], actual, () -> false);
+                    assertArrayEquals(expected, actual, preset + " seed=" + seed + " sparse=" + Arrays.toString(grid));
+                }
+            }
+        }
+    }
+
+    @Test
+    void benchmarkSparseGroupWalkCountsAndTime() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeTrue(Boolean.getBoolean("worldpreview.sparseHeightGroupBench"),
+                "opt-in: set -Dworldpreview.sparseHeightGroupBench=true");
+        final int step = 131072, width = 2, height = 2;
+        final int originX = -1, originZ = -129;
+        final int repeats = Math.max(15, Integer.getInteger("worldpreview.sparseHeightGroupBenchRepeats", 20));
+        final long[] legacyNs = new long[repeats], sparseNs = new long[repeats];
+        final SyntheticUtils utils = synthetic(y -> y == 5);
+        final NoiseHeightSampler26 probe = new NoiseHeightSampler26(utils, -7, 21);
+        final int[] out = new int[width * height];
+        final CountingCancellation polls = new CountingCancellation();
+        long legacyVisits = 0, sparsePolls = 0;
+        int sparseGroups = 0;
+        for (int round = -5; round < repeats; round++) {
+            // Alternate the two timed scopes. The legacy scope measures ONLY
+            // its old group enumeration/cancellation overhead, not sampling;
+            // it is a lower bound, never a full legacy/new speedup claim.
+            for (int slot = 0; slot < 2; slot++) {
+                final boolean legacy = ((round & 1) == 0) == (slot == 0);
+                polls.calls = 0;
+                utils.regions.clear();
+                utils.volumes.clear();
+                utils.regionRequests = 0;
+                Arrays.fill(out, -777);
+                final long start = System.nanoTime();
+                if (legacy) {
+                    final int blocks = NoiseHeightSampler26.REGION_BLOCKS;
+                    for (int gx = Math.floorDiv(originX, blocks);
+                         gx <= Math.floorDiv(originX + (width - 1) * step, blocks); gx++) {
+                        for (int gz = Math.floorDiv(originZ, blocks);
+                             gz <= Math.floorDiv(originZ + (height - 1) * step, blocks); gz++) {
+                            if (polls.getAsBoolean()) throw new CancellationException();
+                        }
+                    }
+                } else {
+                    probe.fillGrid(originX, originZ, step, width, height, out, polls);
+                }
+                final long elapsed = System.nanoTime() - start;
+                if (legacy) {
+                    legacyVisits = polls.calls;
+                    assertEquals(1025L * 1025L, legacyVisits);
+                    if (round >= 0) legacyNs[round] = elapsed;
+                } else {
+                    sparsePolls = polls.calls;
+                    sparseGroups = utils.regionRequests;
+                    for (int value : out) assertEquals(6, value);
+                    assertEquals(width * height, sparseGroups);
+                    assertTrue(sparsePolls <= 32L * width * height);
+                    if (round >= 0) sparseNs[round] = elapsed;
+                }
+            }
+        }
+        Arrays.sort(legacyNs);
+        Arrays.sort(sparseNs);
+        System.out.printf(java.util.Locale.ROOT,
+                "SPARSE-HEIGHT-GROUP-BENCH points=%d step=%d repeats=%d legacy_group_visits=%d sparse_groups=%d"
+                        + " sparse_cancel_polls=%d legacy_enumeration_only_median_ns=%d sparse_fill_median_ns=%d"
+                        + " legacy_enumeration_only_min_ns=%d sparse_fill_min_ns=%d note=different_timing_scopes_no_speedup_ratio%n",
+                width * height, step, repeats, legacyVisits, sparseGroups, sparsePolls,
+                legacyNs[repeats / 2], sparseNs[repeats / 2], legacyNs[0], sparseNs[0]);
+    }
+
+    private static final class CountingCancellation implements BooleanSupplier {
+        volatile long calls;
+        @Override public boolean getAsBoolean() { calls++; return false; }
     }
 
     @Test
@@ -356,6 +560,7 @@ class NoiseHeightSampler26CpuTest {
     private static SyntheticUtils synthetic(DensityAt density) throws Exception {
         final SyntheticUtils utils = allocate(SyntheticUtils.class);
         utils.volumes = Collections.synchronizedList(new ArrayList<>());
+        utils.regions = Collections.synchronizedList(new ArrayList<>());
         utils.aquifer = new EmptyAquifer();
         utils.afterVolume = () -> {};
         utils.rejectVolume = volume -> false;
@@ -429,11 +634,34 @@ class NoiseHeightSampler26CpuTest {
         @Override public MapCodec<? extends DensityFunction> codec() { throw new UnsupportedOperationException(); }
     }
 
+    private static final class TrackingPool extends DensityBufferPool {
+        private final Set<ScopedDensityBuffer> active = Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        private int loans;
+        private int returns;
+
+        TrackingPool() { super(0); }
+
+        @Override public ScopedDensityBuffer acquire(int size) {
+            var buffer = super.acquire(size);
+            assertTrue(active.add(buffer), "an active buffer cannot be borrowed twice");
+            loans++;
+            return buffer;
+        }
+
+        @Override public void release(ScopedDensityBuffer buffer) {
+            assertTrue(active.remove(buffer), "release must match an active loan");
+            returns++;
+            super.release(buffer);
+        }
+    }
+
     /** Bypasses SampleUtils' server constructor while exercising the public probe. */
     private static final class SyntheticUtils extends SampleUtils {
         private DensitySampler sampler;
+        private TrackingPool pool;
         private Aquifer aquifer;
         private List<DensityVolume> volumes;
+        private List<ChunkPos> regions;
         private Runnable afterVolume;
         private java.util.function.Predicate<DensityVolume> rejectVolume;
         private int surfaceRequests;
@@ -457,7 +685,10 @@ class NoiseHeightSampler26CpuTest {
         @Override
         public NoiseRegion getNoiseRegion(ChunkPos startChunk, int numChunks, boolean keepAquifer) {
             regionRequests++;
-            return new NoiseRegion(aquifer, sampler.bind(SamplerContext.builder().build()));
+            regions.add(startChunk);
+            var context = SamplerContext.builder();
+            if (pool != null) context = context.useBufferArena(pool);
+            return new NoiseRegion(aquifer, sampler.bind(context.build()));
         }
     }
 }
