@@ -2,119 +2,177 @@ package caeruleusTait.world.preview.client.gui.screens.settings;
 
 import caeruleusTait.world.preview.RenderSettings;
 import caeruleusTait.world.preview.WorldPreviewConfig;
+import caeruleusTait.world.preview.domain.ui.PageCategory;
+import caeruleusTait.world.preview.domain.ui.PageRegistry;
+import net.minecraft.core.BlockPos;
 import net.minecraft.resources.ResourceLocation;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
+import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/**
- * Tests for the settings screen's Reset button.
- *
- * <p>{@link SettingsScreen#resetPage(AbstractSettingsPage)} is the entry point the
- * footer button uses. It previously called {@code PageRegistry.resetAll()}, which
- * only resets {@code ConfigBinding}s — and no page registers any — so Reset was a
- * no-op.
- */
+/** Tests page registration and Reset against detached drafts, without building widgets. */
 class SettingsResetTest {
+    private static final Map<PageCategory, Set<String>> CONFIG_FIELDS_BY_PAGE = Map.of(
+            PageCategory.GENERAL, Set.of("showInPauseMenu", "showSeedSearchButton", "showAnalysisButton",
+                    "scrollWheelZooms", "openAtPlayer", "showMinimap", "showCoordinates", "showPlayer",
+                    "showBiomeCounts", "showControls", "hoverNoiseValues"),
+            PageCategory.WORLD, Set.of("searchMinAreaPercent", "searchMaxDistance"),
+            PageCategory.MAP_STYLE, Set.of("usePerNoiseTypeGradients", "noiseTerrainOverlay", "noiseIsolines",
+                    "noiseIsolineBands", "enableHillshade",
+                    "hillshadeAzimuth", "hillshadeAltitude", "hillshadeAmbient", "hillshadeExaggeration",
+                    "enableContours", "contourInterval", "contourMinorLines"),
+            PageCategory.HEIGHTMAP, Set.of("sampleHeightmap", "surfaceEstimateFill", "surfaceEstimateBiomeView",
+                    "heightmapMinY", "heightmapMaxY", "onlySampleInVisualRange", "colorMap"),
+            PageCategory.RESOLUTION, Set.of("buildFullVertChunk", "backgroundSampleVertChunk", "sampleStructures",
+                    "sampleIntersections", "storeNoiseSamples", "numThreads", "gpuAcceleration", "dragDownsamples",
+                    "enablePreload", "preloadOnlyWhenIdle", "preloadRadius", "showFrameTime", "showStatistics"),
+            PageCategory.CACHE, Set.of("cachePreviewRuntime", "cacheInGame", "cacheInNew", "enableCompression"));
 
-    /** T1: Reset restores at least one field of the page to its default. */
+    private static final List<Field> CONFIG_STATE_FIELDS = Arrays.stream(WorldPreviewConfig.class.getDeclaredFields())
+            .filter(field -> !Modifier.isStatic(field.getModifiers()))
+            .toList();
+
     @Test
-    void resetRestoresPageFieldsToDefaults() {
-        WorldPreviewConfig cfg = new WorldPreviewConfig();
-        cfg.showBiomeCounts = true;
-        cfg.showStatistics = true;
-        cfg.buildFullVertChunk = true;
-        GeneralSettingsPage page = new GeneralSettingsPage(cfg, null);
+    void createsPagesInOrder() {
+        PageRegistry pages = SettingsScreen.createPages(WorldPreviewConfig.defaults(), RenderSettings.defaults(), null, null);
 
-        SettingsScreen.resetPage(page);
-
-        assertFalse(cfg.showBiomeCounts, "showBiomeCounts should be reset to its default (false)");
-        assertFalse(cfg.showStatistics, "showStatistics should be reset to its default (false)");
-        assertFalse(cfg.buildFullVertChunk, "buildFullVertChunk should be reset to its default (false)");
+        assertEquals(List.of(PageCategory.GENERAL, PageCategory.WORLD, PageCategory.MAP_STYLE,
+                PageCategory.HEIGHTMAP, PageCategory.RESOLUTION, PageCategory.CACHE), pages.categories());
     }
 
-    /** T2: Reset restores scrollWheelZooms to the WorldPreviewConfig field default. */
-    @Test
-    void resetRestoresScrollWheelZoomsToConfigDefault() {
-        WorldPreviewConfig cfg = new WorldPreviewConfig();
-        cfg.scrollWheelZooms = !WorldPreviewConfig.defaults().scrollWheelZooms;
-        assertNotEquals(WorldPreviewConfig.defaults().scrollWheelZooms, cfg.scrollWheelZooms,
-                "precondition: field must start away from its default");
-        GeneralSettingsPage page = new GeneralSettingsPage(cfg, null);
+    @ParameterizedTest
+    @EnumSource(PageCategory.class)
+    void resetOnlyRestoresSelectedPageFieldsOnSharedDraft(PageCategory category) throws ReflectiveOperationException {
+        WorldPreviewConfig defaultConfig = WorldPreviewConfig.defaults();
+        RenderSettings defaultRender = RenderSettings.defaults();
+        WorldPreviewConfig liveConfig = WorldPreviewConfig.defaults();
+        RenderSettings liveRender = RenderSettings.defaults();
+        editConfig(liveConfig);
+        editRender(liveRender);
+        var liveConfigBefore = configState(liveConfig);
+        var liveRenderBefore = renderState(liveRender);
+
+        WorldPreviewConfig draftConfig = liveConfig.copy();
+        RenderSettings draftRender = liveRender.copy();
+        PageRegistry pages = SettingsScreen.createPages(draftConfig, draftRender, null, null);
+        // copy() clamps thread count; on one CPU only a raw draft can hold a non-default value.
+        if (draftConfig.numThreads() == defaultConfig.numThreads()) {
+            Field threads = WorldPreviewConfig.class.getDeclaredField("numThreads");
+            threads.setAccessible(true);
+            threads.setInt(draftConfig, defaultConfig.numThreads() + 1);
+        }
+        var draftConfigBefore = configState(draftConfig);
+        var draftRenderBefore = renderState(draftRender);
+        var page = (AbstractSettingsPage) pages.get(category);
+        assertNotNull(page, "Missing settings page for " + category);
 
         SettingsScreen.resetPage(page);
 
-        assertEquals(WorldPreviewConfig.defaults().scrollWheelZooms, cfg.scrollWheelZooms,
-                "reset() must agree with the WorldPreviewConfig field default");
+        assertResetState(category, CONFIG_FIELDS_BY_PAGE.get(category),
+                configState(defaultConfig), draftConfigBefore, configState(draftConfig));
+        Set<String> renderFields = switch (category) {
+            case WORLD -> Set.of("dimension");
+            case RESOLUTION -> Set.of("pixelsPerChunk", "samplerType");
+            default -> Set.of();
+        };
+        assertResetState(category, renderFields,
+                renderState(defaultRender), draftRenderBefore, renderState(draftRender));
+        if (category == PageCategory.WORLD) {
+            assertNull(draftRender.dimension, "Reset must leave the default dimension unset");
+        }
+        assertEquals(liveConfigBefore, configState(liveConfig), category + " changed live config");
+        assertEquals(liveRenderBefore, renderState(liveRender), category + " changed live render settings");
     }
 
-    @Test
-    void resetRestoresThreadCountToDefault() {
-        WorldPreviewConfig cfg = new WorldPreviewConfig();
-        cfg.setNumThreads(1);
-        GeneralSettingsPage page = new GeneralSettingsPage(cfg, null);
+    private static void assertResetState(PageCategory category, Set<String> owned,
+                                         Map<String, Object> defaults, Map<String, Object> before,
+                                         Map<String, Object> after) {
+        assertTrue(before.keySet().containsAll(owned), category + " names unknown fields: " + owned);
+        before.forEach((field, oldValue) -> {
+            Object defaultValue = defaults.get(field);
+            assertNotEquals(defaultValue, oldValue, "Fixture did not change " + field);
+            assertEquals(owned.contains(field) ? defaultValue : oldValue, after.get(field), category + ": " + field);
+        });
+    }
 
-        SettingsScreen.resetPage(page);
+    private static void editConfig(WorldPreviewConfig config) throws IllegalAccessException {
+        for (Field field : CONFIG_STATE_FIELDS) {
+            field.setAccessible(true);
+            Object value = field.get(config);
+            Object edited;
+            if (value instanceof Boolean flag) {
+                edited = !flag;
+            } else if (value instanceof Integer number) {
+                edited = number + 1;
+            } else if (value instanceof Long number) {
+                edited = number + 1L;
+            } else if (value instanceof Float number) {
+                edited = number + 0.25f;
+            } else if (value instanceof String text) {
+                edited = text + "_edited";
+            } else if (value instanceof List<?> list) {
+                List<Object> entries = new ArrayList<>(list);
+                entries.add("42");
+                edited = entries;
+            } else {
+                throw new AssertionError("No non-default fixture for " + field.getName());
+            }
+            field.set(config, edited);
+        }
+    }
 
-        assertEquals(WorldPreviewConfig.defaults().numThreads(), cfg.numThreads());
+    private static Map<String, Object> configState(WorldPreviewConfig config) throws IllegalAccessException {
+        Map<String, Object> state = new TreeMap<>();
+        for (Field field : CONFIG_STATE_FIELDS) {
+            field.setAccessible(true);
+            Object value = field.get(config);
+            state.put(field.getName(), value instanceof List<?> list ? List.copyOf(list) : value);
+        }
+        return state;
+    }
+
+    private static void editRender(RenderSettings render) {
+        render.dimension = new ResourceLocation("minecraft:the_nether");
+        render.setPixelsPerChunk(2);
+        render.samplerType = RenderSettings.SamplerType.SINGLE;
+        render.setCenter(new BlockPos(100, 70, 200));
+        render.centerInitialized = true;
+        render.hideAllStructures = true;
+        render.mode = RenderSettings.RenderMode.HEIGHTMAP;
+        render.lastNoise = RenderSettings.RenderMode.NOISE_HUMIDITY;
+    }
+
+    private static Map<String, Object> renderState(RenderSettings render) {
+        Map<String, Object> state = new TreeMap<>();
+        state.put("dimension", render.dimension);
+        state.put("pixelsPerChunk", render.pixelsPerChunk());
+        state.put("samplerType", render.samplerType);
+        state.put("center", render.center());
+        state.put("centerInitialized", render.centerInitialized);
+        state.put("hideAllStructures", render.hideAllStructures);
+        state.put("mode", render.mode);
+        state.put("lastNoise", render.lastNoise);
+        return state;
     }
 
     @Test
     void resetIsNullSafe() {
         SettingsScreen.resetPage(null);
-    }
-
-    /** Cache page's override restores defaults rather than throwing. */
-    @Test
-    void cachePageResetRestoresDefaults() {
-        WorldPreviewConfig cfg = new WorldPreviewConfig();
-        cfg.cacheInGame = false;
-        cfg.cacheInNew = true;
-        cfg.enableCompression = false;
-        CacheSettingsPage page = new CacheSettingsPage(cfg, null);
-
-        SettingsScreen.resetPage(page);
-
-        assertTrue(cfg.cacheInGame);
-        assertFalse(cfg.cacheInNew);
-        assertTrue(cfg.enableCompression);
-    }
-
-    /** Heightmap page's override restores defaults, including the colormap. */
-    @Test
-    void heightmapPageResetRestoresDefaults() {
-        WorldPreviewConfig cfg = new WorldPreviewConfig();
-        cfg.heightmapMinY = 0;
-        cfg.heightmapMaxY = 8;
-        cfg.onlySampleInVisualRange = false;
-        cfg.colorMap = "world_preview:grayscale";
-        HeightmapSettingsPage page = new HeightmapSettingsPage(cfg, null);
-
-        SettingsScreen.resetPage(page);
-
-        assertEquals(WorldPreviewConfig.defaults().heightmapMinY, cfg.heightmapMinY);
-        assertEquals(WorldPreviewConfig.defaults().heightmapMaxY, cfg.heightmapMaxY);
-        assertTrue(cfg.onlySampleInVisualRange);
-        assertEquals(WorldPreviewConfig.defaults().colorMap, cfg.colorMap);
-    }
-
-    /** Dimension page's reset leaves the pending dimension unset (the default). */
-    @Test
-    void dimensionPageResetLeavesDimensionUnset() {
-        RenderSettings rs = RenderSettings.defaults();
-        rs.dimension = new ResourceLocation("minecraft:the_nether");
-        DimensionSettingsPage page = new DimensionSettingsPage(rs, null);
-
-        SettingsScreen.resetPage(page);
-
-        assertNull(rs.dimension,
-                "reset() must restore the 'default' state (null), which the container resolves to the Overworld");
     }
 
     /** The display fallback keeps a still-valid dimension and mutates nothing. */
@@ -126,7 +184,7 @@ class SettingsResetTest {
                 new ResourceLocation("minecraft:overworld"),
                 new ResourceLocation("minecraft:the_end"));
 
-        ResourceLocation selected = DimensionSettingsPage.displayDimension(rs.dimension, keys);
+        ResourceLocation selected = WorldSettingsPage.displayDimension(rs.dimension, keys);
 
         assertEquals(new ResourceLocation("minecraft:the_end"), selected);
         assertEquals(new ResourceLocation("minecraft:the_end"), rs.dimension,
@@ -138,14 +196,14 @@ class SettingsResetTest {
     void displayDimensionPrefersOverworldForNull() {
         ResourceLocation overworld = new ResourceLocation("minecraft:overworld");
         // "minecraft:aaa" would be the first sorted key — the Overworld must win anyway.
-        assertEquals(overworld, DimensionSettingsPage.displayDimension(null,
+        assertEquals(overworld, WorldSettingsPage.displayDimension(null,
                 List.of(new ResourceLocation("minecraft:aaa"), overworld)));
     }
 
     /** Without an Overworld stem the display falls back to the first sorted key. */
     @Test
     void displayDimensionFallsBackToFirstSortedKeyWithoutOverworld() {
-        assertEquals(new ResourceLocation("minecraft:aaa"), DimensionSettingsPage.displayDimension(null,
+        assertEquals(new ResourceLocation("minecraft:aaa"), WorldSettingsPage.displayDimension(null,
                 List.of(new ResourceLocation("minecraft:zzz"), new ResourceLocation("minecraft:aaa"))));
     }
 
@@ -154,7 +212,7 @@ class SettingsResetTest {
     void displayDimensionFallsBackWhenCurrentIsUnknown() {
         ResourceLocation overworld = new ResourceLocation("minecraft:overworld");
 
-        assertEquals(overworld, DimensionSettingsPage.displayDimension(
+        assertEquals(overworld, WorldSettingsPage.displayDimension(
                 new ResourceLocation("minecraft:gone"),
                 List.of(overworld)));
     }

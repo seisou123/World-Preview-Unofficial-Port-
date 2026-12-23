@@ -3,6 +3,7 @@ package caeruleusTait.world.preview.client.gui.widgets;
 import caeruleusTait.world.preview.WorldPreviewConfig;
 import caeruleusTait.world.preview.backend.WorkManager;
 import caeruleusTait.world.preview.backend.storage.PreviewSection;
+import caeruleusTait.world.preview.backend.storage.PreviewStorage;
 import caeruleusTait.world.preview.client.gui.PreviewDisplayDataProvider;
 import caeruleusTait.world.preview.client.gui.widgets.lists.BiomesList;
 import net.minecraft.client.Minecraft;
@@ -70,6 +71,7 @@ class HoverInspector {
     private int lastHoverCenterZ = Integer.MIN_VALUE;
     private HoverInfo cachedHoverInfo = null;
     private List<StructHoverHelperEntry> cachedStructInfos = null;
+    private final short[] hoverBatchBuffer = new short[8];
 
     // (C4) Level-2 tooltip cache: identity of everything that determines the
     // rendered tooltip panel.  kind 1 = biome hover, kind 2 = structure hover
@@ -222,8 +224,15 @@ class HoverInspector {
      * (the measure tool's Δh): answers even when the cursor is elsewhere, so
      * an active measurement never loses its height readout.
      */
-    HoverInfo heightProbeAt(double mouseX, double mouseY) {
-        return queryHover(mouseX, mouseY);
+    @Nullable HoverInfo heightProbeAt(BlockPos pos) {
+        final PreviewStorage storage = host.workManager().previewStorage();
+        if (storage == null) {
+            return null;
+        }
+        final short height = storage.getRawData4(
+                QuartPos.fromBlock(pos.getX()), 0, QuartPos.fromBlock(pos.getZ()), PreviewStorage.FLAG_HEIGHT);
+        return new HoverInfo(pos.getX(), host.center().getY(), pos.getZ(), null, height,
+                Double.NaN, Double.NaN, Double.NaN, Double.NaN, Double.NaN, Double.NaN, Double.NaN);
     }
 
     private HoverInfo queryHover(double mouseX, double mouseY) {
@@ -244,10 +253,14 @@ class HoverInspector {
         int quartY = QuartPos.fromBlock(center.getY());
         int quartZ = QuartPos.fromBlock(zMin + zPos);
 
-        // Batch query: fetch biome, height, and all 6 noise channels in a
-        // single call to reduce synchronized lock overhead from 8 acquisitions
-        // down to 2 (one for the biome/noise y-layer, one for the height layer).
-        final short[] batch = host.workManager().previewStorage().getBatchRawData4(quartX, quartY, quartZ);
+        // Query the active hover channels under their storage layer lock(s).
+        final PreviewStorage storage = host.workManager().previewStorage();
+        if (storage == null) {
+            return null;
+        }
+        final short[] batch = storage.getBatchRawData4(
+                quartX, quartY, quartZ, host.config().storeNoiseSamples && host.config().hoverNoiseValues,
+                hoverBatchBuffer);
         final short biome = batch[0];
         final short height = batch[1];
         final short temperature = batch[2];

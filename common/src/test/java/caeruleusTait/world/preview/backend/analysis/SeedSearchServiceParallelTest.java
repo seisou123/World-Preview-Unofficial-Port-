@@ -155,68 +155,99 @@ class SeedSearchServiceParallelTest {
     @Test
     @DisplayName("Single-hit survives a concurrent consecutive-failure abort")
     void hitSurvivesConcurrentAbort() throws Exception {
-        // The first evaluation is slow and returns a hit; all others throw
-        // immediately. The 10 fast exceptions trigger the consecutive-failure
-        // abort while the slow hit is still in flight - the abort must not
-        // discard the already-computed hit.
-        var calls = new AtomicInteger(0);
-        var request = request(PLAINS, 30, 1);
-
-        var resultRef = new AtomicReference<SeedSearchResult>();
-        var hitCount = new AtomicInteger(0);
-
-        service.startSearch(request,
-                seed -> {
-                    if (calls.incrementAndGet() == 1) {
-                        var slept = new java.util.concurrent.atomic.AtomicBoolean(false);
-                        return (x, y, z, target) -> {
-                            if (slept.compareAndSet(false, true)) {
-                                Thread.sleep(500);
-                            }
-                            return target.equals(PLAINS);
-                        };
-                    }
-                    throw new RuntimeException("sampling failed");
-                },
-                seed -> hitCount.incrementAndGet(),
-                result -> resultRef.set(result),
-                attempts -> {});
-        awaitResult(resultRef, 5000);
-
-        assertInstanceOf(SeedSearchResult.Hit.class, resultRef.get());
-        assertEquals(1, hitCount.get(), "onHit must fire exactly once");
+        assertHitSurvivesFailureAbort(1);
     }
 
     @Test
     @DisplayName("Multi-hit keeps an in-flight hit when the abort fires")
     void multiHitKeepsInFlightHitAfterAbort() throws Exception {
-        var calls = new AtomicInteger(0);
-        var request = request(RARE, 30, 5);
+        assertHitSurvivesFailureAbort(5);
+    }
 
-        var resultRef = new AtomicReference<SeedSearchResult>();
-
-        service.startSearch(request,
-                seed -> {
-                    if (calls.incrementAndGet() == 1) {
-                        var slept = new java.util.concurrent.atomic.AtomicBoolean(false);
-                        return (x, y, z, target) -> {
-                            if (slept.compareAndSet(false, true)) {
-                                Thread.sleep(500);
+    /**
+     * Reserve two pool slots until the coordinator owns the slow hit, then let
+     * its worker consume ten failures. A queued sentinel can run only after that
+     * worker publishes the abort and exits; it releases the hit deterministically.
+     */
+    private static void assertHitSurvivesFailureAbort(int maxHits) throws Exception {
+        CountDownLatch hitEntered = new CountDownLatch(1);
+        CountDownLatch workerExited = new CountDownLatch(1);
+        CountDownLatch completed = new CountDownLatch(1);
+        AtomicReference<SeedSearchResult> result = new AtomicReference<>();
+        AtomicInteger factories = new AtomicInteger();
+        AtomicInteger hitCallbacks = new AtomicInteger();
+        AtomicInteger closed = new AtomicInteger();
+        try (var svc = new SeedSearchService(null, 2)) {
+            var executorField = SeedSearchService.class.getDeclaredField("executor");
+            executorField.setAccessible(true);
+            var executor = (java.util.concurrent.ExecutorService) executorField.get(svc);
+            CountDownLatch reserved = new CountDownLatch(2);
+            CountDownLatch releaseSpare = new CountDownLatch(1);
+            CountDownLatch releaseWorker = new CountDownLatch(1);
+            executor.execute(() -> awaitGate(reserved, releaseSpare));
+            executor.execute(() -> awaitGate(reserved, releaseWorker));
+            assertTrue(reserved.await(5, TimeUnit.SECONDS));
+            CountDownLatch failureBudgetReached = new CountDownLatch(1);
+            assertTrue(svc.startSearch(request(PLAINS, 30, maxHits), seed -> {
+                int ordinal = factories.incrementAndGet();
+                if (ordinal == 1) {
+                    return new SeedSearchService.BiomeSampler() {
+                        boolean waited;
+                        @Override
+                        public boolean sampleContains(int x, int y, int z, ResourceLocation target) throws Exception {
+                            if (!waited) {
+                                waited = true;
+                                hitEntered.countDown();
+                                assertTrue(workerExited.await(5, TimeUnit.SECONDS));
                             }
-                            return target.equals(RARE);
-                        };
-                    }
-                    throw new RuntimeException("sampling failed");
-                },
-                seed -> {},
-                result -> resultRef.set(result),
-                attempts -> {});
-        awaitResult(resultRef, 5000);
+                            return target.equals(PLAINS);
+                        }
+                        @Override
+                        public void close() { closed.incrementAndGet(); }
+                    };
+                }
+                assertTrue(hitEntered.await(5, TimeUnit.SECONDS));
+                if (ordinal == 11) failureBudgetReached.countDown();
+                throw new IllegalStateException("failure-budget candidate");
+            }, seed -> hitCallbacks.incrementAndGet(), value -> {
+                result.set(value);
+                completed.countDown();
+            }, attempts -> {}));
+            try {
+                assertTrue(hitEntered.await(5, TimeUnit.SECONDS));
+                releaseWorker.countDown();
+                assertTrue(failureBudgetReached.await(5, TimeUnit.SECONDS));
+                // Coordinator is parked in its hit and the spare is reserved;
+                // only the aborting worker can take this queued sentinel.
+                executor.execute(workerExited::countDown);
+                assertTrue(completed.await(5, TimeUnit.SECONDS));
+                if (maxHits == 1) {
+                    assertInstanceOf(SeedSearchResult.Hit.class, result.get());
+                    assertEquals(1, hitCallbacks.get());
+                } else {
+                    var hits = assertInstanceOf(SeedSearchResult.Multiple.class, result.get());
+                    assertEquals(1, hits.hits().size());
+                    assertEquals(0, hitCallbacks.get());
+                }
+                assertEquals(11, factories.get());
+                assertEquals(1, closed.get());
+            } finally {
+                releaseSpare.countDown();
+                releaseWorker.countDown();
+                workerExited.countDown();
+            }
+        }
+    }
 
-        // The abort discards nothing that was already computed: the slow hit
-        // recorded by the in-flight worker must appear in the final result
-        // (the pre-fix code returned Miss here).
-        assertInstanceOf(SeedSearchResult.Multiple.class, resultRef.get());
+    private static void awaitGate(CountDownLatch entered, CountDownLatch release) {
+        entered.countDown();
+        try {
+            if (!release.await(10, TimeUnit.SECONDS)) {
+                throw new AssertionError("reserved executor slot was not released");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     @Test

@@ -9,6 +9,7 @@ import caeruleusTait.world.preview.backend.analysis.AnalysisRequest;
 import caeruleusTait.world.preview.backend.analysis.AnalysisSession;
 import caeruleusTait.world.preview.backend.analysis.Region;
 import caeruleusTait.world.preview.backend.analysis.WorldgenContext;
+import caeruleusTait.world.preview.backend.runtime.PreviewRuntimeCache;
 import caeruleusTait.world.preview.domain.task.TaskScheduler;
 import caeruleusTait.world.preview.backend.color.PreviewData;
 import caeruleusTait.world.preview.backend.sampler.ChunkSampler;
@@ -20,7 +21,9 @@ import caeruleusTait.world.preview.backend.sampler.SingleQuartSampler;
 import caeruleusTait.world.preview.backend.storage.PreviewSection;
 import caeruleusTait.world.preview.backend.storage.PreviewStorage;
 import caeruleusTait.world.preview.backend.storage.PreviewStorageCacheManager;
+import caeruleusTait.world.preview.backend.terrain.SurfaceEstimateField;
 import caeruleusTait.world.preview.backend.worker.*;
+import caeruleusTait.world.preview.backend.worker.gpu.GpuPolicy;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import it.unimi.dsi.fastutil.longs.LongSet;
 import net.minecraft.core.BlockPos;
@@ -62,6 +65,7 @@ import static caeruleusTait.world.preview.WorldPreview.LOGGER;
 public class WorkManager {
     public static final int Y_BLOCK_SHIFT = 3;
     public static final int Y_BLOCK_STRIDE = 1 << Y_BLOCK_SHIFT;
+    private static final int ESTIMATE_REGION_CHUNKS = SurfaceEstimateField.REGION_QUARTS / 4;
 
     /**
      * Set on the constructing thread while {@link SampleUtils} builds dummy/real preview
@@ -148,6 +152,8 @@ public class WorkManager {
     // (queueForLevel's storage probe) and worker threads may still read it.
     private volatile SampleUtils sampleUtils;
     private WorldgenContext worldgenContext;
+    private final Object runtimeSetupLock = new Object();
+    private volatile PreviewRuntimeCache.Setup activeRuntimeSetup;
 
     private PreviewData previewData;
     /**
@@ -182,9 +188,13 @@ public class WorkManager {
     // takes over the wait.  Empty whenever no suspended pool is still alive.
     private volatile List<ExecutorService> suspendedPools = List.of();
 
-    // Guards the queueIsRunning / pending-range handshake between the render
-    // thread (queueRange) and the queue thread (queueRangeWrapper finish path).
+    // Guards reservation, dedup and pending handoff. Never acquire futures,
+    // currentBatches or this while holding this lock (futures -> queueStateLock is OK).
     private final Object queueStateLock = new Object();
+    // Reservation exists from acceptance through the last drain iteration;
+    // queueIsRunning deliberately stays false until the submitted wrapper starts.
+    private volatile QueuePass queueOwner;
+    private boolean queueAcceptancePaused;
 
     // Volatile: written by the render thread / drain thread and read by both
     // for dedup; a stale value would silently swallow a range request.
@@ -253,7 +263,7 @@ public class WorkManager {
         return sessionEpoch.get();
     }
 
-    /** Latest viewport range requested while a queue pass was already running. */
+    /** Latest unclaimed viewport, including requests arriving before wrapper startup. */
     private volatile BlockPos pendingTopLeft = null;
     private volatile BlockPos pendingBottomRight = null;
     private static final long SHUTDOWN_TIMEOUT_SECONDS = 10;
@@ -274,7 +284,31 @@ public class WorkManager {
             @Nullable Path tempDataPackDir,
             @Nullable MinecraftServer server
     ) {
+        changeWorldGenState(_levelStem, _registryAccess, _previewData, _worldOptions, _worldDataConfiguration,
+                _previewStorageCacheManager, proxy, tempDataPackDir, server, null);
+    }
+
+    public synchronized void changeWorldGenState(
+            LevelStem _levelStem, LayeredRegistryAccess<RegistryLayer> _registryAccess,
+            PreviewData _previewData, WorldOptions _worldOptions, WorldDataConfiguration _worldDataConfiguration,
+            PreviewStorageCacheManager _previewStorageCacheManager, Proxy proxy,
+            @Nullable Path tempDataPackDir, @Nullable MinecraftServer server,
+            @Nullable caeruleusTait.world.preview.backend.runtime.PreviewRuntimeInputs runtimeInputs
+    ) {
+        changeWorldGenState(_levelStem, _registryAccess, _previewData, _worldOptions, _worldDataConfiguration,
+                _previewStorageCacheManager, proxy, tempDataPackDir, server, runtimeInputs, null);
+    }
+
+    public synchronized void changeWorldGenState(
+            LevelStem _levelStem, LayeredRegistryAccess<RegistryLayer> _registryAccess,
+            PreviewData _previewData, WorldOptions _worldOptions, WorldDataConfiguration _worldDataConfiguration,
+            PreviewStorageCacheManager _previewStorageCacheManager, Proxy proxy,
+            @Nullable Path tempDataPackDir, @Nullable MinecraftServer server,
+            @Nullable caeruleusTait.world.preview.backend.runtime.PreviewRuntimeInputs runtimeInputs,
+            @Nullable PreviewRuntimeCache.Setup runtimeSetup
+    ) {
         cancel();
+        synchronized (runtimeSetupLock) { activeRuntimeSetup = runtimeSetup; }
         worldOptions = _worldOptions;
         levelStem = _levelStem;
         dimensionType = levelStem.type().value();
@@ -294,17 +328,38 @@ public class WorkManager {
                     _worldDataConfiguration,
                     proxy,
                     tempDataPackDir,
-                    server
+                    server,
+                    null,
+                    runtimeInputs
             );
-            sampleUtils = worldgenContext.createSampleUtils();
+            GpuPolicy.configure(config.gpuAcceleration);
+            sampleUtils = worldgenContext.createSampleUtilsForSetup(runtimeSetup);
             // The WorkManager owns the lifecycle of this shared preview sampler.
             // Prevent WorldgenContext.close() from closing it out from under us
             // when an analysis session that borrows this context is closed.
             worldgenContext.disownSampleUtils();
             LOGGER.info("SampleUtils created successfully");
-        } catch (IOException e) {
-            LOGGER.error("SampleUtils creation failed", e);
-            throw new RuntimeException(e);
+        } catch (IOException | RuntimeException | Error failed) {
+            try { cancel(); }
+            catch (RuntimeException cleanup) { failed.addSuppressed(cleanup); }
+            LOGGER.error("SampleUtils creation failed", failed);
+            if (failed instanceof RuntimeException runtime) throw runtime;
+            if (failed instanceof Error error) throw error;
+            throw new RuntimeException(failed);
+        }
+    }
+
+    /** Identifies the sampler installed by this setup, even across preview containers. */
+    public boolean hasRuntimeSetup(PreviewRuntimeCache.Setup setup) {
+        return activeRuntimeSetup == setup;
+    }
+
+    /** Publication never takes the WorkManager monitor used during construction. */
+    public boolean acceptRuntimeSetup(PreviewRuntimeCache.Setup setup) {
+        synchronized (runtimeSetupLock) {
+            if (activeRuntimeSetup != setup) return false;
+            setup.accept();
+            return true;
         }
     }
 
@@ -317,14 +372,13 @@ public class WorkManager {
 
         // Only create the executors at the end to ensure that there are no
         // null pointer exceptions
-        executorService = createWorkerExecutor();
-        queueChunksService = Executors.newSingleThreadExecutor();
+        final ExecutorService workers = createWorkerExecutor();
+        final ExecutorService queue = Executors.newSingleThreadExecutor();
 
-        // Pre-start all core threads so the first batch of work units
-        // doesn't have to wait for thread creation.  This shaves off
-        // the lazy-initialization latency on the critical first render.
-        if (executorService instanceof ThreadPoolExecutor tpe) {
-            tpe.prestartAllCoreThreads();
+        synchronized (queueStateLock) {
+            executorService = workers;
+            queueChunksService = queue;
+            queueAcceptancePaused = false;
         }
     }
 
@@ -429,7 +483,7 @@ public class WorkManager {
      * old-density storage, so they cannot survive the swap: the epoch bump
      * makes every queued batch's write-side guard drop its results, cancelled
      * tasks exit cooperatively at their next check, and the abort flag stops a
-     * mid-flight queue pass at its next layer boundary.  The flag is left set
+     * mid-flight queue pass during layer preparation.  The flag is left set
      * on purpose — queueRangeWrapper clears it when the next pass starts.  The
      * queue handshake and dedup guards are reset so the render loop re-queues
      * the viewport against the fresh storage (empty, or disk-cached for this
@@ -448,7 +502,7 @@ public class WorkManager {
             return false;
         }
 
-        sessionEpoch.incrementAndGet();
+        invalidateQueueOwner(true);
         synchronized (currentBatches) {
             currentBatches.forEach(WorkBatch::cancel);
             currentBatches.clear();
@@ -463,14 +517,6 @@ public class WorkManager {
         for (Future<?> f : allFutures) {
             f.cancel(false);
         }
-        synchronized (queueStateLock) {
-            pendingTopLeft = null;
-            pendingBottomRight = null;
-            queueIsRunning = false;
-        }
-        lastQueuedTopLeft = null;
-        lastQueuedBotRight = null;
-
         // The storage swap invalidates any drag-tier state: the fresh
         // storage carries no coarse marks and the sampler below is
         // full-resolution.
@@ -478,8 +524,32 @@ public class WorkManager {
         samplingTier = new SamplingTier(
                 configuredSampler(), null, null, configuredSampler().level(), true, dragTierEpoch.get());
 
-        previewStorage = previewStorageCacheManager.loadPreviewStorage(worldOptions.seed(), yMin(), yMax());
+        try {
+            previewStorage = previewStorageCacheManager.loadPreviewStorage(worldOptions.seed(), yMin(), yMax());
+        } catch (RuntimeException e) {
+            // Do not reopen the queue with a new sampler and the old-density storage.
+            LOGGER.warn("Preview storage swap failed; requesting a full rebuild", e);
+            return false;
+        }
+        synchronized (queueStateLock) {
+            queueAcceptancePaused = false;
+        }
         return true;
+    }
+
+    /** Close acceptance before cancelling futures or swapping world-scoped state. */
+    private void invalidateQueueOwner(boolean advanceEpoch) {
+        synchronized (queueStateLock) {
+            queueAcceptancePaused = true;
+            shouldEarlyAbortQueuing = true;
+            if (advanceEpoch) sessionEpoch.incrementAndGet();
+            queueOwner = null;
+            queueIsRunning = false;
+            pendingTopLeft = null;
+            pendingBottomRight = null;
+            lastQueuedTopLeft = null;
+            lastQueuedBotRight = null;
+        }
     }
 
     private void shutdownExecutors() {
@@ -487,10 +557,7 @@ public class WorkManager {
             return;
         }
 
-        shouldEarlyAbortQueuing = true;
-        sessionEpoch.incrementAndGet();
-        pendingTopLeft = null;
-        pendingBottomRight = null;
+        invalidateQueueOwner(true);
 
         synchronized (currentBatches) {
             currentBatches.forEach(WorkBatch::cancel);
@@ -606,6 +673,8 @@ public class WorkManager {
     }
 
     public void cancel() {
+        synchronized (runtimeSetupLock) { activeRuntimeSetup = null; }
+        invalidateQueueOwner(false);
         // Resuming from a suspended state must go through the full teardown
         // (this method), so clear the flag before anything else.
         suspended = false;
@@ -682,9 +751,11 @@ public class WorkManager {
             worldgenContext = null;
             previewStorage = null;
             biomeHolderIdCache = null;
-            lastQueuedTopLeft = null;
-            lastQueuedBotRight = null;
-            lastY = Integer.MIN_VALUE;
+            synchronized (queueStateLock) {
+                lastQueuedTopLeft = null;
+                lastQueuedBotRight = null;
+                lastY = Integer.MIN_VALUE;
+            }
             // Reset drag-session state with the worldgen teardown: a fresh
             // setup must start full-resolution regardless of how the screen
             // was closed.  The display's drag-state flip only fires on
@@ -697,9 +768,7 @@ public class WorkManager {
             dragTierEpoch.incrementAndGet();
             samplingTier = new SamplingTier(
                     configuredSampler(), null, null, configuredSampler().level(), true, dragTierEpoch.get());
-            queueIsRunning = false;
-            pendingTopLeft = null;
-            pendingBottomRight = null;
+            invalidateQueueOwner(false);
             synchronized (futures) {
                 futures.clear();
                 queueFutures.clear();
@@ -727,6 +796,7 @@ public class WorkManager {
      * (no executor), so nothing writes to the retained previewStorage.</p>
      */
     public synchronized void suspend() {
+        invalidateQueueOwner(false);
         if (executorService == null) {
             // Already in the torn-down state (cancel() ran, or a previous
             // suspend).  Just mark suspended so resume paths know to check
@@ -734,10 +804,6 @@ public class WorkManager {
             suspended = true;
             return;
         }
-
-        shouldEarlyAbortQueuing = true;
-        pendingTopLeft = null;
-        pendingBottomRight = null;
 
         // Cooperative early-out for units still running: they observe
         // WorkUnit#isPaused() and abort at the next boundary.
@@ -777,11 +843,13 @@ public class WorkManager {
         draining.add(queueChunksService);
         suspendedPools = draining;
 
-        // The queue thread is dead: reset the queueIsRunning handshake so the
-        // render thread never waits on a pass that can never finish.
-        queueIsRunning = false;
-        executorService = null;
-        queueChunksService = null;
+        // The old queue can still be draining. Detach it atomically with respect
+        // to wrapper entry and exit so it cannot clear a resumed pass's state.
+        synchronized (queueStateLock) {
+            queueIsRunning = false;
+            executorService = null;
+            queueChunksService = null;
+        }
         // Leave the drag tier with the teardown: restore the
         // full-resolution sampler and sweep the coarse marks SYNCHRONOUSLY
         // (exitDragTier) so a resumed session refines whatever the drag
@@ -801,24 +869,32 @@ public class WorkManager {
      * @return false when there is no resumable worldgen state (the caller
      *         should fall back to a full settings update / rebuild).
      */
+    /** Applies the live GPU acceleration setting without rebuilding worldgen state. */
+    public void applyGpuPolicy() {
+        GpuPolicy.configure(config.gpuAcceleration);
+    }
+
     public synchronized boolean resumeAfterSuspend() {
         suspended = false;
         if (sampleUtils == null || worldgenContext == null) {
             return false;
         }
 
-        // Pool construction mirrors postChangeWorldGenState (fixed pool +
-        // single-thread queue service, core threads pre-started).
-        executorService = createWorkerExecutor();
-        queueChunksService = Executors.newSingleThreadExecutor();
-        if (executorService instanceof ThreadPoolExecutor tpe) {
-            tpe.prestartAllCoreThreads();
+        // Construct/prestart outside queueStateLock, then publish both pools together.
+        final ExecutorService workers = createWorkerExecutor();
+        final ExecutorService queue = Executors.newSingleThreadExecutor();
+        synchronized (queueStateLock) {
+            executorService = workers;
+            queueChunksService = queue;
+            shouldEarlyAbortQueuing = false;
+            queueIsRunning = false;
+            queueOwner = null;
+            pendingTopLeft = null;
+            pendingBottomRight = null;
+            lastQueuedTopLeft = null;
+            lastQueuedBotRight = null;
+            queueAcceptancePaused = false;
         }
-
-        shouldEarlyAbortQueuing = false;
-        queueIsRunning = false;
-        lastQueuedTopLeft = null;
-        lastQueuedBotRight = null;
         return true;
     }
 
@@ -832,60 +908,78 @@ public class WorkManager {
     public void queueRange(BlockPos topLeftBlock, BlockPos bottomRightBlock) {
         final ChunkPos topLeft = new ChunkPos(topLeftBlock);
         final ChunkPos bottomRight = new ChunkPos(bottomRightBlock);
-        if (executorService == null || sampleUtils == null ||
-                (
-                        topLeft.equals(lastQueuedTopLeft)
-                        && bottomRight.equals(lastQueuedBotRight)
-                        && (topLeftBlock.getY() == lastY || !requeueOnYOnlyChange())
-                )
-        ) {
-            return;
-        }
-
-        // Only have one in queue; keep the latest requested range for drain-after-finish.
-        // BUG FIX: the queueIsRunning check and the pending write must be atomic
-        // against the finish path in queueRangeWrapper.  Previously the render
-        // thread could observe queueIsRunning==true and then write the pending
-        // range AFTER the queue thread had set queueIsRunning=false and drained
-        // pending — the new range was orphaned with nobody left to run it, and
-        // the display-side dedup guard made the loss sticky (the map never
-        // loads at that drag position until the user pans far away).
+        final QueuePass pass;
         synchronized (queueStateLock) {
-            if (queueIsRunning) {
-                // Signal the current queue algorithm to hurry up and skip
-                // queueing more work units / batches since they will be canceled
-                // the next run anyway.
-                shouldEarlyAbortQueuing = true;
-                pendingTopLeft = topLeftBlock;
-                pendingBottomRight = bottomRightBlock;
+            if (queueAcceptancePaused || executorService == null || sampleUtils == null
+                    || queueChunksService == null || executorService.isShutdown()
+                    || queueChunksService.isShutdown()) {
                 return;
             }
-
-            // Accepting a new queue pass -- clear any stale pending range.
-            pendingTopLeft = null;
-            pendingBottomRight = null;
+            // Dedup the latest accepted request, not an older drain iteration.
+            // resetQueuedRange/forceQueueRange deliberately invalidate this guard.
+            if (topLeft.equals(lastQueuedTopLeft) && bottomRight.equals(lastQueuedBotRight)
+                    && (topLeftBlock.getY() == lastY || !requeueOnYOnlyChange())) {
+                return;
+            }
+            lastQueuedTopLeft = topLeft;
+            lastQueuedBotRight = bottomRight;
+            lastY = topLeftBlock.getY();
+            pendingTopLeft = topLeftBlock.immutable();
+            pendingBottomRight = bottomRightBlock.immutable();
+            if (queueOwner != null) {
+                shouldEarlyAbortQueuing = true;
+                return;
+            }
+            pass = new QueuePass();
+            queueOwner = pass; // reserve before submit; isQueueRunning remains false
         }
 
-        // Now, that we are definitely queueing, remember the last values
-        lastQueuedTopLeft = topLeft;
-        lastQueuedBotRight = bottomRight;
-        lastY = topLeftBlock.getY();
+        // No queueStateLock -> futures edge: teardown also needs futures.
         synchronized (futures) {
-            if (queueChunksService == null || queueChunksService.isShutdown()) {
-                // Executor gone (cancel/shutdown ran): drop the dedup guard set
-                // above so a later re-issue of this range is not silently
-                // swallowed, and bail out before the submit can throw
-                // RejectedExecutionException.
-                lastQueuedTopLeft = null;
-                lastQueuedBotRight = null;
-                return;
+            synchronized (queueStateLock) {
+                if (!ownsQueue(pass)) {
+                    releaseQueueOwner(pass, true);
+                    return;
+                }
             }
             try {
-                queueFutures.add(queueChunksService.submit(() -> queueRangeWrapper(topLeftBlock, bottomRightBlock)));
-            } catch (RejectedExecutionException e) {
-                // The accept check above lost the race against the shutdown;
-                // same recovery as the guard-clear path so the range can be
-                // re-issued later instead of being silently swallowed.
+                queueFutures.removeIf(Future::isDone);
+                queueFutures.add(pass.queue.submit(() -> queueRangeWrapper(pass)));
+            } catch (RuntimeException e) {
+                // Only release our reservation; a lifecycle transition may already
+                // have installed another owner while this submit was in progress.
+                synchronized (queueStateLock) {
+                    releaseQueueOwner(pass, true);
+                }
+                if (!(e instanceof RejectedExecutionException)) {
+                    throw e;
+                }
+            }
+        }
+    }
+
+    // These helpers require queueStateLock; none takes another monitor.
+    private boolean ownsQueue(QueuePass pass) {
+        return queueOwner == pass && !queueAcceptancePaused && pass.current()
+                && !pass.queue.isShutdown() && !pass.workers.isShutdown();
+    }
+
+    private void releaseQueueOwner(QueuePass pass, boolean retryable) {
+        if (queueOwner != pass) return;
+        queueOwner = null;
+        queueIsRunning = false;
+        pendingTopLeft = null;
+        pendingBottomRight = null;
+        if (retryable) {
+            lastQueuedTopLeft = null;
+            lastQueuedBotRight = null;
+        }
+    }
+
+    private void resetQueuedRange(QueuePass pass) {
+        synchronized (queueStateLock) {
+            // Never clear a newer owner's or a newer pending request's dedup.
+            if (queueOwner == pass && pass.current() && pendingTopLeft == null) {
                 lastQueuedTopLeft = null;
                 lastQueuedBotRight = null;
             }
@@ -898,8 +992,7 @@ public class WorkManager {
      * sampling (lost pending handoff, failed batch, ...).
      */
     public void forceQueueRange(BlockPos topLeftBlock, BlockPos bottomRightBlock) {
-        lastQueuedTopLeft = null;
-        lastQueuedBotRight = null;
+        resetQueuedRange();
         queueRange(topLeftBlock, bottomRightBlock);
     }
 
@@ -911,8 +1004,10 @@ public class WorkManager {
      * y-intersection layer is only written while its feature toggle is enabled.
      */
     public void resetQueuedRange() {
-        lastQueuedTopLeft = null;
-        lastQueuedBotRight = null;
+        synchronized (queueStateLock) {
+            lastQueuedTopLeft = null;
+            lastQueuedBotRight = null;
+        }
     }
 
     /**
@@ -925,7 +1020,7 @@ public class WorkManager {
      * viewport range and the unchanged range must still be re-queued for its
      * deferred layers.
      */
-    public void setDeferredLayersWhileDragging(boolean dragging) {
+    public synchronized void setDeferredLayersWhileDragging(boolean dragging) {
         // The drag fast-mode (deferred detail layers + coarse biome sampling)
         // is a single feature behind one switch: with dragDownsamples off,
         // drag frames behave like any other frame.
@@ -940,6 +1035,19 @@ public class WorkManager {
             exitDragTier();
             resetQueuedRange();
         }
+    }
+
+    /**
+     * Ensures the drag owns the SINGLE sampling tier even when initial fill
+     * already enabled deferred detail layers. The deferred flag alone does not
+     * identify which sampling mode owns the current tier.
+     */
+    public synchronized void ensureDragTierWhileDragging() {
+        if (!config.dragDownsamples || !isSetup()) {
+            return;
+        }
+        deferLayersWhileDragging = true;
+        enterDragTier();
     }
 
     /**
@@ -1107,6 +1215,7 @@ public class WorkManager {
                     storage.clearStagedCompletions();
                 } else {
                     storage.clearStagedMarks();
+                    storage.clearSupersededEstimateMarks();
                 }
             }
         }
@@ -1123,9 +1232,13 @@ public class WorkManager {
      * pass (chunks they already completed keep their fine marks and are
      * skipped by the queue probe).
      */
-    private void enterDragTier() {
+    private synchronized void enterDragTier() {
+        if (!config.dragDownsamples || !isSetup()) {
+            return;
+        }
         final SamplingTier current = samplingTier;
-        if (!config.dragDownsamples || !isSetup() || (current != null && !current.finalStage())) {
+        if (current != null && current.level() == FillLevel.SINGLE && !current.isRefinement()
+                && current.sampler() instanceof SingleQuartSampler) {
             return;
         }
         dragTierEpoch.incrementAndGet();
@@ -1174,30 +1287,33 @@ public class WorkManager {
                     storage.clearStagedCompletions();
                 } else {
                     storage.clearStagedMarks();
+                    storage.clearSupersededEstimateMarks();
                 }
             }
         }
     }
 
     /**
-     * True when no queue pass is running and every submitted batch has finished
-     * (successfully, exceptionally or cancelled).  More accurate than
-     * {@link #activeBatchCount()} for "is anything running": finished batches
-     * stay in {@code currentBatches} until the next pass prunes them, so the
-     * batch-list count conflates retained-but-done work with live work.
+     * True when no queue pass is reserved and every tracked future is terminal.
+     * Release finished tracking here too: a stationary viewport may never queue
+     * another pass, and its completed units still own their sampling results.
      */
     public boolean isIdle() {
-        if (isQueueRunning()) {
+        // A submitted but not yet started pass is not idle.
+        if (queueOwner != null) {
             return false;
         }
+        final boolean drained;
         synchronized (futures) {
-            for (Future<?> f : futures) {
-                if (!f.isDone()) {
-                    return false;
-                }
-            }
+            futures.removeIf(Future::isDone);
+            drained = futures.isEmpty();
         }
-        return true;
+        // Never nest these monitors: submission registers batches only after
+        // releasing futures. Removing tracking does not mutate a unit's result.
+        synchronized (currentBatches) {
+            currentBatches.removeIf(WorkBatch::isFinished);
+        }
+        return drained && queueOwner == null;
     }
 
     /**
@@ -1226,44 +1342,63 @@ public class WorkManager {
         }
     }
 
-    private void queueRangeWrapper(BlockPos topLeftBlock, BlockPos bottomRightBlock) {
-        final long epochAtStart = sessionEpoch.get();
-        queueIsRunning = true;
-        shouldEarlyAbortQueuing = false;
+    // Suspend replaces both pools without changing the worldgen epoch. Capture all
+    // three at acceptance, never re-stamp already constructed units at submit time.
+    final class QueuePass {
+        final long epoch = sessionEpoch.get();
+        final ExecutorService workers = executorService;
+        final ExecutorService queue = queueChunksService;
+
+        boolean current() {
+            return epoch == sessionEpoch.get() && workers == executorService && queue == queueChunksService;
+        }
+
+        boolean active() {
+            return !shouldEarlyAbortQueuing && current();
+        }
+    }
+
+    private void queueRangeWrapper(QueuePass pass) {
         try {
-            if (epochAtStart != sessionEpoch.get()) {
-                return;
+            while (true) {
+                final BlockPos topLeftBlock;
+                final BlockPos bottomRightBlock;
+                synchronized (queueStateLock) {
+                    if (!ownsQueue(pass)) {
+                        releaseQueueOwner(pass, true);
+                        return;
+                    }
+                    if (pendingTopLeft == null) {
+                        // Empty check and release are atomic with request acceptance.
+                        releaseQueueOwner(pass, false);
+                        return;
+                    }
+                    topLeftBlock = pendingTopLeft;
+                    bottomRightBlock = pendingBottomRight;
+                    pendingTopLeft = null;
+                    pendingBottomRight = null;
+                    shouldEarlyAbortQueuing = false;
+                    queueIsRunning = true;
+                }
+                try {
+                    queueRangeReal(topLeftBlock, bottomRightBlock, pass);
+                } catch (Throwable e) {
+                    LOGGER.error("Queue pass failed for {}, {}", topLeftBlock, bottomRightBlock, e);
+                    resetQueuedRange(pass);
+                }
+                // The SAME owner atomically claims the latest pending range on
+                // the next iteration. Never call public queueRange to re-stamp it.
             }
-            queueRangeReal(topLeftBlock, bottomRightBlock, epochAtStart);
-        } catch (Throwable e) {
-            LOGGER.error("Queue pass failed for {}, {}", topLeftBlock, bottomRightBlock, e);
-            // BUG FIX: clear the dedup guard so the failed range can be
-            // re-queued later.  Without this, lastQueuedTopLeft/BotRight keep
-            // pointing at a range whose work never completed, and every
-            // identical request is silently dropped (map never loads there).
-            lastQueuedTopLeft = null;
-            lastQueuedBotRight = null;
         } finally {
-            // BUG FIX: clearing queueIsRunning and draining pending must be
-            // atomic against queueRange's pending write (see queueStateLock).
-            final BlockPos pMin;
-            final BlockPos pMax;
             synchronized (queueStateLock) {
-                queueIsRunning = false;
-                pMin = pendingTopLeft;
-                pMax = pendingBottomRight;
-                pendingTopLeft = null;
-                pendingBottomRight = null;
-            }
-            // Drain the latest pending viewport if cancel/shutdown did not bump the epoch.
-            if (epochAtStart == sessionEpoch.get() && pMin != null && pMax != null) {
-                queueRange(pMin, pMax);
+                // A stale wrapper cannot release or reset a new lifecycle's owner.
+                releaseQueueOwner(pass, true);
             }
         }
     }
 
     public void queueRangeReal(BlockPos topLeftBlock, BlockPos bottomRightBlock) {
-        queueRangeReal(topLeftBlock, bottomRightBlock, sessionEpoch.get());
+        queueRangeReal(topLeftBlock, bottomRightBlock, new QueuePass());
     }
 
     /**
@@ -1364,8 +1499,8 @@ public class WorkManager {
         return false;
     }
 
-    private void queueRangeReal(BlockPos topLeftBlock, BlockPos bottomRightBlock, long epochSnapshot) {
-        if (epochSnapshot != sessionEpoch.get()) {
+    void queueRangeReal(BlockPos topLeftBlock, BlockPos bottomRightBlock, QueuePass pass) {
+        if (!pass.current()) {
             return;
         }
 
@@ -1387,7 +1522,7 @@ public class WorkManager {
         // FIFO executor runs them ahead of the freshly queued viewport work.
         cancelBatchesOutsideRange(topLeft, bottomRight, collectQueuedYs(topLeftBlock.getY()));
 
-        if (epochSnapshot != sessionEpoch.get()) {
+        if (!pass.current()) {
             return;
         }
 
@@ -1424,28 +1559,29 @@ public class WorkManager {
         final boolean heightmapSupported = adapter == null || adapter.supportsHeightmap();
 
         // Main biomes
-        if (epochSnapshot != sessionEpoch.get() || shouldEarlyAbortQueuing) {
+        if (!pass.active()) {
             // Early abort: no batches were created for this range.  Clear the
             // dedup guard so the same range can be re-queued later (e.g. after
             // drag release).  Without this, lastQueuedTopLeft/BotRight would
             // still hold this range, and the dedup check in queueRange() would
             // skip it even though the work was never completed.
-            lastQueuedTopLeft = null;
-            lastQueuedBotRight = null;
+            resetQueuedRange(pass);
             return;
         }
-        units += queueForLevel(chunks, topLeftBlock.getY(), 4096, PreviewStorage.FLAG_BIOME, this::workUnitFactory);
+        units += queueForLevel(pass, chunks, topLeftBlock.getY(), 4096, PreviewStorage.FLAG_BIOME,
+                this::workUnitFactory, biomeRequiredLevel(), true);
 
         // Structures
-        if (config.sampleStructures && structuresSupported && shouldContinueQueuing(epochSnapshot) && !deferDetailLayers) {
-            units += queueForLevel(chunks, 0, 256, PreviewStorage.FLAG_STRUCT_START, (pos, y) -> new StructStartWorkUnit(this, sampleUtils, pos, previewData));
+        if (config.sampleStructures && structuresSupported && pass.active() && !deferDetailLayers) {
+            units += queueForLevel(pass, chunks, 0, 256, PreviewStorage.FLAG_STRUCT_START, (pos, y) -> new StructStartWorkUnit(this, sampleUtils, pos, previewData));
         }
 
         // Height map. Also sampled when the noise-view terrain overlay is on:
         // the overlay needs the surface height of every visible column even if
         // the user never opened the heightmap view.
         final boolean wantHeightLayer = config.sampleHeightmap || config.noiseTerrainOverlay;
-        if (wantHeightLayer && heightmapSupported && shouldContinueQueuing(epochSnapshot) && sampleUtils.noiseGeneratorSettings() != null && !deferDetailLayers) {
+        final boolean wantBiomeEstimate = config.surfaceEstimateFill && config.surfaceEstimateBiomeView;
+        if ((wantHeightLayer || wantBiomeEstimate) && heightmapSupported && pass.active() && sampleUtils.noiseGeneratorSettings() != null && !deferDetailLayers) {
             LongSet queuedChunks = new LongOpenHashSet(chunks.size());
             List<ChunkPos> heightMapChunks = new ArrayList<>(chunks.size());
             final int sectionSizeExponent = PreviewSection.SHIFT - PreviewSection.QUART_TO_SECTION_SHIFT;
@@ -1456,19 +1592,24 @@ public class WorkManager {
                     heightMapChunks.add(shifted);
                 }
             }
-            units += queueForLevel(heightMapChunks, 0, 1, PreviewStorage.FLAG_HEIGHT, (pos, y) -> {
-                final SamplingTier tier = samplingTier;
-                return bindTier(new HeightmapWorkUnit(this, tier.sampler(), sampleUtils, pos, numChunks, previewData), tier);
-            });
-        } else if (wantHeightLayer && heightmapSupported && shouldContinueQueuing(epochSnapshot) && !deferDetailLayers) {
-            units += queueForLevel(chunks, 0, 64, PreviewStorage.FLAG_HEIGHT, (pos, y) -> {
+            // Provisional prefill has the height-layer priority and is submitted first.
+            // Its separate marks and in-flight probe never suppress the exact pass.
+            if (config.surfaceEstimateFill) units += queueEstimateLevel(pass, heightMapChunks, numChunks);
+            if (wantHeightLayer) {
+                units += queueForLevel(pass, heightMapChunks, 0, 1, PreviewStorage.FLAG_HEIGHT, (pos, y) -> {
+                    final SamplingTier tier = samplingTier;
+                    return bindTier(new HeightmapWorkUnit(this, tier.sampler(), sampleUtils, pos, numChunks, previewData), tier);
+                });
+            }
+        } else if (wantHeightLayer && heightmapSupported && pass.active() && !deferDetailLayers) {
+            units += queueForLevel(pass, chunks, 0, 64, PreviewStorage.FLAG_HEIGHT, (pos, y) -> {
                 final SamplingTier tier = samplingTier;
                 return bindTier(new SlowHeightmapWorkUnit(this, tier.sampler(), sampleUtils, pos, previewData), tier);
             });
         }
 
         // Intersections
-        if (config.sampleIntersections && shouldContinueQueuing(epochSnapshot) && sampleUtils.noiseGeneratorSettings() != null && !deferDetailLayers) {
+        if (config.sampleIntersections && pass.active() && sampleUtils.noiseGeneratorSettings() != null && !deferDetailLayers) {
             LongSet queuedChunks = new LongOpenHashSet(chunks.size());
             List<ChunkPos> intersectChunks = new ArrayList<>(chunks.size());
             final int sectionSizeExponent = PreviewSection.SHIFT - PreviewSection.QUART_TO_SECTION_SHIFT;
@@ -1479,12 +1620,12 @@ public class WorkManager {
                     intersectChunks.add(shifted);
                 }
             }
-            units += queueForLevel(intersectChunks, 0, 1, PreviewStorage.FLAG_INTERSECT, (pos, y) -> {
+            units += queueForLevel(pass, intersectChunks, 0, 1, PreviewStorage.FLAG_INTERSECT, (pos, y) -> {
                 final SamplingTier tier = samplingTier;
                 return bindTier(new IntersectionWorkUnit(this, tier.sampler(), sampleUtils, pos, numChunks, previewData, Y_BLOCK_STRIDE), tier);
             });
-        } else if (config.sampleIntersections && shouldContinueQueuing(epochSnapshot) && !deferDetailLayers) {
-            units += queueForLevel(chunks, 0, 64, PreviewStorage.FLAG_INTERSECT, (pos, y) -> {
+        } else if (config.sampleIntersections && pass.active() && !deferDetailLayers) {
+            units += queueForLevel(pass, chunks, 0, 64, PreviewStorage.FLAG_INTERSECT, (pos, y) -> {
                 final SamplingTier tier = samplingTier;
                 return bindTier(new SlowIntersectionWorkUnit(this, tier.sampler(), sampleUtils, pos, previewData, yMin(), yMax(), Y_BLOCK_STRIDE), tier);
             });
@@ -1493,10 +1634,10 @@ public class WorkManager {
         // Now sample adjacent levels
         if (config.backgroundSampleVertChunk && !config.buildFullVertChunk && !deferDetailLayers) {
             for (int y : genAdjacentYLevels(topLeftBlock.getY())) {
-                if (shouldEarlyAbortQueuing || epochSnapshot != sessionEpoch.get()) {
+                if (!pass.active()) {
                     break;
                 }
-                units += queueForLevel(chunks, y, 4096, PreviewStorage.FLAG_BIOME, this::workUnitFactory);
+                units += queueForLevel(pass, chunks, y, 4096, PreviewStorage.FLAG_BIOME, this::workUnitFactory, biomeRequiredLevel());
             }
         }
 
@@ -1549,9 +1690,10 @@ public class WorkManager {
         if (storage == null || tier.prerequisite() == null) {
             return true;
         }
+        // Full-column units mark their primary biome section at Y=0, not at the viewed Y.
         return storage.isChunkSampledAtLeast(
                 QuartPos.fromSection(pos.x),
-                QuartPos.fromBlock(y),
+                QuartPos.fromBlock(config.buildFullVertChunk ? 0 : y),
                 QuartPos.fromSection(pos.z),
                 PreviewStorage.FLAG_BIOME,
                 tier.prerequisite()
@@ -1601,10 +1743,6 @@ public class WorkManager {
         return ys;
     }
 
-    private boolean shouldContinueQueuing(long epochSnapshot) {
-        return !shouldEarlyAbortQueuing && epochSnapshot == sessionEpoch.get();
-    }
-
     /**
      * Chunk keys (packed) of the units in in-flight (unfinished, non-cancelled)
      * batches whose layer flag and y level match the level being queued.
@@ -1639,7 +1777,8 @@ public class WorkManager {
                     // or its y level is no longer queued) must not block
                     // re-queueing: the chunk is unsampled, and if the viewport
                     // comes back over it the next pass has to submit it again.
-                    if (!unit.isCanceled() && unit.flags() == flag && unit.y() == probeY) {
+                    if (!unit.isCanceled() && !unit.isSubstituteSampling()
+                            && unit.flags() == flag && unit.y() == probeY) {
                         keys.add(unit.chunk().toLong());
                     }
                 }
@@ -1648,7 +1787,40 @@ public class WorkManager {
         return keys;
     }
 
-    private int queueForLevel(List<ChunkPos> chunks, int y, int maxBatchSize, long flag, BiFunction<ChunkPos, Integer, WorkUnit> workUnitFactoryFunc) {
+    /** Estimate-only in-flight probe, separate from the exact height queue. */
+    private LongOpenHashSet collectInflightEstimates() {
+        final LongOpenHashSet keys = new LongOpenHashSet();
+        synchronized (currentBatches) {
+            for (WorkBatch batch : currentBatches) {
+                if (batch.isFinished() || batch.isCanceled()) continue;
+                for (WorkUnit unit : batch.workUnits) {
+                    if (!unit.isCanceled() && unit.isSubstituteSampling()
+                            && unit.flags() == PreviewStorage.FLAG_HEIGHT && unit.y() == 0) {
+                        keys.add(unit.chunk().toLong());
+                    }
+                }
+            }
+        }
+        return keys;
+    }
+
+    int queueForLevel(QueuePass pass, List<ChunkPos> chunks, int y, int maxBatchSize, long flag,
+                      BiFunction<ChunkPos, Integer, WorkUnit> workUnitFactoryFunc) {
+        // Detail layers (structures, heightmap, intersections) are only ever
+        // filled at their target density; the staged fill drives the biome
+        // layer alone.
+        return queueForLevel(pass, chunks, y, maxBatchSize, flag, workUnitFactoryFunc, FillLevel.FULL);
+    }
+
+    int queueForLevel(QueuePass pass, List<ChunkPos> chunks, int y, int maxBatchSize, long flag,
+                      BiFunction<ChunkPos, Integer, WorkUnit> workUnitFactoryFunc, FillLevel required) {
+        return queueForLevel(pass, chunks, y, maxBatchSize, flag, workUnitFactoryFunc, required, false);
+    }
+
+    int queueForLevel(QueuePass pass, List<ChunkPos> chunks, int y, int maxBatchSize, long flag,
+                      BiFunction<ChunkPos, Integer, WorkUnit> workUnitFactoryFunc, FillLevel required,
+                      boolean visibleBiomes) {
+        if (!pass.active()) return 0;
         WorkUnit[] toQueue = new WorkUnit[chunks.size()];
         int size = 0;
         // Chunks already being sampled by a retained in-flight batch (same
@@ -1659,7 +1831,7 @@ public class WorkManager {
         final int probeY = config.buildFullVertChunk ? 0 : y;
         final LongOpenHashSet inflight = collectInflightChunks(flag, probeY);
         // No completedSynchro here: the probe below is a read-only storage
-        // lookup (isChunkSampled never creates blocks or sections), and units
+        // lookup (isChunkSampledAtLeast never creates blocks or sections), and units
         // are only constructed on a probe miss, outside any lock.  The old
         // code held completedSynchro while constructing units, which itself
         // takes section monitors, so dropping the outer lock cannot introduce
@@ -1671,15 +1843,17 @@ public class WorkManager {
         // probe at 0 when full-vertical batching is enabled.  Every other call
         // site passes y == 0 or builds layer units anchored at y.
         for (ChunkPos chunkPos : chunks) {
-            // Cheap read-only probe: skip chunks whose layer was already fully
-            // sampled, without constructing a WorkUnit (its constructor does
-            // storage.section4: layer-map monitor + PreviewBlock monitor +
-            // possible section creation).
-            if (previewStorage.isChunkSampled(
+            if (!pass.active()) return 0;
+            // Cheap read-only probe: skip chunks that already reached the
+            // completion level this pass needs, without constructing a
+            // WorkUnit (its constructor does storage.section4: layer-map
+            // monitor + PreviewBlock monitor + possible section creation).
+            if (previewStorage.isChunkSampledAtLeast(
                     QuartPos.fromSection(chunkPos.x),
                     QuartPos.fromBlock(probeY),
                     QuartPos.fromSection(chunkPos.z),
-                    flag
+                    flag,
+                    required
             )) {
                 continue;
             }
@@ -1694,18 +1868,12 @@ public class WorkManager {
             toQueue[size++] = workUnit;
         }
 
-        if (size == 0) {
+        if (size == 0 || !pass.active()) {
             return 0;
         }
 
-        // Viewport-center spiral sort: sample chunks nearest the viewport
-        // center first, expanding outward in a square spiral pattern.  This
-        // makes the map appear to load 2-3x faster from the user's perspective,
-        // since the most visually important area (center) is filled first.
-        //
-        // Instead of a per-tile priority queue (which has O(log n) enqueue cost
-        // and requires Comparable wrappers), we do a single O(n log n) sort
-        // upfront with band-level randomization for load balancing.
+        // Sort once around the center of the missing chunks. On a differential
+        // queue this can be the newly exposed edge, not the viewport center.
         if (size > 2) {
             // Compute viewport center from chunk positions
             long sumX = 0, sumZ = 0;
@@ -1732,32 +1900,37 @@ public class WorkManager {
             });
         }
 
-        // Batch to reduce threading overhead.
-        // Old formula: Math.max(8, Math.min(maxBatchSize, size / 4096))
-        // For typical previews (100-400 chunks) size/4096 = 0, so batch was
-        // always 8, creating excessive small batches and scheduling overhead.
-        // New formula: aim for ~2 batches per thread, with a minimum of 16
-        // and a maximum of maxBatchSize.  This reduces the number of
-        // Future objects and executor scheduling overhead by 2-4x.
-        int batchSize = maxBatchSize == 1 ? 1 : Math.max(16, Math.min(maxBatchSize, size / Math.max(1, config.numThreads() * 2)));
-        WorkBatch[] batches = new WorkBatch[batchSize == 1 ? size : (size / batchSize) + 1];
-        if (batchSize > 1) {
-            int batchIdx = 0;
-            batches[batchIdx] = new WorkBatch(new ArrayList<>(batchSize), completedSynchro, previewData);
-            for (int i = 0; i < size; ++i) {
-                batches[batchIdx].workUnits.add(toQueue[i]);
-                if (batches[batchIdx].workUnits.size() >= batchSize) {
-                    batches[++batchIdx] = new WorkBatch(new ArrayList<>(batchSize), completedSynchro, previewData);
-                }
+        if (!pass.active()) return 0;
+        // A worker publishes only after its entire batch finishes. Give the visible
+        // biome layer one short center-first wave, then resume throughput-sized
+        // batches. Background levels and single-region work keep their old sizes.
+        final int threads = Math.max(1, config.numThreads());
+        final int batchSize = maxBatchSize == 1 ? 1 : Math.max(16, Math.min(maxBatchSize, size / (threads * 2)));
+        final int firstSize = 16;
+        final int firstBatches = visibleBiomes && batchSize > firstSize ? threads : 0;
+        final int remaining = size - firstBatches * firstSize;
+        // Spread the tail across up to eight waves for load balancing. Keep
+        // at least 16 units per batch unless the caller's hard cap requires more batches.
+        final int tailBatches = firstBatches == 0 ? (remaining - 1) / batchSize + 1
+                : Math.max(Math.min(threads * 8, remaining / firstSize), (remaining - 1) / maxBatchSize + 1);
+        final WorkBatch[] batches = new WorkBatch[firstBatches + tailBatches];
+        int offset = 0;
+        for (int i = 0; i < batches.length; ++i) {
+            final int count = firstBatches == 0 ? Math.min(size - offset, batchSize)
+                    : i < firstBatches ? firstSize : (size - offset - 1) / (batches.length - i) + 1;
+            if (batchSize == 1) {
+                batches[i] = new WorkBatch(List.of(toQueue[offset]), completedSynchro, previewData);
+            } else {
+                final List<WorkUnit> units = new ArrayList<>(count);
+                for (int j = 0; j < count; ++j) units.add(toQueue[offset + j]);
+                batches[i] = new WorkBatch(units, completedSynchro, previewData);
             }
-        } else {
-            for (int i = 0; i < size; ++i) {
-                batches[i] = new WorkBatch(List.of(toQueue[i]), completedSynchro, previewData);
-            }
+            offset += count;
         }
 
-        // Submit and store
-        final long epochAtQueue = sessionEpoch.get();
+        if (!pass.active()) return 0;
+        // Only abandon local work. Once submission starts, register every accepted
+        // batch so differential cancellation and in-flight probes can see it.
         // Write-side staleness guard: batches capture the epoch at queue time
         // and refuse to write results that outlive their worldgen context.
         // Attached BEFORE submission so no task can ever run with the guard
@@ -1765,7 +1938,7 @@ public class WorkManager {
         // and so the submit happens-before edge publishes the supplier to
         // the worker thread.
         for (WorkBatch batch : batches) {
-            batch.attachEpochGuard(sessionEpoch::get, epochAtQueue);
+            batch.attachEpochGuard(sessionEpoch::get, pass.epoch);
             // A batch carrying any staged unit is invalidated together with
             // its stage: the guard captures the tier epoch frozen in the unit
             // itself, so a batch whose units were bound before the stage
@@ -1780,42 +1953,124 @@ public class WorkManager {
                 }
             }
         }
-        synchronized (futures) {
-            // Guard against executor being shut down between the isShutdown()
-            // check in queueRange() and this submit call.  This can happen when
-            // cancel() runs on the render thread while the queue thread is in
-            // the middle of queueForLevel().
-            if (executorService == null || executorService.isShutdown()) {
-                return 0;
-            }
-            for (WorkBatch batch : batches) {
-                // Layer rank from the batch's first unit: biome batches (the
-                // layer the visible map waits for) dequeue ahead of background
-                // batches already sitting in the queue; the sequence number
-                // keeps same-rank batches FIFO so the spiral order survives.
-                // An empty trailing batch (size divisible by the batch size)
-                // ranks as background and completes instantly.
-                final long flags = batch.workUnits.isEmpty() ? 0L : batch.workUnits.get(0).flags();
-                futures.add(executorService.submit(
-                        new PrioritizedWorkTask(workLayerRank(flags), workerSubmitSeq.getAndIncrement(), batch::process)));
-            }
-        }
-        synchronized (currentBatches) {
-            currentBatches.addAll(Arrays.asList(batches));
-            // Close the zombie window: teardown (cancel/suspend) can run
-            // between this batch's submit and this addAll — it cleared the
-            // list before the batch landed in it and cancelled the future, so
-            // process() will never run and neither isFinished nor isCanceled
-            // would ever flip.  Cancel the batch here so the next pass evicts
-            // it instead of treating it as in-flight forever.
-            if (executorService == null || executorService.isShutdown()) {
-                for (WorkBatch batch : batches) {
-                    batch.cancel();
+        ExecutorService submittedExecutor = null;
+        int accepted = 0;
+        try {
+            synchronized (futures) {
+                // Capture the pool identity so a suspend/resume between submit and
+                // registration cannot leave a canceled old-pool batch in-flight.
+                submittedExecutor = executorService;
+                if (submittedExecutor == null || submittedExecutor.isShutdown() || !pass.active()) {
+                    return 0;
                 }
+                for (WorkBatch batch : batches) {
+                    // Layer rank and sequence preserve layer priority and spiral order.
+                    final long flags = batch.workUnits.get(0).flags();
+                    final Future<?> future = submittedExecutor.submit(
+                            new PrioritizedWorkTask(workLayerRank(flags), workerSubmitSeq.getAndIncrement(), batch::process));
+                    ++accepted;
+                    futures.add(future);
+                }
+            }
+        } finally {
+            // Also track a partially accepted prefix; let the original submit failure
+            // reach the wrapper. Never acquire currentBatches while holding futures.
+            if (accepted > 0) {
+                registerSubmittedBatches(pass, submittedExecutor, Arrays.asList(batches).subList(0, accepted));
             }
         }
 
         return size;
+    }
+
+    /** Region-clustered prefill, same priority as heights but submitted before the exact pass. */
+    int queueEstimateLevel(QueuePass pass, List<ChunkPos> chunks, int numChunks) {
+        if (!pass.active()) return 0;
+        if (chunks.isEmpty()) return 0;
+        final SamplingTier tier = samplingTier;
+        final LongOpenHashSet inflight = collectInflightEstimates();
+        final List<ChunkPos> ordered = new ArrayList<>(chunks.size());
+        long sumX = 0, sumZ = 0;
+        for (ChunkPos pos : chunks) {
+            if (!pass.active()) return 0;
+            if (inflight.contains(pos.toLong())
+                    || previewStorage.isChunkSampled(QuartPos.fromSection(pos.x), 0,
+                            QuartPos.fromSection(pos.z), PreviewStorage.FLAG_HEIGHT)
+                    || previewStorage.isChunkEstimatedAt(QuartPos.fromSection(pos.x),
+                            QuartPos.fromSection(pos.z), tier.level())) continue;
+            ordered.add(pos);
+            sumX += pos.x;
+            sumZ += pos.z;
+        }
+        if (ordered.isEmpty()) return 0;
+        final int centerX = (int) (sumX / ordered.size());
+        final int centerZ = (int) (sumZ / ordered.size());
+        ordered.sort((a, b) -> compareEstimateRegions(a, b, centerX, centerZ));
+        final List<WorkBatch> batches = new ArrayList<>();
+        List<WorkUnit> current = null;
+        int lastRegionX = Integer.MIN_VALUE, lastRegionZ = Integer.MIN_VALUE;
+        for (ChunkPos pos : ordered) {
+            if (!pass.active()) return 0;
+            int rx = Math.floorDiv(pos.x, ESTIMATE_REGION_CHUNKS);
+            int rz = Math.floorDiv(pos.z, ESTIMATE_REGION_CHUNKS);
+            if (current == null || current.size() >= 4 || rx != lastRegionX || rz != lastRegionZ) {
+                if (current != null) batches.add(new WorkBatch(current, completedSynchro, previewData));
+                current = new ArrayList<>(4);
+                lastRegionX = rx;
+                lastRegionZ = rz;
+            }
+            current.add(bindTier(new SurfaceEstimateWorkUnit(this, tier.sampler(), sampleUtils,
+                    pos, numChunks, previewData), tier));
+        }
+        // WorkBatch snapshots its task group in the constructor, after the last anchor is added.
+        if (current != null) batches.add(new WorkBatch(current, completedSynchro, previewData));
+        ExecutorService submittedExecutor = null;
+        int accepted = 0;
+        try {
+            synchronized (futures) {
+                submittedExecutor = executorService;
+                if (submittedExecutor == null || submittedExecutor.isShutdown() || !pass.active()) return 0;
+                for (WorkBatch batch : batches) {
+                    batch.attachEpochGuard(sessionEpoch::get, pass.epoch);
+                    if (!tier.finalStage()) batch.attachTierGuard(dragTierEpoch::get, tier.epoch());
+                    final Future<?> future = submittedExecutor.submit(new PrioritizedWorkTask(
+                            workLayerRank(PreviewStorage.FLAG_HEIGHT), workerSubmitSeq.getAndIncrement(), batch::process));
+                    ++accepted;
+                    futures.add(future);
+                }
+            }
+        } finally {
+            if (accepted > 0) {
+                registerSubmittedBatches(pass, submittedExecutor, batches.subList(0, accepted));
+            }
+        }
+        return ordered.size();
+    }
+
+    /** Called only after releasing futures, including when a later submit fails. */
+    private void registerSubmittedBatches(QueuePass pass, ExecutorService submittedExecutor,
+                                          List<WorkBatch> batches) {
+        synchronized (currentBatches) {
+            currentBatches.addAll(batches);
+            // Suspend preserves the epoch but replaces pools; an in-place rebuild
+            // preserves pools but advances the epoch. Both invalidate late registration.
+            if (!pass.current() || submittedExecutor.isShutdown()) {
+                batches.forEach(WorkBatch::cancel);
+            }
+        }
+    }
+
+    private static int compareEstimateRegions(ChunkPos a, ChunkPos b, int centerX, int centerZ) {
+        int cx = Math.floorDiv(centerX, ESTIMATE_REGION_CHUNKS);
+        int cz = Math.floorDiv(centerZ, ESTIMATE_REGION_CHUNKS);
+        int ax = Math.floorDiv(a.x, ESTIMATE_REGION_CHUNKS), az = Math.floorDiv(a.z, ESTIMATE_REGION_CHUNKS);
+        int bx = Math.floorDiv(b.x, ESTIMATE_REGION_CHUNKS), bz = Math.floorDiv(b.z, ESTIMATE_REGION_CHUNKS);
+        int distance = Integer.compare(Math.max(Math.abs(ax - cx), Math.abs(az - cz)),
+                Math.max(Math.abs(bx - cx), Math.abs(bz - cz)));
+        if (distance != 0) return distance;
+        if (ax != bx) return Integer.compare(ax, bx);
+        if (az != bz) return Integer.compare(az, bz);
+        return a.x != b.x ? Integer.compare(a.x, b.x) : Integer.compare(a.z, b.z);
     }
 
     private List<Integer> genAdjacentYLevels(int y) {
@@ -1889,7 +2144,7 @@ public class WorkManager {
      */
     public int activeBatchCount() {
         synchronized (currentBatches) {
-            return (int) currentBatches.stream().filter(b -> !b.isCanceled()).count();
+            return (int) currentBatches.stream().filter(b -> !b.isCanceled() && !b.isFinished()).count();
         }
     }
 
@@ -1899,7 +2154,7 @@ public class WorkManager {
     public int activeWorkUnitCount() {
         synchronized (currentBatches) {
             return currentBatches.stream()
-                    .filter(b -> !b.isCanceled())
+                    .filter(b -> !b.isCanceled() && !b.isFinished())
                     .mapToInt(b -> b.workUnits.size())
                     .sum();
         }

@@ -5,9 +5,9 @@ package caeruleusTait.world.preview.domain.ui;
  */
 public enum PageCategory {
     GENERAL,
-    CACHE,
-    RESOLUTION,
+    WORLD,
+    MAP_STYLE,
     HEIGHTMAP,
-    DIMENSION,
-    BIOME
+    RESOLUTION,
+    CACHE
 }

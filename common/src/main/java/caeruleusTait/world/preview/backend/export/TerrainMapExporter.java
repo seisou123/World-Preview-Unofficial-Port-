@@ -2,6 +2,7 @@ package caeruleusTait.world.preview.backend.export;
 
 import caeruleusTait.world.preview.backend.terrain.ContourRenderer;
 import net.minecraft.core.Holder;
+import net.minecraft.util.Mth;
 import net.minecraft.world.level.biome.Biome;
 import org.jetbrains.annotations.Nullable;
 
@@ -40,8 +41,8 @@ import static caeruleusTait.world.preview.WorldPreview.LOGGER;
  * Core terrain map exporter.
  * <p>
  * Unlike TFC's stripe-based parallel sampling, this uses a tile-based parallel strategy:
- * The export image is split into square tiles, each sampled and classified by a worker thread,
- * and the main thread assembles tile results in completion order.
+ * The export image is split into square tiles; each worker writes its disjoint image rectangle,
+ * and the coordinator collects local statistics before consuming the completed image.
  * </p>
  * <p>
  * Unlike TFC's custom BinaryIndexedPngWriter (1-bit indexed PNG),
@@ -487,8 +488,9 @@ public final class TerrainMapExporter {
      * supplied, real heights win and the metadata records the height source
      * per pixel set. {@code biomeFacts == null} keeps the pure noise-sampling
      * behavior; when supplied, pixels whose chunk completed preview sampling
-     * reuse the storage's biome id instead of re-sampling (fact hits count as
-     * estimated heights in the metadata, matching the estimate fallback).
+     * reuse the storage's biome id instead of re-sampling. Biome fact hits
+     * supply only the fallback height estimate; they never override a real
+     * height or change whether that height counts as a direct probe answer.
      *
      * @param yMin lowest world Y of the dimension; heights are stored relative to it
      * @param yMax highest world Y of the dimension (exclusive upper sampling bound)
@@ -559,7 +561,7 @@ public final class TerrainMapExporter {
                     TileTask task = new TileTask(tx, ty, Math.min(TILE_SIZE, width - tx),
                             Math.min(TILE_SIZE, height - ty));
                     inFlight.add(completions.submit(() -> sampleTile(task, spec, sampler, colorSource,
-                            heightProbe, biomeFacts, heightsRequested, yMin, ySpan, taskCancelled, progress)));
+                            heightProbe, biomeFacts, colors, heights, width, yMin, ySpan, taskCancelled, progress)));
                     submitted++;
                 }
                 Future<TileResult> ready;
@@ -571,17 +573,12 @@ public final class TerrainMapExporter {
                 }
                 if (ready == null) continue;
                 inFlight.remove(ready);
+                // Every successful get publishes that tile's writes. Only after all
+                // tiles finish may the coordinator read or modify the whole image.
                 TileResult tile = await(ready);
                 realHeightPixels += tile.realHeightCount;
                 for (int i = 0; i < statCounts.length; i++) {
                     statCounts[i] += tile.statCounts[i];
-                }
-                for (int row = 0; row < tile.rowCount; row++) {
-                    int target = (tile.startY + row) * width + tile.startX;
-                    System.arraycopy(tile.pixels, row * tile.tileWidth, colors, target, tile.tileWidth);
-                    if (heights != null) {
-                        System.arraycopy(tile.heights, row * tile.tileWidth, heights, target, tile.tileWidth);
-                    }
                 }
                 collected++;
             }
@@ -777,14 +774,15 @@ public final class TerrainMapExporter {
             TerrainColorSource colorSource,
             @Nullable HeightProbe heightProbe,
             @Nullable BiomeFacts biomeFacts,
-            boolean heightsRequested,
+            int[] colors,
+            @Nullable short[] heights,
+            int imageWidth,
             int yMin,
             int ySpan,
             BooleanSupplier cancelled,
             LongConsumer progress
     ) {
-        int[] pixels = new int[task.tileWidth * task.tileHeight];
-        short[] heights = heightsRequested ? new short[task.tileWidth * task.tileHeight] : null;
+        final boolean heightsRequested = heights != null;
         int realHeightCount = 0;
         long[] statCounts = new long[colorSource.bucketCount()];
         int minBlockX = spec.minBlockX();
@@ -820,17 +818,52 @@ public final class TerrainMapExporter {
         // sampler is absent or declines. Never invoked when no consumer reads
         // the height field. With heightSampleStride > 1 the sweep covers a
         // coarse grid (every stride-th pixel) and the per-pixel heights are
-        // interpolated from it -- an explicit quality/speed dial, so only the
-        // exact grid nodes count as real heights in the metadata.
+        // interpolated from it -- an explicit quality/speed dial. A successful
+        // batch counts only known output lattice nodes as direct real heights,
+        // never its halo or interpolated values. Scalar fallback queries each
+        // output pixel directly, so every non-null scalar answer counts,
+        // independently of stride. Neither count measures probe work nor the
+        // number of pixels with some real-height interpolation support.
         final int stride = heightsRequested ? Math.max(1, spec.heightSampleStride()) : 1;
-        final int gridWidth = (task.tileWidth + stride - 1) / stride;
-        final int gridHeight = (task.tileHeight + stride - 1) / stride;
+        // One lattice for the entire export, not one per tile. Include the next
+        // right/bottom support node even when it belongs to the neighbouring
+        // tile; otherwise each tile's last stride-1 pixels become a plateau.
+        // For strides that do not divide TILE_SIZE, begin at the preceding
+        // global node too. Ordinarily clamp only at the image's last node.
+        int gridStartX = task.startX / stride;
+        int gridStartZ = task.startY / stride;
+        int gridEndX = Math.min((spec.imageWidth() - 1) / stride,
+                (task.startX + task.tileWidth + stride - 2) / stride);
+        int gridEndZ = Math.min((spec.imageHeight() - 1) / stride,
+                (task.startY + task.tileHeight + stride - 2) / stride);
+        // A legal output tile can still have a preceding/right/bottom support
+        // node outside int block space. Trim the lattice's index range, never
+        // clamp node coordinates (which would duplicate/move lattice nodes).
+        // Extend the first/last legal node at that boundary, just as at the
+        // image tail. Use mathematical origins: minBlockX/Z may already wrap
+        // in a request whose output extent itself crosses the int boundary.
+        // Such invalid output tiles retain their legacy path; fixing/rejecting
+        // those requests is separate from preserving this legal tile's batch.
+        long originX = (long) spec.centerX() - spec.coverageRadius();
+        long originZ = (long) spec.centerZ() - spec.coverageRadius();
+        if (legalOutputAxis(originX, task.startX, task.tileWidth, bpp)
+                && legalOutputAxis(originZ, task.startY, task.tileHeight, bpp)) {
+            long step = (long) bpp * stride;
+            gridStartX = (int) Math.max(gridStartX, -Math.floorDiv(originX - Integer.MIN_VALUE, step));
+            gridStartZ = (int) Math.max(gridStartZ, -Math.floorDiv(originZ - Integer.MIN_VALUE, step));
+            gridEndX = (int) Math.min(gridEndX, Math.floorDiv(Integer.MAX_VALUE - originX, step));
+            gridEndZ = (int) Math.min(gridEndZ, Math.floorDiv(Integer.MAX_VALUE - originZ, step));
+        }
+        final int gridWidth = gridEndX - gridStartX + 1;
+        final int gridHeight = gridEndZ - gridStartZ + 1;
         int[] batchHeights = null;
-        if (heightsRequested && heightProbe instanceof BatchHeightProbe batch) {
+        if (heightsRequested && gridWidth > 0 && gridHeight > 0
+                && heightProbe instanceof BatchHeightProbe batch) {
             int[] filled = new int[gridWidth * gridHeight];
             java.util.Arrays.fill(filled, Integer.MIN_VALUE);
             try {
-                batch.fillGrid(tileMinBlockX, tileMinBlockZ, bpp * stride,
+                batch.fillGrid(minBlockX + gridStartX * stride * bpp,
+                        minBlockZ + gridStartZ * stride * bpp, bpp * stride,
                         gridWidth, gridHeight, filled, cancelled);
                 batchHeights = filled;
             } catch (CancellationException e) {
@@ -873,11 +906,15 @@ public final class TerrainMapExporter {
             int pixelZ = task.startY + row;
             int blockZ = minBlockZ + pixelZ * bpp;
             int rowOffset = row * task.tileWidth;
+            // Probe/band indices stay tile-local. Only finalized pixels go to
+            // the disjoint output rectangle, never a height grid's halo.
+            final int imageRowOffset = pixelZ * imageWidth + task.startX;
             final int quartRowBase = memoQuarts ? ((blockZ >> 2) - quartBaseZ) * quartCols : 0;
 
             for (int col = 0; col < task.tileWidth; col++) {
                 int pixelX = task.startX + col;
                 int blockX = minBlockX + pixelX * bpp;
+                final int imageIndex = imageRowOffset + col;
 
                 // Real sampled height wins; estimation is the explicit fallback.
                 // Probed before the biome lookup so the storage fast path below
@@ -887,7 +924,8 @@ public final class TerrainMapExporter {
                     if (batchHeights != null) {
                         realHeight = stride == 1
                                 ? orUnknown(batchHeights[rowOffset + col])
-                                : interpolateCoarse(batchHeights, gridWidth, gridHeight, stride, col, row);
+                                : interpolateCoarse(batchHeights, gridWidth, gridHeight, stride,
+                                        pixelX - gridStartX * stride, pixelZ - gridStartZ * stride);
                     } else if (heightProbe != null) {
                         try {
                             realHeight = heightProbe.heightAt(blockX, blockZ);
@@ -906,8 +944,8 @@ public final class TerrainMapExporter {
                 // this column when its chunk completed sampling for the same
                 // worldgen context. The resolver rejects unknown ids; anything
                 // else (unsampled chunk, misaligned id) falls through to the
-                // noise sampler unchanged. Fact hits count as estimated heights
-                // in the metadata, matching the estimate fallback below.
+                // noise sampler unchanged. Facts provide only the estimate
+                // fallback; real-height counting is independent of biome source.
                 if (biomeFacts != null) {
                     Short stored = null;
                     if (storedBand != null) {
@@ -931,24 +969,25 @@ public final class TerrainMapExporter {
                     if (stored != null && biomeFacts.resolver().known(stored)) {
                         if (heightsRequested) {
                             if (realHeight != null) {
-                                // Interpolated coarse values fill non-node pixels;
-                                // the node test only gates the metadata counter.
+                                // Interpolated batch values fill non-node pixels
+                                // but do not count as direct real heights. Every
+                                // successful scalar answer does, even off-lattice.
                                 // Writing the estimate here instead would embed
                                 // biome-constant plateaus (plains 70, ocean 50)
                                 // under real node values, and every node/plateau
                                 // gap straddles a minor contour level -- the
                                 // lattice-locked checkerboard of spurious lines.
-                                if (exactHeightNode(stride, col, row)) {
+                                if (batchHeights == null || exactHeightNode(stride, pixelX, pixelZ)) {
                                     realHeightCount++;
                                 }
-                                heights[rowOffset + col] = toHeightFieldOffset(realHeight, yMin, ySpan);
+                                heights[imageIndex] = toHeightFieldOffset(realHeight, yMin, ySpan);
                             } else {
-                                heights[rowOffset + col] = toHeightFieldOffset(
+                                heights[imageIndex] = toHeightFieldOffset(
                                         biomeFacts.resolver().estimatedHeight(stored), yMin, ySpan);
                             }
                         }
                         long style = colorSource.resolveId(stored);
-                        pixels[rowOffset + col] = TerrainColorSource.argbOf(style);
+                        colors[imageIndex] = TerrainColorSource.argbOf(style);
                         int storedBucket = TerrainColorSource.bucketOf(style);
                         if (storedBucket >= 0) {
                             statCounts[storedBucket]++;
@@ -984,14 +1023,15 @@ public final class TerrainMapExporter {
                 long style = styleMemo.resolve(colorSource, biomeHolder);
                 if (heightsRequested) {
                     if (realHeight != null) {
-                        // Same contract as the storage fast path: interpolated
-                        // coarse values fill non-node pixels, the node test only
-                        // gates the metadata counter, and the estimate covers
-                        // only pixels whose coarse neighborhood holds no data.
-                        if (exactHeightNode(stride, col, row)) {
+                        // Same contract as the storage fast path: scalar
+                        // answers and known batch output nodes count as direct
+                        // real heights; interpolated values still fill the field
+                        // without increasing that count. Only absent data uses
+                        // the estimate.
+                        if (batchHeights == null || exactHeightNode(stride, pixelX, pixelZ)) {
                             realHeightCount++;
                         }
-                        heights[rowOffset + col] = toHeightFieldOffset(realHeight, yMin, ySpan);
+                        heights[imageIndex] = toHeightFieldOffset(realHeight, yMin, ySpan);
                     } else {
                         int estimate = TerrainColorSource.estimatedHeightOf(style);
                         if (estimate == TerrainColorSource.NO_ESTIMATE) {
@@ -999,11 +1039,11 @@ public final class TerrainMapExporter {
                             // estimate slot; 0 matches the old null fallback.
                             estimate = 0;
                         }
-                        heights[rowOffset + col] = toHeightFieldOffset(estimate, yMin, ySpan);
+                        heights[imageIndex] = toHeightFieldOffset(estimate, yMin, ySpan);
                     }
                 }
 
-                pixels[rowOffset + col] = TerrainColorSource.argbOf(style);
+                colors[imageIndex] = TerrainColorSource.argbOf(style);
                 int holderBucket = TerrainColorSource.bucketOf(style);
                 if (holderBucket >= 0) {
                     statCounts[holderBucket]++;
@@ -1019,8 +1059,13 @@ public final class TerrainMapExporter {
         // checks stay per row so cancel latency stays <= one row.
         progress.accept((long) task.tileWidth * task.tileHeight);
 
-        return new TileResult(task.startX, task.startY, task.tileWidth, task.tileHeight, pixels, heights, realHeightCount,
-                statCounts);
+        return new TileResult(realHeightCount, statCounts);
+    }
+
+    /** Whether this tile's output columns (not its optional halo) fit in int block space. */
+    private static boolean legalOutputAxis(long origin, int start, int length, int bpp) {
+        return origin + (long) start * bpp >= Integer.MIN_VALUE
+                && origin + (long) (start + length - 1) * bpp <= Integer.MAX_VALUE;
     }
 
     /** Integer.MIN_VALUE maps to "no height" so the estimate covers the pixel. */
@@ -1029,9 +1074,9 @@ public final class TerrainMapExporter {
         return batched != Integer.MIN_VALUE ? batched : null;
     }
 
-    /** Whether a pixel sits exactly on the coarse grid (its height is real, not interpolated). */
-    private static boolean exactHeightNode(int stride, int col, int row) {
-        return stride == 1 || (col % stride == 0 && row % stride == 0);
+    /** Output pixels on the global lattice count once; support-only halo nodes never enter this loop. */
+    private static boolean exactHeightNode(int stride, int pixelX, int pixelZ) {
+        return stride == 1 || (pixelX % stride == 0 && pixelZ % stride == 0);
     }
 
     /**
@@ -1043,6 +1088,11 @@ public final class TerrainMapExporter {
     @Nullable
     private static Integer interpolateCoarse(int[] coarse, int gridWidth, int gridHeight,
                                              int stride, int col, int row) {
+        // At an int boundary the tile may extend past its trimmed support
+        // range on either side. Extend that edge node without inventing a
+        // clamped block-space sample or extrapolating missing heights.
+        col = Mth.clamp(col, 0, (gridWidth - 1) * stride);
+        row = Mth.clamp(row, 0, (gridHeight - 1) * stride);
         final int gx = col / stride;
         final int gz = row / stride;
         final int gx1 = Math.min(gx + 1, gridWidth - 1);
@@ -1220,6 +1270,15 @@ public final class TerrainMapExporter {
 
 
 
+    /**
+     * {@code realHeightPixels} counts output pixels answered directly by the
+     * height probe: known batch lattice nodes plus successful scalar answers.
+     * It excludes interpolation/edge extension and support-only halo samples,
+     * not just biome estimates. Thus {@code mixed} can include an entirely
+     * real-supported but interpolated field; it does not imply an estimate was
+     * used. The ratio is direct-answer coverage, not sampled support-point work
+     * or the fraction of outputs derived from any real-height support.
+     */
     private static String buildMetadata(TerrainExportSpec spec, int width, int height, String timestamp,
                                         boolean heightsRequested, boolean heightProbeSupplied,
                                         int realHeightPixels,
@@ -1303,9 +1362,8 @@ public final class TerrainMapExporter {
     /** Tile sampling task descriptor. */
     private record TileTask(int startX, int startY, int tileWidth, int tileHeight) {}
 
-    /** Tile sampling result. */
-    private record TileResult(int startX, int startY, int tileWidth, int rowCount, int[] pixels, short[] heights,
-                              int realHeightCount, long[] statCounts) {}
+    /** Tile-local statistics; pixel channels were written directly to the image. */
+    private record TileResult(int realHeightCount, long[] statCounts) {}
 
     /**
      * Thread-confined per-tile memo of quart-column biome holders. The

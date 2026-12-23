@@ -59,32 +59,65 @@ public abstract class AbstractSettingsPage extends ConfigurablePage implements S
 
     // ---- Shared widget creation helpers ----
 
+    private static final int FORM_GAP = 10;
+    private static final int STACKED_LABEL_SPACE = 18;
+    private static final int MIN_INLINE_CONTROL_WIDTH = 70;
+
+    /** Adds a section heading and returns the top of its first control. */
+    protected int addSection(int x, int y, ScreenRectangle area, Component title) {
+        int headingY = y + 6;
+        widgets.add(new StringWidget(x, headingY, contentWidth(area, x), 14,
+                title.copy().withStyle(style -> style.withColor(SettingsTheme.PRIMARY_LIGHT & 0xFFFFFF)),
+                Minecraft.getInstance().font).alignLeft());
+        return headingY + 17;
+    }
+
+    private boolean stackedForm(ScreenRectangle area, int x) {
+        return contentWidth(area, x) < SettingsTheme.LABEL_WIDTH + FORM_GAP + MIN_INLINE_CONTROL_WIDTH;
+    }
+
+    protected int formLabelWidth(ScreenRectangle area, int x) {
+        return stackedForm(area, x) ? contentWidth(area, x) : SettingsTheme.LABEL_WIDTH;
+    }
+
+    protected int formLabelHeight(ScreenRectangle area, int x) {
+        return stackedForm(area, x) ? STACKED_LABEL_SPACE : SettingsTheme.ROW_HEIGHT;
+    }
+
+    protected int formControlX(ScreenRectangle area, int x) {
+        return stackedForm(area, x) ? x : x + SettingsTheme.LABEL_WIDTH + FORM_GAP;
+    }
+
+    protected int formControlY(ScreenRectangle area, int x, int y) {
+        return stackedForm(area, x) ? y + STACKED_LABEL_SPACE : y;
+    }
+
+    protected int formRowHeight(ScreenRectangle area, int x) {
+        return formControlY(area, x, 0) + SettingsTheme.ROW_HEIGHT + SettingsTheme.ROW_VSPACE;
+    }
+
     /**
      * Adds a checkbox row at the given position.
      *
      * @param x the x coordinate
      * @param y the y coordinate
+     * @param area the content area used to fit the label
      * @param label the checkbox label
      * @param value the initial checked state
      * @param onSave callback invoked when the checkbox state changes
      * @return the y coordinate (unchanged; caller advances y manually)
      */
-    protected int addCheckboxRow(int x, int y, Component label, boolean value,
+    protected int addCheckboxRow(int x, int y, ScreenRectangle area, Component label, boolean value,
                                  Consumer<Boolean> onSave) {
-        return addCheckboxRow(x, y, label, value, null, onSave);
+        return addCheckboxRow(x, y, area, label, value, null, onSave);
     }
 
     /**
      * Adds a checkbox row with an optional tooltip.
      */
-    protected int addCheckboxRow(int x, int y, Component label, boolean value,
+    protected int addCheckboxRow(int x, int y, ScreenRectangle area, Component label, boolean value,
                                  Component tooltip, Consumer<Boolean> onSave) {
-        Checkbox cb = new WPCheckbox(0, 0, label, value, onSave);
-        if (tooltip != null) {
-            cb.setTooltip(Tooltip.create(tooltip));
-        }
-        cb.setPosition(x, y);
-        widgets.add(cb);
+        addCheckboxRowWidget(x, y, area, label, value, tooltip, onSave);
         return y;
     }
 
@@ -93,9 +126,9 @@ public abstract class AbstractSettingsPage extends ConfigurablePage implements S
      * enable/disable it from another control. The plain overload above stays
      * as the returning-y form used by every existing call site.
      */
-    protected Checkbox addCheckboxRowWidget(int x, int y, Component label, boolean value,
+    protected Checkbox addCheckboxRowWidget(int x, int y, ScreenRectangle area, Component label, boolean value,
                                             Component tooltip, Consumer<Boolean> onSave) {
-        final Checkbox cb = createCheckbox(x, y, label, value, tooltip, onSave);
+        final Checkbox cb = createCheckbox(x, y, area, label, value, tooltip, onSave);
         widgets.add(cb);
         return cb;
     }
@@ -112,11 +145,17 @@ public abstract class AbstractSettingsPage extends ConfigurablePage implements S
         return slider;
     }
 
-    private Checkbox createCheckbox(int x, int y, Component label, boolean value,
+    private Checkbox createCheckbox(int x, int y, ScreenRectangle area, Component label, boolean value,
                                     Component tooltip, Consumer<Boolean> onSave) {
-        // 1.20.1 has no Checkbox.builder(); WPCheckbox bridges the constructor.
-        Checkbox cb = new caeruleusTait.world.preview.client.gui.widgets.WPCheckbox(
-                x, y, label, value, onSave);
+        var font = Minecraft.getInstance().font;
+        int maxLabelWidth = Math.max(0, contentWidth(area, x) - 24);
+        if (font.width(label) > maxLabelWidth) {
+            tooltip = tooltip == null ? label : label.copy().append("\n\n").append(tooltip);
+            String ellipsis = "…";
+            String clipped = font.plainSubstrByWidth(label.getString(), Math.max(0, maxLabelWidth - font.width(ellipsis)));
+            label = Component.literal(clipped + ellipsis);
+        }
+        Checkbox cb = new WPCheckbox(x, y, label, value, onSave);
         if (tooltip != null) {
             cb.setTooltip(Tooltip.create(tooltip));
         }
@@ -127,16 +166,14 @@ public abstract class AbstractSettingsPage extends ConfigurablePage implements S
     private AbstractSliderButton createSlider(int x, int y, ScreenRectangle area,
                                               Component label, int value, int min, int max,
                                               Component tooltip, IntConsumer onSave) {
-        int labelWidth = Math.min(SettingsTheme.LABEL_WIDTH, Math.max(0, area.right() - x - 10));
-        StringWidget sw = new StringWidget(x, y, labelWidth, SettingsTheme.ROW_HEIGHT,
-                label, Minecraft.getInstance().font);
-        widgets.add(sw);
+        widgets.add(new StringWidget(x, y, formLabelWidth(area, x), formLabelHeight(area, x),
+                label, Minecraft.getInstance().font).alignLeft());
 
-        int sliderX = x + labelWidth + 10;
-        int sliderW = Math.max(20, Math.min(SettingsTheme.CONTROL_WIDTH, area.right() - sliderX - SettingsTheme.CONTENT_PADDING));
+        int sliderX = formControlX(area, x);
+        int sliderY = formControlY(area, x, y);
         int range = Math.max(0, max - min);
         int clampedValue = Math.max(min, Math.min(max, value));
-        AbstractSliderButton slider = new AbstractSliderButton(sliderX, y, sliderW, 20,
+        AbstractSliderButton slider = new AbstractSliderButton(sliderX, sliderY, controlWidth(area, sliderX), 20,
                 Component.literal(String.valueOf(clampedValue)),
                 range == 0 ? 0.0 : (double) (clampedValue - min) / range) {
             @Override
@@ -174,34 +211,7 @@ public abstract class AbstractSettingsPage extends ConfigurablePage implements S
     protected int addSliderRow(int x, int y, ScreenRectangle area,
                                Component label, int value, int min, int max,
                                Component tooltip, IntConsumer onSave) {
-        int labelWidth = Math.min(SettingsTheme.LABEL_WIDTH, Math.max(0, area.right() - x - 10));
-        StringWidget sw = new StringWidget(x, y, labelWidth, SettingsTheme.ROW_HEIGHT,
-                label, Minecraft.getInstance().font).alignLeft();
-        widgets.add(sw);
-
-        int sliderX = x + labelWidth + 10;
-        int sliderW = Math.max(20, Math.min(SettingsTheme.CONTROL_WIDTH, area.right() - sliderX - SettingsTheme.CONTENT_PADDING));
-        int range = Math.max(0, max - min);
-        int clampedValue = Math.max(min, Math.min(max, value));
-        AbstractSliderButton slider = new AbstractSliderButton(sliderX, y, sliderW, 20,
-                Component.literal(String.valueOf(clampedValue)),
-                range == 0 ? 0.0 : (double) (clampedValue - min) / range) {
-            @Override
-            protected void updateMessage() {
-                int v = range == 0 ? min : (int) Math.round(value * range + min);
-                this.setMessage(Component.literal(String.valueOf(v)));
-            }
-
-            @Override
-            protected void applyValue() {
-                int v = range == 0 ? min : (int) Math.round(this.value * range + min);
-                onSave.accept(Math.max(min, Math.min(max, v)));
-            }
-        };
-        if (tooltip != null) {
-            slider.setTooltip(Tooltip.create(tooltip));
-        }
-        widgets.add(slider);
+        addSliderRowWidget(x, y, area, label, value, min, max, tooltip, onSave);
         return y;
     }
 

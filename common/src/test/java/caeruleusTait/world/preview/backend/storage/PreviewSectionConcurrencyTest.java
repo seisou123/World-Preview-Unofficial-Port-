@@ -3,12 +3,57 @@ package caeruleusTait.world.preview.backend.storage;
 import org.junit.jupiter.api.Test;
 
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class PreviewSectionConcurrencyTest {
+
+    @Test
+    void independentlySynchronizedPublishersCannotLoseSectionVersions() throws Exception {
+        PreviewSection section = new PreviewSectionFull(0, 0);
+        Object workerPublication = new Object();
+        Object analysisPublication = new Object();
+        CountDownLatch entered = new CountDownLatch(2);
+        CountDownLatch start = new CountDownLatch(1);
+        var executor = Executors.newFixedThreadPool(2);
+        int publications = 100_000;
+        try {
+            var first = executor.submit(() -> {
+                entered.countDown();
+                assertTrue(start.await(5, TimeUnit.SECONDS));
+                for (int i = 0; i < publications; i++) {
+                    synchronized (workerPublication) {
+                        section.bumpWriteVersion();
+                    }
+                }
+                return null;
+            });
+            var second = executor.submit(() -> {
+                entered.countDown();
+                assertTrue(start.await(5, TimeUnit.SECONDS));
+                for (int i = 0; i < publications; i++) {
+                    synchronized (analysisPublication) {
+                        section.bumpWriteVersion();
+                    }
+                }
+                return null;
+            });
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            start.countDown();
+            first.get(10, TimeUnit.SECONDS);
+            second.get(10, TimeUnit.SECONDS);
+            assertEquals(2L * publications, section.writeVersion());
+        } finally {
+            start.countDown();
+            executor.shutdownNow();
+            assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+        }
+    }
 
     @Test
     void concurrentWritersOnDifferentCellsAreVisibleToReaders() throws Exception {

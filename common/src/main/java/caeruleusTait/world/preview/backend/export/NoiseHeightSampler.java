@@ -3,6 +3,7 @@
 package caeruleusTait.world.preview.backend.export;
 
 import caeruleusTait.world.preview.backend.stubs.EmptyAquifer;
+import caeruleusTait.world.preview.backend.worker.gpu.GpuHeightScan;
 import caeruleusTait.world.preview.mixin.NoiseBasedChunkGeneratorAccessor;
 import caeruleusTait.world.preview.mixin.NoiseChunkAccessor;
 import net.minecraft.world.level.block.state.BlockState;
@@ -92,6 +93,7 @@ public final class NoiseHeightSampler implements TerrainMapExporter.BatchHeightP
     private final int scanMinY;
     private final int scanMaxY;
     private final Predicate<BlockState> opaque = Heightmap.Types.OCEAN_FLOOR_WG.isOpaque();
+    private final java.util.function.Supplier<GpuHeightScan> gpuScanner;
 
     private final ThreadLocal<Scratch> scratch = ThreadLocal.withInitial(Scratch::new);
 
@@ -107,6 +109,17 @@ public final class NoiseHeightSampler implements TerrainMapExporter.BatchHeightP
                               ChunkGenerator chunkGenerator,
                               int scanMinY,
                               int scanMaxY) {
+        this(generatorSettings, randomState, chunkGenerator, scanMinY, scanMaxY, () -> null);
+    }
+
+    /** The supplied scanner is owned by the preview context, which also closes it. */
+    public NoiseHeightSampler(NoiseGeneratorSettings generatorSettings,
+                              RandomState randomState,
+                              ChunkGenerator chunkGenerator,
+                              int scanMinY,
+                              int scanMaxY,
+                              java.util.function.Supplier<GpuHeightScan> gpuScanner) {
+        this.gpuScanner = gpuScanner;
         this.generatorSettings = generatorSettings;
         this.samplingSettings = samplingOnly(generatorSettings);
         this.noiseSettings = generatorSettings.noiseSettings();
@@ -151,6 +164,24 @@ public final class NoiseHeightSampler implements TerrainMapExporter.BatchHeightP
         checkCancelled(cancelled);
         if (width == 0 || height == 0) {
             return;
+        }
+        checkCancelled(cancelled);
+        if (opaque.test(generatorSettings.defaultBlock())) {
+            final GpuHeightScan scanner = gpuScanner.get();
+            if (scanner != null) {
+                final int cellHeight = noiseSettings.getCellHeight();
+                final int gridMinY = Math.floorDiv(noiseSettings.minY(), cellHeight) * cellHeight;
+                final int gridMaxY = gridMinY
+                        + Math.floorDiv(noiseSettings.height(), cellHeight) * cellHeight - 1;
+                final int[] heights = scanner.tryTopSolidHeightGrid(originX, originZ,
+                        width, height, step, Math.max(scanMinY, gridMinY),
+                        Math.min(scanMaxY, gridMaxY), cancelled);
+                if (heights != null) {
+                    System.arraycopy(heights, 0, out, 0, heights.length);
+                    return;
+                }
+                checkCancelled(cancelled);
+            }
         }
         fillGridCpu(originX, originZ, step, width, height, out, cancelled,
                 this::createNoiseChunk, chunk -> (NoiseChunkAccessor) chunk);

@@ -215,7 +215,7 @@ class UIDomainTest {
 
         assertSame(general, registry.get(PageCategory.GENERAL));
         assertSame(cache, registry.get(PageCategory.CACHE));
-        assertNull(registry.get(PageCategory.BIOME));
+        assertNull(registry.get(PageCategory.WORLD));
         assertEquals(2, registry.size());
     }
 
@@ -224,17 +224,17 @@ class UIDomainTest {
         PageRegistry registry = new PageRegistry();
         registry.register(PageCategory.CACHE, new TestPage("cache", PageCategory.CACHE));
         registry.register(PageCategory.GENERAL, new TestPage("general", PageCategory.GENERAL));
-        registry.register(PageCategory.BIOME, new TestPage("biome", PageCategory.BIOME));
+        registry.register(PageCategory.WORLD, new TestPage("world", PageCategory.WORLD));
 
         List<PageCategory> categories = registry.categories();
         assertEquals(3, categories.size());
         assertEquals(PageCategory.CACHE, categories.get(0));
         assertEquals(PageCategory.GENERAL, categories.get(1));
-        assertEquals(PageCategory.BIOME, categories.get(2));
+        assertEquals(PageCategory.WORLD, categories.get(2));
 
         assertEquals(0, registry.indexOf(PageCategory.CACHE));
         assertEquals(1, registry.indexOf(PageCategory.GENERAL));
-        assertEquals(2, registry.indexOf(PageCategory.BIOME));
+        assertEquals(2, registry.indexOf(PageCategory.WORLD));
     }
 
     @Test

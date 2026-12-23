@@ -125,20 +125,27 @@ public final class HillshadeRenderer {
                 }
 
                 // Sobel X: (-1 0 +1; -2 0 +2; -1 0 +1)
-                float dzdx = gradScale * (-r00 + r20 - 2f * r01 + 2f * r21 - r02 + r22);
-
                 // Sobel Z: (-1 -2 -1; 0 0 0; +1 +2 +1)
-                float dzdz = gradScale * (-r00 - 2f * r10 - r20 + r02 + 2f * r12 + r22);
+                // The weighted sums are integers below 2^24 in magnitude, so
+                // computing them in int and scaling once is bit-identical to
+                // the former left-to-right float evaluation.
+                final int sumX = -r00 + r20 - 2 * r01 + 2 * r21 - r02 + r22;
+                final int sumZ = -r00 - 2 * r10 - r20 + r02 + 2 * r12 + r22;
+                final float dzdx = gradScale * sumX;
+                final float dzdz = gradScale * sumZ;
 
                 // Normal N = (-dzdx, 1, -dzdz), normalized, dotted with light L.
-                float nx = -dzdx;
-                float nz = -dzdz;
-                float invLen = fastInvSqrt(nx * nx + 1f + nz * nz);
-                float diffuse = Math.max(0f, (nx * lightX + lightY + nz * lightZ) * invLen);
+                final float nx = -dzdx;
+                final float nz = -dzdz;
+                final float nx2 = nx * nx;
+                final float nz2 = nz * nz;
+                final float invLen = fastInvSqrt(nx2 + 1f + nz2);
+                final float diffuse = Math.max(0f, (nx * lightX + lightY + nz * lightZ) * invLen);
 
-                // Slope factor: steeper slopes are slightly dimmer (atmospheric scattering)
-                float slope = (float) Math.sqrt(dzdx * dzdx + dzdz * dzdz);
-                float slopeFactor = 1f - slopeWeight * Math.min(1f, slope * 0.3f);
+                // Slope factor: steeper slopes are slightly dimmer (atmospheric scattering).
+                // The squared gradient is shared with the normal length term.
+                final float slope = (float) Math.sqrt(nx2 + nz2);
+                final float slopeFactor = 1f - slopeWeight * Math.min(1f, slope * 0.3f);
 
                 // Final brightness = ambient + diffuse * slope factor
                 float intensity = ambient + (1f - ambient) * diffuse * slopeFactor;

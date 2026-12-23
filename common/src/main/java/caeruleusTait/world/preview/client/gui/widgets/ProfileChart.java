@@ -46,6 +46,7 @@ public final class ProfileChart extends AbstractWidget implements caeruleusTait.
     private static final int TOOLTIP_TEXT = 0xFFFFFFFF;
 
     private ProfileResult result;
+    private boolean hasPlot;
     /** short biome id → ARGB band color; a null return (or null supplier) falls back to {@link #UNKNOWN_BIOME_COLOR}. */
     @Nullable private IntFunction<Integer> biomeColors;
     /** short biome id → display name; a null return (or null supplier) falls back to {@code "biome_<id>"}. */
@@ -63,6 +64,8 @@ public final class ProfileChart extends AbstractWidget implements caeruleusTait.
 
     public void setResult(@Nullable ProfileResult result) {
         this.result = result;
+        // A pending chart with fewer than two samples shows only a status line.
+        hasPlot = result != null && result.points().stream().filter(ProfileHitTest::isValidSample).limit(2).count() == 2;
     }
 
     @Nullable
@@ -114,15 +117,13 @@ public final class ProfileChart extends AbstractWidget implements caeruleusTait.
         // height and must not distort the scale.
         int min = Integer.MAX_VALUE;
         int max = Integer.MIN_VALUE;
-        int sampledCount = 0;
         for (ProfilePoint point : points) {
             if (point.state() == AnalysisDataState.SAMPLED) {
-                sampledCount++;
                 min = Math.min(min, point.height());
                 max = Math.max(max, point.height());
             }
         }
-        if (sampledCount < 2) {
+        if (!hasPlot) {
             graphics.drawString(Minecraft.getInstance().font,
                     result.state() == AnalysisDataState.UNAVAILABLE
                             ? Component.translatable("world_preview.analysis.unavailable")
@@ -185,11 +186,18 @@ public final class ProfileChart extends AbstractWidget implements caeruleusTait.
         }
 
         // Hover tooltip: nearest sample column, clamped box inside the widget.
-        if (mouseX >= left && mouseX <= right && mouseY >= top && mouseY <= bottom) {
-            int index = Math.min(points.size() - 1, Math.max(0,
-                    Math.round((mouseX - left) * (points.size() - 1f) / Math.max(1, right - left))));
-            renderHoverTooltip(graphics, points.get(index), mouseX, mouseY);
+        ProfilePoint hit = hitPoint(mouseX, mouseY);
+        if (hit != null) {
+            renderHoverTooltip(graphics, hit, mouseX, mouseY);
         }
+    }
+
+    /** Returns the same nearest-column hit used by tooltip rendering and screen click actions. */
+    @Nullable
+    public ProfilePoint hitPoint(double mouseX, double mouseY) {
+        if (!visible || !hasPlot || width <= 16 || height <= 36) return null;
+        return ProfileHitTest.hitPoint(result, (int) Math.floor(mouseX), (int) Math.floor(mouseY),
+                getX() + 8, getX() + width - 8, getY() + 24, getY() + height - 12);
     }
 
     /** Multi-line self-drawn tooltip box: dark background, 1px border, clamped to the widget. */

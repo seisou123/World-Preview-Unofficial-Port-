@@ -53,6 +53,23 @@ class WorldIdentityTest {
     }
 
     @Test
+    void encodedGenerationRevisionParticipatesInEqualityAndKey() {
+        WorldIdentity first = WorldIdentity.of(1L, "dim", "gen", "packs", "registry", "compat", "preset-a");
+        WorldIdentity second = WorldIdentity.of(1L, "dim", "gen", "packs", "registry", "compat", "preset-b");
+        assertNotEquals(first, second);
+        assertNotEquals(first.stableKey(), second.stableKey());
+        assertNotEquals(first.shortKey(), second.shortKey());
+        assertEquals(first, WorldIdentity.of(1L, "dim", "gen", "packs", "registry", "compat", "preset-a"));
+    }
+
+    @Test
+    void componentDelimitersCannotAliasAnotherFieldPartition() {
+        WorldIdentity first = WorldIdentity.of(1L, "dim|gen", "extra", "packs", "registry", "compat");
+        WorldIdentity second = WorldIdentity.of(1L, "dim", "gen|extra", "packs", "registry", "compat");
+        assertNotEquals(first.stableKey(), second.stableKey());
+    }
+
+    @Test
     void nullCanonicalizationMatchesExplicitStrings() {
         // The canonical constructor normalizes nulls, so the factory with nulls
         // and an explicit construction with the documented defaults are equal.

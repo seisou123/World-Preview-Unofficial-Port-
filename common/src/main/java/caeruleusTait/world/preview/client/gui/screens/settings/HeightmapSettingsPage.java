@@ -6,10 +6,9 @@ import caeruleusTait.world.preview.backend.color.PreviewData;
 import caeruleusTait.world.preview.client.gui.screens.PreviewContainer;
 import caeruleusTait.world.preview.domain.ui.PageCategory;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.gui.components.AbstractWidget;
+import net.minecraft.client.gui.components.Checkbox;
 import net.minecraft.client.gui.components.CycleButton;
 import net.minecraft.client.gui.components.EditBox;
-import net.minecraft.client.gui.components.Checkbox;
 import net.minecraft.client.gui.components.StringWidget;
 import net.minecraft.client.gui.navigation.ScreenRectangle;
 import net.minecraft.network.chat.Component;
@@ -23,6 +22,7 @@ public class HeightmapSettingsPage extends AbstractSettingsPage {
     private final WorldPreviewConfig cfg;
     private final PreviewContainer previewContainer;
 
+    private Checkbox surfaceEstimateBiomeWidget;
     private EditBox minYBox;
     private EditBox maxYBox;
 
@@ -41,12 +41,24 @@ public class HeightmapSettingsPage extends AbstractSettingsPage {
         int rowH = SettingsTheme.ROW_HEIGHT + SettingsTheme.ROW_VSPACE;
         Minecraft mc = Minecraft.getInstance();
 
-        // Disabled notice
-        if (!cfg.sampleHeightmap) {
-            widgets.add(new StringWidget(x, y, area.width() - 8, 24,
-                    SETTINGS_HEIGHTMAP_DISABLED, mc.font).alignLeft());
-            y += 28;
-        }
+        y = addSection(x, y, area, Component.translatable("world_preview.settings.heightmap.section.sampling"));
+        addCheckboxRow(x, y, area, SETTINGS_GENERAL_HEIGHTMAP, cfg.sampleHeightmap,
+                SETTINGS_GENERAL_HEIGHTMAP_TOOLTIP, val -> cfg.sampleHeightmap = val);
+        y += rowH;
+        addCheckboxRow(x, y, area, SETTINGS_GENERAL_SURFACE_ESTIMATE, cfg.surfaceEstimateFill,
+                SETTINGS_GENERAL_SURFACE_ESTIMATE_TOOLTIP, val -> {
+                    cfg.surfaceEstimateFill = val;
+                    syncSurfaceEstimateBiomeEnabled();
+                });
+        y += rowH;
+        surfaceEstimateBiomeWidget = addCheckboxRowWidget(x, y, area,
+                SETTINGS_GENERAL_SURFACE_ESTIMATE_BIOME, cfg.surfaceEstimateBiomeView,
+                SETTINGS_GENERAL_SURFACE_ESTIMATE_BIOME_TOOLTIP,
+                val -> cfg.surfaceEstimateBiomeView = val);
+        syncSurfaceEstimateBiomeEnabled();
+        y += rowH;
+
+        y = addSection(x, y, area, Component.translatable("world_preview.settings.heightmap.section.range"));
 
         // Presets
         java.util.List<PreviewData.HeightmapPresetData> presets = previewContainer.previewData().heightmapPresets();
@@ -60,7 +72,7 @@ public class HeightmapSettingsPage extends AbstractSettingsPage {
             CycleButton<PreviewData.HeightmapPresetData> presetBtn = CycleButton.<PreviewData.HeightmapPresetData>builder(
                     p -> Component.literal(String.format("%s: y=%d-%d", p.name(), p.minY(), p.maxY()))
             ).withValues(presetArray).withInitialValue(selected)
-             .create(x, y, SettingsTheme.CONTROL_WIDTH, 20,
+             .create(x, y, controlWidth(area, x), 20,
                      SETTINGS_HEIGHTMAP_PRESETS,
                      (btn, p) -> {
                          cfg.heightmapMinY = p.minY();
@@ -72,10 +84,13 @@ public class HeightmapSettingsPage extends AbstractSettingsPage {
             y += rowH;
         }
 
+        int editX = formControlX(area, x);
+        int editWidth = Math.min(60, controlWidth(area, editX));
+
         // Min Y
-        widgets.add(new StringWidget(x, y, SettingsTheme.LABEL_WIDTH, SettingsTheme.ROW_HEIGHT,
+        widgets.add(new StringWidget(x, y, formLabelWidth(area, x), formLabelHeight(area, x),
                 SETTINGS_HEIGHTMAP_MIN_Y, mc.font).alignLeft());
-        minYBox = new EditBox(mc.font, x + SettingsTheme.LABEL_WIDTH + 10, y, 60, 20,
+        minYBox = new EditBox(mc.font, editX, formControlY(area, x, y), editWidth, 20,
                 SETTINGS_HEIGHTMAP_MIN_Y);
         minYBox.setValue(String.valueOf(cfg.heightmapMinY));
         minYBox.setResponder(s -> {
@@ -88,12 +103,12 @@ public class HeightmapSettingsPage extends AbstractSettingsPage {
             }
         });
         widgets.add(minYBox);
-        y += rowH;
+        y += formRowHeight(area, x);
 
         // Max Y
-        widgets.add(new StringWidget(x, y, SettingsTheme.LABEL_WIDTH, SettingsTheme.ROW_HEIGHT,
+        widgets.add(new StringWidget(x, y, formLabelWidth(area, x), formLabelHeight(area, x),
                 SETTINGS_HEIGHTMAP_MAX_Y, mc.font).alignLeft());
-        maxYBox = new EditBox(mc.font, x + SettingsTheme.LABEL_WIDTH + 10, y, 60, 20,
+        maxYBox = new EditBox(mc.font, editX, formControlY(area, x, y), editWidth, 20,
                 SETTINGS_HEIGHTMAP_MAX_Y);
         maxYBox.setValue(String.valueOf(cfg.heightmapMaxY));
         maxYBox.setResponder(s -> {
@@ -106,10 +121,10 @@ public class HeightmapSettingsPage extends AbstractSettingsPage {
             }
         });
         widgets.add(maxYBox);
-        y += rowH;
+        y += formRowHeight(area, x);
 
         // Visual range
-        addCheckboxRow(x, y, SETTINGS_HEIGHTMAP_VISUAL, cfg.onlySampleInVisualRange,
+        addCheckboxRow(x, y, area, SETTINGS_HEIGHTMAP_VISUAL, cfg.onlySampleInVisualRange,
                 val -> cfg.onlySampleInVisualRange = val);
         y += rowH;
 
@@ -125,7 +140,7 @@ public class HeightmapSettingsPage extends AbstractSettingsPage {
                         return map != null ? Component.literal(map.name()) : Component.literal(key);
                     }
             ).withValues(keys).withInitialValue(selectedKey)
-             .create(x, y, SettingsTheme.CONTROL_WIDTH, 20,
+             .create(x, y, controlWidth(area, x), 20,
                      SETTINGS_HEIGHTMAP_COLORMAP,
                      (btn, val) -> cfg.colorMap = val);
             widgets.add(colormapBtn);
@@ -137,10 +152,26 @@ public class HeightmapSettingsPage extends AbstractSettingsPage {
     }
 
     @Override
+    public void tick() {
+        syncSurfaceEstimateBiomeEnabled();
+    }
+
+    private void syncSurfaceEstimateBiomeEnabled() {
+        if (surfaceEstimateBiomeWidget != null) {
+            surfaceEstimateBiomeWidget.active = cfg.surfaceEstimateFill;
+        }
+    }
+
+    @Override
     public void reset() {
+        WorldPreviewConfig defaults = WorldPreviewConfig.defaults();
+        cfg.sampleHeightmap = defaults.sampleHeightmap;
+        cfg.surfaceEstimateFill = defaults.surfaceEstimateFill;
+        cfg.surfaceEstimateBiomeView = defaults.surfaceEstimateBiomeView;
         cfg.heightmapMinY = 32;
         cfg.heightmapMaxY = 255;
         cfg.onlySampleInVisualRange = true;
-        cfg.colorMap = WorldPreviewConfig.defaults().colorMap;
+        cfg.colorMap = defaults.colorMap;
+        syncSurfaceEstimateBiomeEnabled();
     }
 }

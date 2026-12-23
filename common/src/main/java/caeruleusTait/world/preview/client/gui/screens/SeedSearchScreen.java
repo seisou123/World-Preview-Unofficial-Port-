@@ -59,7 +59,7 @@ public final class SeedSearchScreen extends Screen implements SearchResultsList.
     /** Only used to prefill the biome picker (right-click entry point); not a criterion itself. */
     @Nullable private final BiomesList.BiomeEntry initialBiome;
     @Nullable private final StructuresList.StructureEntry initialStructure;
-    private final boolean autoStart;
+    private boolean autoStartPending;
 
     @Nullable private ResourceLocation structureId;
     @Nullable private String structureName;
@@ -107,11 +107,11 @@ public final class SeedSearchScreen extends Screen implements SearchResultsList.
      * there); the next tick navigates back to the preview screen.
      */
     private boolean pendingReturn;
-    /** When the screen was opened with a quick search (right-click), the best hit is applied automatically. */
-    private boolean applyBestOnComplete;
     private View currentView = View.RESULTS;
     /** True when the current view has no rows (drives the centered empty-state hint). */
     private boolean resultsEmpty = true;
+    /** Exact warned request signature; changed criteria or world context requires fresh acknowledgement. */
+    @Nullable private String observedPlacementWarningSignature;
 
     /** Tabs of the results list; SAVED shows the config's persistent savedSeeds. */
     enum View { RESULTS, HISTORY, FAVORITES, SAVED }
@@ -125,8 +125,7 @@ public final class SeedSearchScreen extends Screen implements SearchResultsList.
         this.container = container;
         this.initialBiome = biome;
         this.initialStructure = structure;
-        this.autoStart = autoStart;
-        this.applyBestOnComplete = autoStart;
+        this.autoStartPending = autoStart;
         this.currentView = initialView;
         this.structureId = structure != null ? structure.structureId() : null;
         this.structureName = structure != null ? structure.name() : null;
@@ -142,13 +141,19 @@ public final class SeedSearchScreen extends Screen implements SearchResultsList.
         // survives returning to this screen.
         hitRows.clear();
         statusText = Component.empty();
+        // A resize or a round trip to another screen is not a confirmation.
+        observedPlacementWarningSignature = null;
+        var previousBiomes = biomePicker == null ? null : biomePicker.getSelectedIds();
+        String previousFilter = filterBox == null ? "" : filterBox.getValue();
 
         // Biome criteria picker (multi-select, any-of group)
         biomePicker = new BiomePickerList(minecraft, container.allBiomes());
         biomePicker.setMaxSelections(MAX_BIOMES_PER_SEARCH);
         biomePicker.setOnSelectionRejected(id -> statusText = WorldPreviewComponents.SEARCH_BIOME_MAX);
         biomePicker.setShowCaves(showCaves);
-        if (initialBiome != null) {
+        if (previousBiomes != null) {
+            biomePicker.restoreSelection(previousBiomes);
+        } else if (initialBiome != null) {
             biomePicker.selectOnly(initialBiome.entry().key().location());
         }
 
@@ -156,6 +161,7 @@ public final class SeedSearchScreen extends Screen implements SearchResultsList.
         filterBox.setHint(WorldPreviewComponents.SEARCH_BIOME_FILTER);
         filterBox.setMaxLength(64);
         filterBox.setResponder(biomePicker::setFilter);
+        filterBox.setValue(previousFilter);
 
         showCavesButton = Button.builder(showCavesLabel(), btn -> {
             showCaves = !showCaves;
@@ -220,7 +226,7 @@ public final class SeedSearchScreen extends Screen implements SearchResultsList.
             selectView(View.SAVED);
         }).size(70, 20).build();
 
-        startButton = Button.builder(WorldPreviewComponents.SEARCH_START, ignored -> startSearch())
+        startButton = Button.builder(WorldPreviewComponents.SEARCH_START, ignored -> startSearch(false))
                 .size(70, 20).build();
         stopButton = Button.builder(WorldPreviewComponents.SEARCH_STOP, ignored -> stopSearch())
                 .size(70, 20).build();
@@ -263,20 +269,25 @@ public final class SeedSearchScreen extends Screen implements SearchResultsList.
         updateTabState();
         refreshList();
 
-        // Take over a search that is still running in the background, or show
-        // the most recent completed result.
-        if (container.isSeedSearchRunning()) {
-            container.reattachSeedSearchListener(this::onComplete, this::onProgress);
-            statusText = WorldPreviewComponents.SEARCH_RUNNING;
-        } else {
-            SeedSearchResult last = container.lastSeedSearchResult();
-            if (last != null) {
-                applyResult(last, container.lastSeedSearchCriteria(), false);
-            }
+        // Reopening changes observation only. Labels, attempt limits, history
+        // and quick-apply intent stay attached to the originating search run.
+        var metadata = container.seedSearchMetadata();
+        SeedSearchResult last = container.lastSeedSearchResult();
+        if (metadata != null && last == null) {
+            // A cancelled run may still have its terminal event in the main
+            // queue: observe that event too, even though isRunning is false.
+            container.reattachSeedSearchListener(
+                    result -> applyResult(result, metadata),
+                    attempts -> onProgress(attempts, metadata.request()));
+            statusText = container.isSeedSearchRunning()
+                    ? WorldPreviewComponents.SEARCH_RUNNING : WorldPreviewComponents.SEARCH_STOPPED;
+        } else if (last != null && metadata != null) {
+            applyResult(last, metadata);
         }
 
-        if (autoStart) {
-            startSearch();
+        if (autoStartPending) {
+            autoStartPending = false;
+            startSearch(true);
         }
     }
 
@@ -393,7 +404,7 @@ public final class SeedSearchScreen extends Screen implements SearchResultsList.
 
     // ===== Search control =====
 
-    private void startSearch() {
+    private void startSearch(boolean automatic) {
         if (container.isSeedSearchRunning()) {
             statusText = WorldPreviewComponents.SEARCH_RUNNING;
             return;
@@ -413,6 +424,23 @@ public final class SeedSearchScreen extends Screen implements SearchResultsList.
                     selectedBiomes, options.minAreaPercent, options.biomeMaxDistance));
         }
         if (structureId != null) {
+            var placementSupport = StructureSearchSupport.inspect(container, structureId);
+            if (placementSupport.level() == caeruleusTait.world.preview.backend.analysis.StructurePlacementSupport.Level.UNSUPPORTED) {
+                statusText = StructureSearchSupport.message(placementSupport);
+                return;
+            }
+            if (placementSupport.level() == caeruleusTait.world.preview.backend.analysis.StructurePlacementSupport.Level.PARTIAL
+                    || placementSupport.level() == caeruleusTait.world.preview.backend.analysis.StructurePlacementSupport.Level.UNKNOWN) {
+                statusText = StructureSearchSupport.message(placementSupport);
+                String warningSignature = structureId + "|" + placementSupport.level() + "|" + viewport + "|"
+                        + container.dataProvider().seed() + "|" + options.anchor + "|" + options.structureDistance
+                        + "|" + options.minAreaPercent + "|" + options.biomeMaxDistance + "|"
+                        + options.attempts + "|" + options.hits + "|" + selectedBiomes;
+                if (!warningSignature.equals(observedPlacementWarningSignature)) {
+                    observedPlacementWarningSignature = warningSignature;
+                    return;
+                }
+            }
             criteria.add(new SearchCriterion.Structure(
                     structureId, options.structureDistance));
         }
@@ -433,8 +461,13 @@ public final class SeedSearchScreen extends Screen implements SearchResultsList.
                 options.hits
         );
 
-        boolean started = container.startSeedSearch(request, criteriaLabel(), this::onComplete, this::onProgress);
+        var metadata = new SeedSearchCoordinator.SearchMetadata(request, criteriaLabel());
+        boolean started = container.startSeedSearch(request, metadata.criteriaLabel(),
+                result -> finishSearch(result, metadata, automatic),
+                result -> applyResult(result, metadata),
+                attempts -> onProgress(attempts, request));
         if (started) {
+            observedPlacementWarningSignature = null;
             searching = true;
             statusText = Component.translatable(
                     "world_preview.search.progress", 0, request.maxAttempts());
@@ -442,7 +475,7 @@ public final class SeedSearchScreen extends Screen implements SearchResultsList.
             // The search keeps running in the background: return to the
             // preview map immediately after a manual start, and on the next
             // tick after an auto-start (setScreen is unsafe inside init()).
-            if (autoStart) {
+            if (automatic) {
                 pendingReturn = true;
             } else {
                 returnToPreview();
@@ -561,21 +594,46 @@ public final class SeedSearchScreen extends Screen implements SearchResultsList.
         structureButton.setMessage(structureButtonLabel());
     }
 
-    private void onProgress(int attempts) {
+    private void onProgress(int attempts, SeedSearchRequest request) {
         statusText = Component.translatable(
-                "world_preview.search.progress", attempts, container.seedSearchOptions().attempts);
+                "world_preview.search.progress", attempts, request.maxAttempts());
     }
 
-    private void onComplete(SeedSearchResult result) {
-        applyResult(result, criteriaLabel(), true);
+    /** Run-owned effects, called once even if a different screen now observes the search. */
+    private void finishSearch(SeedSearchResult result, SeedSearchCoordinator.SearchMetadata metadata,
+                              boolean applyBest) {
+        recordHits(container.worldPreview().seedSearchHistory(), result, metadata.criteriaLabel());
+        String bestSeed = bestSeed(result);
+        if (applyBest && bestSeed != null) {
+            applySeedChecked(bestSeed, metadata.request());
+        }
     }
 
-    /**
-     * Applies a finished search result to the view. When {@code recordHistory}
-     * is false (re-displaying the latest stored result on reopen) the hits are
-     * not recorded again.
-     */
-    private void applyResult(SeedSearchResult result, String criteria, boolean recordHistory) {
+    /** Records original labels without reading mutable picker/options state. */
+    static void recordHits(SeedSearchHistory history, SeedSearchResult result, String criteria) {
+        if (result instanceof SeedSearchResult.Hit hit) {
+            history.record(String.valueOf(hit.seed()), criteria);
+        } else if (result instanceof SeedSearchResult.Multiple multiple) {
+            for (SeedSearchResult.Ranked hit : multiple.hits()) {
+                history.record(String.valueOf(hit.seed()), criteria);
+            }
+        }
+    }
+
+    @Nullable
+    private static String bestSeed(SeedSearchResult result) {
+        if (result instanceof SeedSearchResult.Hit hit) {
+            return String.valueOf(hit.seed());
+        }
+        if (result instanceof SeedSearchResult.Multiple multiple && !multiple.isEmpty()) {
+            return String.valueOf(multiple.hits().get(0).seed());
+        }
+        return null;
+    }
+
+    /** Pure view update: redisplaying or reattaching never replays completion effects. */
+    private void applyResult(SeedSearchResult result, SeedSearchCoordinator.SearchMetadata metadata) {
+        String criteria = metadata.criteriaLabel();
         searching = false;
         hitRows.clear();
         currentResult = result;
@@ -591,34 +649,16 @@ public final class SeedSearchScreen extends Screen implements SearchResultsList.
             }
             if (multiple.isEmpty()) {
                 statusText = Component.translatable("world_preview.search.not_found",
-                        container.seedSearchOptions().attempts);
+                        metadata.request().maxAttempts());
             } else {
                 statusText = Component.translatable("world_preview.search.found",
                             multiple.hits().get(0).seed());
             }
         } else if (result instanceof SeedSearchResult.Miss) {
             statusText = Component.translatable("world_preview.search.not_found",
-                        container.seedSearchOptions().attempts);
+                    metadata.request().maxAttempts());
         } else {
             statusText = WorldPreviewComponents.SEARCH_STOPPED;
-        }
-
-        // Apply the best hit automatically when the screen was opened via a
-        // quick search (right-click on a structure entry).
-        String bestSeed = null;
-        if (!hitRows.isEmpty()) {
-            bestSeed = hitRows.get(0).seed;
-        }
-        if (applyBestOnComplete && bestSeed != null) {
-            applySeedChecked(bestSeed, requestOf(result));
-        }
-
-        // Remember the hits so they can be re-applied later.
-        if (recordHistory) {
-            var history = container.worldPreview().seedSearchHistory();
-            for (SearchResultsList.Row row : hitRows) {
-                history.record(row.seed, criteriaLabel());
-            }
         }
 
         updateControlState();

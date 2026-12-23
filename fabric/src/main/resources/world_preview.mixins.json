@@ -18,6 +18,7 @@
     "client.CheckboxAccessor",
     "client.CreateWorldScreenAccessor",
     "client.CreateWorldScreenMixin",
+    "client.GpuComputeLifecycleMixin",
     "client.PauseScreenMixin",
     "client.ScreenAccessor",
     "client.TabManagerAccessor",

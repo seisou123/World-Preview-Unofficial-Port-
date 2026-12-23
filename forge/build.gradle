@@ -52,6 +52,7 @@ sourceSets {
 mixin {
     add sourceSets.main, 'world_preview.refmap.json'
     config 'world_preview.mixins.json'
+    config 'world_preview.temperaturebands-3.0.2.mixins.json'
 }
 
 minecraft {
