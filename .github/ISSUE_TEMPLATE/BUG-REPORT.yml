@@ -28,6 +28,8 @@ body:
       description: Which Minecraft version are you using?
       multiple: false
       options:
+        - "26.4.1"
+        - "26.4"
         - "26.1.2"
         - "26.2"
         - "26.3"

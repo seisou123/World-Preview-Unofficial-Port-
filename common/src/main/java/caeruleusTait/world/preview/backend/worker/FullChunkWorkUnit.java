@@ -39,7 +39,7 @@ public class FullChunkWorkUnit extends WorkUnit {
     }
 
     private List<WorkResult> doRawNoiseWork() {
-        List<WorkResult> results = new ArrayList<>((yMax - yMin) / yStride);
+        List<WorkResult> results = new ArrayList<>((((yMax - yMin) / yStride) + 1) * 7);
         for (int y = yMin; y <= yMax; y += yStride) {
             if (isCanceled()) {
                 markInterrupted();
@@ -80,7 +80,7 @@ public class FullChunkWorkUnit extends WorkUnit {
     }
 
     private List<WorkResult> doNormalWork() {
-        List<WorkResult> results = new ArrayList<>(((yMax - yMin) / yStride) * 7);
+        List<WorkResult> results = new ArrayList<>(((yMax - yMin) / yStride) + 1);
         for (int y = yMin; y <= yMax; y += yStride) {
             if (isCanceled()) {
                 markInterrupted();

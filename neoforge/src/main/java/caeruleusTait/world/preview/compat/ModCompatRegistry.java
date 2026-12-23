@@ -170,6 +170,32 @@ public final class ModCompatRegistry {
     }
 
     /**
+     * Checks whether a mod is installed, independent of compatibility adapter
+     * detection and user-disabled compatibility settings. This is for runtime
+     * requirements of a mod itself (such as a required server thread), not for
+     * selecting adapters.
+     *
+     * <p>Falls back to querying NeoForge's mod list when {@code autoDetectMods}
+     * left the cached {@code installedMods} set empty.</p>
+     *
+     * @param modId the mod ID to check
+     * @return true if the mod is loaded
+     */
+    public boolean isModInstalled(String modId) {
+        Objects.requireNonNull(modId, "modId must not be null");
+        if (installedMods.contains(modId)) {
+            return true;
+        }
+        try {
+            net.neoforged.fml.ModList modList = net.neoforged.fml.ModList.get();
+            return modList != null && modList.isLoaded(modId);
+        } catch (Exception e) {
+            LOGGER.debug("Failed to query NeoForge ModList for mod {}: {}", modId, e.getMessage());
+            return false;
+        }
+    }
+
+    /**
      * Resolves the active compatibility profile from config.
      *
      * <p>"auto" keeps default detection behaviour, "vanilla" forces the vanilla

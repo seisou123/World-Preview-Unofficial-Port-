@@ -9,7 +9,6 @@ import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
@@ -57,11 +56,16 @@ public class SeedSearchService implements AutoCloseable {
     /** Latch for the current search task, used to wait for background thread exit */
     @Nullable private volatile CountDownLatch currentLatch;
 
-    /** Executor for switching search result callbacks back to the main thread */
-    @Nullable private final Minecraft minecraft;
+    /** Executor for switching search callbacks back to the main thread. */
+    private final Executor callbackExecutor;
 
     public SeedSearchService(@Nullable Minecraft minecraft, int threadCount) {
-        this.minecraft = minecraft;
+        this(threadCount, minecraft == null ? Runnable::run : minecraft::execute);
+    }
+
+    /** Package-private dispatch seam for deterministic queued-callback tests. */
+    SeedSearchService(int threadCount, Executor callbackExecutor) {
+        this.callbackExecutor = Objects.requireNonNull(callbackExecutor);
         this.parallelism = Math.max(1, threadCount);
         // One slot of headroom: the coordinator runs on this pool too, so a
         // follow-up search started right after a cancellation must not queue
@@ -164,11 +168,12 @@ public class SeedSearchService implements AutoCloseable {
     }
 
     /**
-     * Number of hits collected so far in the current search, or -1 if no search is active.
+     * Total multi-hit matches recorded so far, not just the retained best hits,
+     * or -1 if no search is active. Single-hit winners are not recorded here.
      */
     public int hitCount() {
         var task = currentTask;
-        return task != null ? task.hits.size() : -1;
+        return task != null ? task.hits.totalCount() : -1;
     }
 
     /**
@@ -271,7 +276,7 @@ public class SeedSearchService implements AutoCloseable {
      * workers: claims the next attempt slot from the shared budget, evaluates
      * that candidate and records single-hit / abort stop signals.
      */
-    private void evaluateLoop(SearchTask task, Set<Long> attemptedSeeds, BlockPos[] samplePoints,
+    private void evaluateLoop(SearchTask task, Set<Long> attemptedSeeds, SeedSearchGrid samplePoints,
                               AtomicReference<SeedEvaluation> hit, AtomicBoolean stop) {
         var request = task.request;
         var cancelled = task.cancelled;
@@ -287,7 +292,13 @@ public class SeedSearchService implements AutoCloseable {
             // Notify UI of progress (first attempt and every 2nd attempt)
             if (task.onProgress != null && (attempt == 1 || attempt % 2 == 0)) {
                 final int attempts = attempt;
-                minecraftExecute(() -> task.onProgress.accept(attempts));
+                minecraftExecute(() -> {
+                    // Queued progress belongs to this run, not whichever run
+                    // happens to own the UI when the main queue drains.
+                    if (currentTask == task && !task.cancelled.get()) {
+                        task.onProgress.accept(attempts);
+                    }
+                });
             }
 
             try {
@@ -307,6 +318,9 @@ public class SeedSearchService implements AutoCloseable {
                         // even when stop is already set (an abort racing this
                         // evaluation must not drop a computed hit).
                         if (hit.compareAndSet(null, evaluation)) {
+                            // Unlike a failure-budget abort, a published winner
+                            // makes every other in-flight evaluation redundant.
+                            task.winnerFound.set(true);
                             stop.set(true);
                         }
                         return;
@@ -315,15 +329,18 @@ public class SeedSearchService implements AutoCloseable {
                     // consecutive failures elsewhere) must not discard a hit
                     // this worker has already computed. The coordinator only
                     // snapshots task.hits after all workers exited.
-                    task.hits.add(new SeedSearchResult.Ranked(candidateSeed, evaluation.score(), evaluation.structurePos()));
+                    task.hits.add(candidateSeed, evaluation.score(), evaluation.structurePos());
                 } else {
                     // Sampled successfully but no hit, reset consecutive failure count
                     task.consecutiveFailures.set(0);
                 }
             } catch (CancellationException e) {
-                // An incomplete structure scan is cancellation, never a miss
-                // or a sampling failure that consumes the failure budget.
-                cancelled.set(true);
+                // A losing probe stopped by the winning candidate is internal
+                // short-circuiting, not a player cancellation. Preserve explicit
+                // probe cancellation when there is no winner (existing contract).
+                if (!task.winnerFound.get()) {
+                    cancelled.set(true);
+                }
                 return;
             } catch (Exception e) {
                 LOGGER.warn("Seed {} threw exception during sampling, skipping", candidateSeed, e);
@@ -369,15 +386,13 @@ public class SeedSearchService implements AutoCloseable {
      * {@code maxHits} ranked hits (best first), or a Miss when nothing matched.
      */
     private static SeedSearchResult finish(SearchTask task) {
-        List<SeedSearchResult.Ranked> hits = new ArrayList<>(task.hits);
+        List<SeedSearchResult.Ranked> hits = task.hits.snapshot();
         if (hits.isEmpty()) {
             return new SeedSearchResult.Miss();
         }
-        hits.sort(Comparator.comparingDouble(SeedSearchResult.Ranked::score).reversed());
-        int limit = Math.min(hits.size(), task.request.maxHits());
         // Lineage: multi-hit results carry the originating request so consumers
         // can verify the context fingerprint and reuse the search parameters.
-        return new SeedSearchResult.Multiple(hits.subList(0, limit), task.request);
+        return new SeedSearchResult.Multiple(hits, task.request);
     }
 
     /**
@@ -395,16 +410,19 @@ public class SeedSearchService implements AutoCloseable {
      */
     @Nullable
     private SeedEvaluation evaluateSeed(long seed, SeedSearchRequest request,
-                                        BlockPos[] samplePoints, SearchTask task) throws Exception {
-        // Check cancellation flag
-        if (task.cancelled.get()) return null;
+                                        SeedSearchGrid samplePoints, SearchTask task) throws Exception {
+        // Only user cancellation or a published single-hit winner may stop an
+        // in-flight probe. A generic failure-budget abort must still allow a
+        // slow candidate to publish its hit (hitSurvivesConcurrentAbort).
+        BooleanSupplier evaluationStopped = () -> task.cancelled.get() || task.winnerFound.get();
+        if (evaluationStopped.getAsBoolean()) return null;
 
         // Create seed-specific sampler, use try-with-resources to ensure cleanup
         try (var sampler = task.contextFactory.createSampler(seed)) {
-            if (task.cancelled.get()) return null;
+            if (evaluationStopped.getAsBoolean()) return null;
 
             List<CompiledBiome> compiled = compileBiomeCriteria(request.criteria(), sampler);
-            collectBiomeMatches(compiled, request, samplePoints, sampler, task.cancelled::get);
+            collectBiomeMatches(compiled, request, samplePoints, sampler, evaluationStopped);
 
             // Score in request order; contributions are summed in the same
             // order once every criterion has passed (float addition is not
@@ -415,20 +433,20 @@ public class SeedSearchService implements AutoCloseable {
             int biomeIdx = 0;
 
             for (int i = 0; i < criteria.size(); i++) {
-                if (task.cancelled.get()) return null;
+                if (evaluationStopped.getAsBoolean()) return null;
                 switch (criteria.get(i)) {
                     case SearchCriterion.Biome biome -> {
-                        Double criterionScore = scoreBiome(compiled.get(biomeIdx++), samplePoints.length);
+                        Double criterionScore = scoreBiome(compiled.get(biomeIdx++), samplePoints.size());
                         if (criterionScore == null) return null;
                         contributions[i] = criterionScore;
                     }
                     case SearchCriterion.BiomeGroup biomeGroup -> {
-                        Double criterionScore = scoreBiome(compiled.get(biomeIdx++), samplePoints.length);
+                        Double criterionScore = scoreBiome(compiled.get(biomeIdx++), samplePoints.size());
                         if (criterionScore == null) return null;
                         contributions[i] = criterionScore;
                     }
                     case SearchCriterion.Structure structure -> {
-                        StructureEvaluation evaluation = evaluateStructure(structure, request, sampler, task.cancelled::get);
+                        StructureEvaluation evaluation = evaluateStructure(structure, request, sampler, evaluationStopped);
                         if (evaluation == null) return null;
                         contributions[i] = evaluation.score();
                         structurePos = evaluation.position();
@@ -519,7 +537,7 @@ public class SeedSearchService implements AutoCloseable {
      * {@link BiomeSampler#sampleContains}/{@link BiomeSampler#sampleContainsAny}.
      */
     private static void collectBiomeMatches(List<CompiledBiome> compiled, SeedSearchRequest request,
-                                            BlockPos[] samplePoints, BiomeSampler sampler,
+                                            SeedSearchGrid samplePoints, BiomeSampler sampler,
                                             BooleanSupplier cancelled) throws Exception {
         if (compiled.isEmpty()) {
             return;
@@ -530,15 +548,17 @@ public class SeedSearchService implements AutoCloseable {
                 c.matchCount = 0;
                 c.minDistance = Double.MAX_VALUE;
             }
-            for (BlockPos pos : samplePoints) {
-                if (cancelled.getAsBoolean()) return;
-                Holder<Biome> holder = sampler.biomeHolderAt(pos.getX(), pos.getY(), pos.getZ());
+            for (int i = 0; i < samplePoints.size(); i++) {
+                if (cancelled.getAsBoolean() || Thread.currentThread().isInterrupted()) return;
+                int x = samplePoints.xAt(i);
+                int z = samplePoints.zAt(i);
+                Holder<Biome> holder = sampler.biomeHolderAt(x, samplePoints.y(), z);
                 for (CompiledBiome c : compiled) {
                     if (c.matcher.test(holder)) {
                         c.matchCount++;
                         // Calculate distance from screen center
-                        double dx = pos.getX() - center.getX();
-                        double dz = pos.getZ() - center.getZ();
+                        double dx = (double) x - center.getX();
+                        double dz = (double) z - center.getZ();
                         double distance = Math.sqrt(dx * dx + dz * dz);
                         c.minDistance = Math.min(c.minDistance, distance);
                     }
@@ -549,15 +569,18 @@ public class SeedSearchService implements AutoCloseable {
                 if (cancelled.getAsBoolean()) return;
                 c.matchCount = 0;
                 c.minDistance = Double.MAX_VALUE;
-                for (BlockPos pos : samplePoints) {
+                for (int i = 0; i < samplePoints.size(); i++) {
+                    if (cancelled.getAsBoolean() || Thread.currentThread().isInterrupted()) return;
+                    int x = samplePoints.xAt(i);
+                    int z = samplePoints.zAt(i);
                     boolean matches = c.anyOf
-                            ? sampler.sampleContainsAny(pos.getX(), pos.getY(), pos.getZ(), c.targets)
-                            : sampler.sampleContains(pos.getX(), pos.getY(), pos.getZ(), c.singleTarget);
+                            ? sampler.sampleContainsAny(x, samplePoints.y(), z, c.targets)
+                            : sampler.sampleContains(x, samplePoints.y(), z, c.singleTarget);
                     if (matches) {
                         c.matchCount++;
                         // Calculate distance from screen center
-                        double dx = pos.getX() - center.getX();
-                        double dz = pos.getZ() - center.getZ();
+                        double dx = (double) x - center.getX();
+                        double dz = (double) z - center.getZ();
                         double distance = Math.sqrt(dx * dx + dz * dz);
                         c.minDistance = Math.min(c.minDistance, distance);
                     }
@@ -617,8 +640,8 @@ public class SeedSearchService implements AutoCloseable {
         if (found == null) {
             return null;
         }
-        double dx = found.getX() - request.center().getX();
-        double dz = found.getZ() - request.center().getZ();
+        double dx = (double) found.getX() - request.center().getX();
+        double dz = (double) found.getZ() - request.center().getZ();
         double distance = Math.sqrt(dx * dx + dz * dz);
         // Score 50..100: closer structures rank higher
         double score = 50.0 + 50.0 * (1.0 - Math.min(1.0, distance / criterion.maxDistanceBlocks()));
@@ -663,25 +686,8 @@ public class SeedSearchService implements AutoCloseable {
      * Generate sample point list based on the current viewport.
      * Sampling grid is consistent with PreviewDisplay's quartStride.
      */
-    private static BlockPos[] generateSamplePoints(SeedSearchRequest request) {
-        int step = request.sampleStep();
-        int xMin = request.viewMinX();
-        int xMax = request.viewMaxX();
-        int zMin = request.viewMinZ();
-        int zMax = request.viewMaxZ();
-        int yLevel = request.yLevel();
-
-        // Calculate sample point count
-        int xCount = ((xMax - xMin) / step) + 1;
-        int zCount = ((zMax - zMin) / step) + 1;
-        var points = new BlockPos[xCount * zCount];
-        int idx = 0;
-        for (int x = xMin; x <= xMax; x += step) {
-            for (int z = zMin; z <= zMax; z += step) {
-                points[idx++] = new BlockPos(x, yLevel, z);
-            }
-        }
-        return points;
+    private static SeedSearchGrid generateSamplePoints(SeedSearchRequest request) {
+        return new SeedSearchGrid(request);
     }
 
     /**
@@ -730,19 +736,15 @@ public class SeedSearchService implements AutoCloseable {
             }
             currentTask = null;
             currentFingerprint = null;
-            task.onComplete.accept(result);
+            // Cancellation can land after workers finish but before this
+            // terminal callback is drained, just like the single-hit path.
+            task.onComplete.accept(task.cancelled.get() ? new SeedSearchResult.Cancelled() : result);
         });
     }
 
-    /**
-     * Execute on the main thread if Minecraft instance is available, otherwise execute directly.
-     */
+    /** Dispatch through the main-thread executor (direct in headless production callers). */
     private void minecraftExecute(Runnable runnable) {
-        if (minecraft != null) {
-            minecraft.execute(runnable);
-        } else {
-            runnable.run();
-        }
+        callbackExecutor.execute(runnable);
     }
 
     // ========== Internal types ==========
@@ -753,6 +755,8 @@ public class SeedSearchService implements AutoCloseable {
     /** Search task state */
     private static class SearchTask {
         final AtomicBoolean cancelled;
+        /** Published single-hit winner; never set by failure-budget aborts. */
+        final AtomicBoolean winnerFound = new AtomicBoolean();
         final SeedSearchRequest request;
         final SeedContextFactory contextFactory;
         final @Nullable Consumer<Long> onHit;
@@ -760,7 +764,7 @@ public class SeedSearchService implements AutoCloseable {
         final @Nullable Consumer<Integer> onProgress;
         final AtomicInteger attempts = new AtomicInteger(0);
         final AtomicInteger consecutiveFailures = new AtomicInteger(0);
-        final List<SeedSearchResult.Ranked> hits = new CopyOnWriteArrayList<>();
+        final SeedSearchRankedHits hits;
 
         SearchTask(
                 AtomicBoolean cancelled,
@@ -772,6 +776,7 @@ public class SeedSearchService implements AutoCloseable {
         ) {
             this.cancelled = cancelled;
             this.request = request;
+            this.hits = new SeedSearchRankedHits(request.maxHits());
             this.contextFactory = contextFactory;
             this.onHit = onHit;
             this.onComplete = onComplete;

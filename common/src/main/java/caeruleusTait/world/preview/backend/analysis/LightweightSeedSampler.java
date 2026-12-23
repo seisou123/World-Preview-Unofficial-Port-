@@ -196,7 +196,7 @@ public final class LightweightSeedSampler implements SeedSearchService.BiomeSamp
             return null;
         }
 
-        return scanPlacements(byPlacement, seed, anchor, maxDistanceBlocks, cancelled,
+        return scanPlacementsWithState(byPlacement, seed, anchor, maxDistanceBlocks, cancelled, structureState(),
                 (holder, chunkPos) -> isValidAt(holder.value(), chunkPos));
     }
 
@@ -209,6 +209,29 @@ public final class LightweightSeedSampler implements SeedSearchService.BiomeSamp
     static <T> BlockPos scanPlacements(Map<RandomSpreadStructurePlacement, Set<T>> byPlacement,
                                       long seed, BlockPos anchor, int maxDistanceBlocks,
                                       BooleanSupplier cancelled, BiPredicate<T, ChunkPos> validAt) {
+        return scanPlacements(byPlacement, seed, anchor, maxDistanceBlocks, cancelled,
+                (placement, pos) -> true, validAt);
+    }
+
+    /** Production/headless seam: delegate placement, frequency and exclusion-zone
+     * decisions to vanilla with the candidate seed's real structure state. The
+     * traversal-only overload above intentionally has no worldgen-state policy. */
+    @Nullable
+    static <T> BlockPos scanPlacementsWithState(Map<RandomSpreadStructurePlacement, Set<T>> byPlacement,
+                                               long seed, BlockPos anchor, int maxDistanceBlocks,
+                                               BooleanSupplier cancelled, ChunkGeneratorStructureState state,
+                                               BiPredicate<T, ChunkPos> validAt) {
+        java.util.Objects.requireNonNull(state, "state");
+        return scanPlacements(byPlacement, seed, anchor, maxDistanceBlocks, cancelled,
+                (placement, pos) -> placement.isStructureChunk(state, pos.x(), pos.z()), validAt);
+    }
+
+    @Nullable
+    private static <T> BlockPos scanPlacements(Map<RandomSpreadStructurePlacement, Set<T>> byPlacement,
+                                              long seed, BlockPos anchor, int maxDistanceBlocks,
+                                              BooleanSupplier cancelled,
+                                              BiPredicate<RandomSpreadStructurePlacement, ChunkPos> allowedAt,
+                                              BiPredicate<T, ChunkPos> validAt) {
         checkCancelled(cancelled);
         int maxRings = 0;
         for (RandomSpreadStructurePlacement placement : byPlacement.keySet()) {
@@ -240,9 +263,19 @@ public final class LightweightSeedSampler implements SeedSearchService.BiomeSamp
                         BlockPos locatePos = placement.getLocatePos(chunkPos);
                         long dx = (long) locatePos.getX() - anchor.getX();
                         long dz = (long) locatePos.getZ() - anchor.getZ();
-                        if (dx * dx + dz * dz > maxDistanceSq) {
+                        if (Math.abs(dx) > maxDistanceBlocks || Math.abs(dz) > maxDistanceBlocks
+                                || dx * dx + dz * dz > maxDistanceSq) {
                             continue;
                         }
+                        // A potential grid chunk is not necessarily a placed
+                        // structure: vanilla additionally applies frequency and
+                        // inter-set exclusion zones before generation. Evaluate
+                        // the gate once per placement/candidate, never once per
+                        // holder and never by duplicating its random formula.
+                        checkCancelled(cancelled);
+                        final boolean allowed = allowedAt.test(placement, chunkPos);
+                        checkCancelled(cancelled);
+                        if (!allowed) continue;
                         for (T holder : entry.getValue()) {
                             checkCancelled(cancelled);
                             boolean valid = validAt.test(holder, chunkPos);

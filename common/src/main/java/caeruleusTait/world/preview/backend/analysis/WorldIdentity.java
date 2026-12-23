@@ -11,11 +11,11 @@ import java.util.Objects;
  * Immutable identity of the world generation configuration that preview data,
  * search hits, analysis results and cache files belong to.
  *
- * <p>Two contexts with the same {@link WorldIdentity} are guaranteed to produce
- * interchangeable worldgen results: same seed, same dimension, same generator
- * implementation, same datapack configuration, same biome/structure registry
- * layout (so stored biome/structure ids decode identically) and same
- * compatibility configuration.</p>
+ * <p>Contexts may reuse results only when their identities match: the seed,
+ * dimension, encoded generator/dimension configuration, loaded registry payloads,
+ * ordered datapack content revision and compatibility configuration must agree.
+ * An unreadable or unencodable context receives a non-reusable revision rather
+ * than claiming to match other incomplete contexts.</p>
  *
  * <p>Consumers MUST compare identities (via {@link #shortKey()}) before
  * reusing or publishing any worldgen-derived result. When the identity does
@@ -29,7 +29,8 @@ public record WorldIdentity(
         String generatorClass,
         String dataPacks,
         String registryDigest,
-        String compatProfile) {
+        String compatProfile,
+        String generationDigest) {
 
     public WorldIdentity {
         dimension = dimension == null ? "unknown" : dimension;
@@ -37,6 +38,13 @@ public record WorldIdentity(
         dataPacks = dataPacks == null ? "none" : dataPacks;
         registryDigest = registryDigest == null ? "none" : registryDigest;
         compatProfile = compatProfile == null ? "n/a" : compatProfile;
+        generationDigest = generationDigest == null ? "legacy" : generationDigest;
+    }
+
+    /** Compatibility constructor for callers that already supply their own content revisions. */
+    public WorldIdentity(long seed, String dimension, String generatorClass, String dataPacks,
+                         String registryDigest, String compatProfile) {
+        this(seed, dimension, generatorClass, dataPacks, registryDigest, compatProfile, "legacy");
     }
 
     /**
@@ -49,17 +57,25 @@ public record WorldIdentity(
         return new WorldIdentity(seed, dimension, generatorClass, dataPacks, registryDigest, compatProfile);
     }
 
+    public static WorldIdentity of(long seed, String dimension, String generatorClass, String dataPacks,
+                                   String registryDigest, String compatProfile, String generationDigest) {
+        return new WorldIdentity(seed, dimension, generatorClass, dataPacks, registryDigest, compatProfile,
+                generationDigest);
+    }
+
     /**
      * SHA-256 over every component. Stable across JVM runs; suitable as a
      * cache-file key component.
      */
     public String stableKey() {
-        String canonical = seed
-                + "|" + dimension
-                + "|" + generatorClass
-                + "|" + dataPacks
-                + "|" + registryDigest
-                + "|" + compatProfile;
+        // Versioned, length-framed fields prevent delimiter-bearing pack IDs or compat
+        // strings from aliasing a different partition of the same concatenated text.
+        StringBuilder fields = new StringBuilder("worldgen-identity-v2;").append(seed).append(';');
+        for (String field : new String[] {dimension, generatorClass, dataPacks, registryDigest,
+                compatProfile, generationDigest}) {
+            fields.append(field.length()).append(':').append(field);
+        }
+        String canonical = fields.toString();
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
             byte[] hash = digest.digest(canonical.getBytes(StandardCharsets.UTF_8));
@@ -70,8 +86,8 @@ public record WorldIdentity(
             }
             return sb.toString();
         } catch (NoSuchAlgorithmException e) {
-            // SHA-256 is mandatory on every supported JVM; never expected.
-            return Integer.toHexString(canonical.hashCode());
+            // SHA-256 is mandatory on every supported JVM; never silently weaken the key.
+            throw new IllegalStateException("SHA-256 is required for cache identity", e);
         }
     }
 
@@ -92,11 +108,13 @@ public record WorldIdentity(
                 && generatorClass.equals(that.generatorClass)
                 && dataPacks.equals(that.dataPacks)
                 && registryDigest.equals(that.registryDigest)
-                && compatProfile.equals(that.compatProfile);
+                && compatProfile.equals(that.compatProfile)
+                && generationDigest.equals(that.generationDigest);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(seed, dimension, generatorClass, dataPacks, registryDigest, compatProfile);
+        return Objects.hash(seed, dimension, generatorClass, dataPacks, registryDigest, compatProfile,
+                generationDigest);
     }
 }

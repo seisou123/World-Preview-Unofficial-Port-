@@ -7,13 +7,16 @@ import caeruleusTait.world.preview.backend.color.PreviewData;
 import caeruleusTait.world.preview.backend.color.PreviewMappingData;
 import caeruleusTait.world.preview.client.gui.screens.PreviewContainer;
 import caeruleusTait.world.preview.client.gui.widgets.lists.BiomesList;
+import caeruleusTait.world.preview.domain.ui.PageCategory;
 import caeruleusTait.world.preview.domain.ui.PageRegistry;
 import com.mojang.blaze3d.platform.InputConstants;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.components.Button;
+import net.minecraft.client.gui.components.CycleButton;
 import net.minecraft.client.gui.navigation.ScreenRectangle;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.input.MouseButtonEvent;
+import net.minecraft.network.chat.CommonComponents;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
 
@@ -36,13 +39,10 @@ public class SettingsScreen extends Screen {
     private final Map<Identifier, BiomesList.BiomeEntry.State> initialBiomeStates = new java.util.HashMap<>();
 
     private SidebarPanel sidebar;
+    private SettingsLayout layout;
+    private PageCategory selectedCategory = PageCategory.GENERAL;
     private AbstractSettingsPage currentPage;
-    private final AbstractSettingsPage[] pages = new AbstractSettingsPage[6];
-    private final PageRegistry pageRegistry = new PageRegistry();
-
-    private Button doneButton;
-    private Button cancelButton;
-    private Button resetButton;
+    private final PageRegistry pageRegistry;
     private SettingsContentContainer contentContainer;
     /** True between a middle-press autoscroll start on the content container and its release. */
     private boolean contentPanActive;
@@ -59,6 +59,7 @@ public class SettingsScreen extends Screen {
         RenderSettings originalRs = WorldPreview.get().renderSettings();
         this.pendingRender = new RenderSettings();
         copyRenderSettings(originalRs, this.pendingRender);
+        pageRegistry = createPages(pendingConfig, pendingRender, previewContainer, this);
         for (BiomesList.BiomeEntry entry : previewContainer.allBiomes()) {
             initialBiomeStates.put(entry.entry().key().identifier(), entry.state());
         }
@@ -80,254 +81,84 @@ public class SettingsScreen extends Screen {
         dst.apply(src);
     }
 
-    private static final int PANEL_MARGIN = 8;
-    private static final int HEADER_HEIGHT = 28;
-    private static final int BUTTON_HEIGHT = 20;
-    private static final int BUTTON_GAP = 4;
-    private static final int FOOTER_ROW_HEIGHT = 28;
-    private static final int STACKED_FOOTER_HEIGHT = BUTTON_HEIGHT * 3 + BUTTON_GAP * 2 + 8;
-    private static final int CONTENT_GAP = 4;
-
-    private int panelLeft() {
-        return Math.max(0, (width - panelWidth()) / 2);
-    }
-
-    private int panelTop() {
-        return Math.max(0, (height - panelHeight()) / 2);
-    }
-
-    private int panelWidth() {
-        return Math.max(0, Math.min(800, width - PANEL_MARGIN * 2));
-    }
-
-    private int panelHeight() {
-        return Math.max(0, Math.min(600, height - PANEL_MARGIN * 2));
-    }
-
-    /** The title and all page widgets are laid out relative to this panel header. */
-    private int headerHeight() {
-        return Math.min(HEADER_HEIGHT, panelHeight());
-    }
-
-    private int bodyTop() {
-        return Math.min(panelTop() + headerHeight(), panelTop() + panelHeight());
-    }
-
-    private Component resetLabel() {
-        return Component.translatable("world_preview.settings.reset_defaults");
-    }
-
-    private int preferredButtonWidth(Component label) {
-        return Math.max(44, font.width(label.getVisualOrderText()) + 16);
-    }
-
-    private int footerPadding() {
-        return Math.min(8, panelWidth() / 2);
-    }
-
-    private int footerAvailableWidth() {
-        return Math.max(0, panelWidth() - footerPadding() * 2);
-    }
-
-    private boolean stackedFooter() {
-        Component reset = resetLabel();
-        int preferredWidth = preferredButtonWidth(reset)
-                + preferredButtonWidth(net.minecraft.network.chat.CommonComponents.GUI_CANCEL)
-                + preferredButtonWidth(net.minecraft.network.chat.CommonComponents.GUI_DONE)
-                + BUTTON_GAP * 2;
-        return footerAvailableWidth() < preferredWidth
-                && panelHeight() >= headerHeight() + STACKED_FOOTER_HEIGHT;
-    }
-
-    private int footerHeight() {
-        int preferredHeight = stackedFooter() ? STACKED_FOOTER_HEIGHT : FOOTER_ROW_HEIGHT;
-        return Math.min(panelHeight(), preferredHeight);
-    }
-
-    private int footerTop() {
-        return Math.max(bodyTop(), panelTop() + panelHeight() - footerHeight());
-    }
-
-    private int bodyHeight() {
-        return Math.max(0, footerTop() - bodyTop());
-    }
-
-    private boolean stackedSidebar() {
-        return panelWidth() < SettingsTheme.SIDEBAR_WIDTH + 120;
-    }
-
-    private int sidebarWidth() {
-        return Math.min(SettingsTheme.SIDEBAR_WIDTH, panelWidth());
-    }
-
-    private int sidebarCategoryHeight() {
-        int bodyHeight = bodyHeight();
-        if (bodyHeight <= 0) {
-            return 0;
-        }
-        int maxHeight = SettingsTheme.CATEGORY_HEIGHT;
-        return Math.max(1, Math.min(maxHeight, bodyHeight / SidebarPanel.CATEGORIES.length));
-    }
-
-    private int sidebarUsedHeight() {
-        return sidebarCategoryHeight() * SidebarPanel.CATEGORIES.length;
-    }
-
-    private int contentLeft() {
-        int left = panelLeft();
-        if (stackedSidebar()) {
-            return left + Math.min(CONTENT_GAP, panelWidth() / 2);
-        }
-        return left + sidebarWidth() + Math.min(CONTENT_GAP,
-                Math.max(0, panelWidth() - sidebarWidth()));
-    }
-
-    private int contentTop() {
-        if (!stackedSidebar()) {
-            return bodyTop();
-        }
-        int sidebarHeight = Math.min(bodyHeight(), sidebarUsedHeight());
-        int remaining = Math.max(0, bodyHeight() - sidebarHeight);
-        return bodyTop() + sidebarHeight + Math.min(CONTENT_GAP, remaining);
-    }
-
-    private int contentRight() {
-        return panelLeft() + panelWidth() - Math.min(CONTENT_GAP, panelWidth() / 2);
-    }
-
-    private int contentWidth() {
-        return Math.max(0, contentRight() - contentLeft());
-    }
-
-    private int contentHeight() {
-        return Math.max(0, footerTop() - contentTop());
-    }
-
-    private void layoutSidebarButtons() {
-        if (sidebar == null) {
-            return;
-        }
-        int categoryHeight = sidebarCategoryHeight();
-        int x = panelLeft();
-        int y = bodyTop();
-        int availableHeight = bodyHeight();
-        for (Button button : sidebar.buttons()) {
-            int buttonHeight = Math.max(0, Math.min(categoryHeight - 2, availableHeight));
-            button.setX(x);
-            button.setY(y);
-            button.setWidth(sidebarWidth());
-            button.setHeight(buttonHeight);
-            y += categoryHeight;
-            availableHeight = Math.max(0, availableHeight - categoryHeight);
-        }
-    }
-
     @Override
     protected void init() {
-        int selectedCategory = sidebar == null ? 0 : sidebar.selectedIndex();
-        int left = panelLeft();
-        int top = panelTop();
-
-        // Sidebar
-        sidebar = new SidebarPanel(
-                left,
-                top,
-                SettingsTheme.SIDEBAR_WIDTH,
-                SettingsTheme.CATEGORY_HEIGHT * SidebarPanel.CATEGORIES.length,
-                this::onCategoryChange
-        );
-
-        sidebar.buttons().forEach(this::addRenderableWidget);
-
-        // Initialize pages only once. Screen.init is also called on resize, and recreating
-        // pages there would discard pending widget state.
-        if (pages[0] == null) {
-            initPages();
+        List<PageCategory> categories = pageRegistry.categories();
+        layout = SettingsLayout.of(width, height, categories.size());
+        SettingsLayout.Rect nav = layout.navigation();
+        sidebar = null;
+        if (layout.sidebar()) {
+            sidebar = new SidebarPanel(nav, categories, this::selectCategory);
+            sidebar.buttons().forEach(this::addRenderableWidget);
+        } else if (nav.hasArea()) {
+            addRenderableWidget(CycleButton.<PageCategory>builder(SidebarPanel::title, selectedCategory)
+                    .withValues(categories)
+                    .displayOnlyValue()
+                    .create(nav.x(), nav.y(), nav.width(), nav.height(), title,
+                            (button, category) -> selectCategory(category)));
         }
 
-        int contentLeft = left + SettingsTheme.SIDEBAR_WIDTH + 4;
-        int contentTop = top;
-        int contentWidth = Math.max(80, panelWidth() - SettingsTheme.SIDEBAR_WIDTH - 8);
-        int contentHeight = Math.max(40, panelHeight() - SettingsTheme.BOTTOM_HEIGHT - 4);
-        contentContainer = new SettingsContentContainer(contentLeft, contentTop, contentWidth, contentHeight);
+        SettingsLayout.Rect view = layout.content();
+        contentContainer = new SettingsContentContainer(view.x(), view.y(), view.width(), view.height());
         addRenderableWidget(contentContainer);
+        rebuildCurrentPage();
 
-        // Rebuild the previously selected page after a resize, otherwise select the first
-        // category only on the initial screen construction.
-        sidebar.select(Math.max(0, Math.min(selectedCategory, SidebarPanel.CATEGORIES.length - 1)));
-
-        // Bottom buttons
-        int bottomY = panelTop() + panelHeight() - SettingsTheme.BOTTOM_HEIGHT + 4;
-        resetButton = Button.builder(
-                Component.translatable("world_preview.settings.reset_defaults"),
-                b -> {
-                    resetPage(currentPage);
-                    rebuildCurrentPage();
-                }
-        ).bounds(panelLeft() + 12, bottomY, 120, 20).build();
-
-        cancelButton = Button.builder(
-                net.minecraft.network.chat.CommonComponents.GUI_CANCEL,
-                b -> onClose()
-        ).bounds(panelLeft() + panelWidth() / 2 - 50, bottomY, 100, 20).build();
-
-        doneButton = Button.builder(
-                net.minecraft.network.chat.CommonComponents.GUI_DONE,
-                b -> onDone()
-        ).bounds(panelLeft() + panelWidth() - 112, bottomY, 100, 20).build();
-
-        addRenderableWidget(resetButton);
-        addRenderableWidget(cancelButton);
-        addRenderableWidget(doneButton);
+        addFooterButton(layout.reset(), Component.translatable("world_preview.settings.reset_page"), b -> {
+            resetPage(currentPage);
+            rebuildCurrentPage();
+        });
+        addFooterButton(layout.cancel(), CommonComponents.GUI_CANCEL, b -> onClose());
+        addFooterButton(layout.done(), CommonComponents.GUI_DONE, b -> onDone());
     }
 
-    private void initPages() {
-        pages[0] = new GeneralSettingsPage(pendingConfig, previewContainer, this);
-        pages[1] = new CacheSettingsPage(pendingConfig, previewContainer);
-        pages[2] = new ResolutionSettingsPage(pendingRender);
-        pages[3] = new HeightmapSettingsPage(pendingConfig, previewContainer);
-        pages[4] = new DimensionSettingsPage(pendingRender, previewContainer);
-        pages[5] = new BiomesSettingsPage(previewContainer, this, pendingRender.dimension);
-
-        // Register all pages in the domain-level PageRegistry
-        pageRegistry.clear();
-        for (AbstractSettingsPage page : pages) {
-            pageRegistry.register(page.category(), page);
+    private void addFooterButton(SettingsLayout.Rect bounds, Component label, Button.OnPress onPress) {
+        if (bounds.hasArea()) {
+            addRenderableWidget(Button.builder(label, onPress)
+                    .bounds(bounds.x(), bounds.y(), bounds.width(), bounds.height()).build());
         }
     }
 
-    /**
-     * Restores the given page's fields to their defaults. Backs the footer Reset
-     * button: {@code pageRegistry.resetAll()} only resets {@code ConfigBinding}s
-     * and no page registers any, so the button previously did nothing.
-     */
+    static PageRegistry createPages(WorldPreviewConfig cfg, RenderSettings render,
+                                    PreviewContainer preview, SettingsScreen returnTo) {
+        PageRegistry registry = new PageRegistry();
+        for (AbstractSettingsPage page : List.of(
+                new GeneralSettingsPage(cfg, preview),
+                new WorldSettingsPage(cfg, render, preview, returnTo),
+                new MapStyleSettingsPage(cfg),
+                new HeightmapSettingsPage(cfg, preview),
+                new ResolutionSettingsPage(cfg, render),
+                new CacheSettingsPage(cfg, preview, returnTo))) {
+            registry.register(page.category(), page);
+        }
+        return registry;
+    }
+
+    /** Reset only the current page's pending options, not the live settings. */
     static void resetPage(AbstractSettingsPage page) {
         if (page != null) {
             page.reset();
         }
     }
 
-    private void onCategoryChange(int index) {
-        rebuildCurrentPage();
+    private void selectCategory(PageCategory category) {
+        if (selectedCategory != category) {
+            selectedCategory = category;
+            rebuildCurrentPage();
+        }
     }
 
     private void rebuildCurrentPage() {
-        currentPage = pages[sidebar.selectedIndex()];
-
-        // Keep the content area inside the panel and adapt to small windows.
-        int panelLeft = panelLeft();
-        int panelTop = panelTop();
-        int panelWidth = panelWidth();
-        int panelHeight = panelHeight();
-        int contentLeft = panelLeft + SettingsTheme.SIDEBAR_WIDTH + 4;
-        int contentTop = panelTop;
-        int contentWidth = Math.max(80, panelWidth - SettingsTheme.SIDEBAR_WIDTH - 8);
-        int contentHeight = Math.max(40, panelHeight - SettingsTheme.BOTTOM_HEIGHT - 4);
-
-        currentPage.build(new ScreenRectangle(contentLeft, contentTop, contentWidth, contentHeight),
-                previewContainer);
-        contentContainer.setViewportTop(contentTop);
-        contentContainer.setWidgets(currentPage.widgets());
+        currentPage = (AbstractSettingsPage) pageRegistry.get(selectedCategory);
+        SettingsLayout.Rect view = layout.content();
+        contentPanActive = false;
+        contentContainer.visible = view.hasArea();
+        if (view.hasArea()) {
+            int formWidth = Math.max(0, view.width() - SettingsContentContainer.SCROLLBAR_WIDTH);
+            currentPage.build(new ScreenRectangle(view.x(), view.y(), formWidth, view.height()), previewContainer);
+            contentContainer.setWidgets(currentPage.widgets());
+        } else {
+            contentContainer.setWidgets(List.of());
+        }
     }
 
     /**
@@ -352,8 +183,8 @@ public class SettingsScreen extends Screen {
 
         // Materialize widget values into the detached candidates, then normalize and validate
         // before touching live state or any files.
-        for (AbstractSettingsPage page : pages) {
-            page.save();
+        for (var page : pageRegistry.pages()) {
+            ((AbstractSettingsPage) page).save();
         }
         WorldPreviewConfig configCandidate = pendingConfig.normalized();
         RenderSettings renderCandidate = pendingRender.normalized();
@@ -361,28 +192,25 @@ public class SettingsScreen extends Screen {
         renderCandidate.validate();
 
         WorldPreview worldPreview = WorldPreview.get();
+        boolean zoomChanged = worldPreview.renderSettings().pixelsPerChunk() != renderCandidate.pixelsPerChunk();
         worldPreview.saveConfig(configCandidate, renderCandidate, collectConfigBiomeColors());
         applyConfig(configCandidate, worldPreview.cfg());
         applyRenderSettings(renderCandidate, worldPreview.renderSettings());
-        // Re-derive the display's block scale from the freshly applied live
-        // settings.  PreviewDisplay recomputes scaleBlockPos only on explicit
-        // zoom/resize, and the resolution page's cycle-button call ran while
-        // the (not yet applied) pending settings were live, so it was a visual
-        // no-op.  The render-only close path below (resumeLight) never
-        // re-derives the scale either -- without this the preview keeps
-        // drawing at the old block scale until the user zooms or resizes.
-        // While the WorkManager is still suspended its queue pass is a no-op;
-        // resumeLight's resetQueuedRange/invalidateRenderCache re-queue with
-        // the new scale afterwards.
-        previewContainer.previewDisplay().applyIncrementalZoom();
-        // Route through the suspend/resume splitter: a cheap resume when only
-        // UI-level fields changed, the full rebuild path when structural
-        // settings changed (resumeForRebuild applies patchColorData itself when
-        // biome colors were edited).
-        previewContainer.onSettingsClosed(hasBiomeColorEdits());
+        resumePreview(previewContainer, zoomChanged, hasBiomeColorEdits());
         previewContainer.resetTabs();
 
         minecraft.setScreen(parent);
+    }
+
+    /** Called only after applying Done's candidates, or with no zoom on Cancel. */
+    static void resumePreview(PreviewContainer preview, boolean zoomChanged, boolean colorsChanged) {
+        if (zoomChanged) {
+            // Re-derive block scale only after the final draft has become live.
+            // This does not rebuild worldgen; the single close notification below
+            // chooses the retained-state or structural-rebuild path.
+            preview.previewDisplay().applyIncrementalZoom();
+        }
+        preview.onSettingsClosed(colorsChanged);
     }
 
     private Map<Identifier, PreviewMappingData.ColorEntry> collectConfigBiomeColors() {
@@ -440,40 +268,26 @@ public class SettingsScreen extends Screen {
 
     @Override
     public void extractRenderState(GuiGraphicsExtractor graphics, int mouseX, int mouseY, float delta) {
-        // Draw the background directly to avoid triggering the screen blur twice.
         graphics.fill(0, 0, width, height, SettingsTheme.BACKGROUND);
-
-        // Panel backgrounds
-        renderPanelBackgrounds(graphics);
-
-        sidebar.renderBackground(graphics, mouseX, mouseY, delta);
-
+        if (layout != null) {
+            SettingsLayout.Rect panel = layout.panel();
+            if (panel.hasArea()) {
+                graphics.fill(panel.x() - 1, panel.y() - 1, panel.right() + 1, panel.bottom() + 1, SettingsTheme.BORDER);
+                graphics.fill(panel.x(), panel.y(), panel.right(), panel.bottom(), SettingsTheme.PANEL_BG);
+            }
+            SettingsLayout.Rect view = layout.content();
+            if (view.hasArea()) {
+                graphics.fill(view.x(), view.y(), view.right(), view.bottom(), SettingsTheme.CONTENT_BG);
+            }
+            if (sidebar != null) {
+                sidebar.renderBackground(graphics, selectedCategory);
+            }
+            if (layout.headerHeight() >= font.lineHeight) {
+                graphics.centeredText(font, title, width / 2,
+                        panel.y() + (layout.headerHeight() - font.lineHeight) / 2, SettingsTheme.TEXT);
+            }
+        }
         super.extractRenderState(graphics, mouseX, mouseY, delta);
-
-        // Title
-        graphics.centeredText(font, title, width / 2, height / 2 - 162, SettingsTheme.TEXT);
-    }
-
-    private void renderPanelBackgrounds(GuiGraphicsExtractor graphics) {
-        int left = panelLeft();
-        int top = panelTop();
-        int right = left + panelWidth();
-        int bottom = top + panelHeight();
-
-        // Main panel background
-        graphics.fill(left, top, right, bottom, SettingsTheme.PANEL_BG);
-
-        // Border
-        int borderColor = SettingsTheme.BORDER;
-        graphics.fill(left - 1, top - 1, right + 1, top, borderColor);
-        graphics.fill(left - 1, bottom, right + 1, bottom + 1, borderColor);
-        graphics.fill(left - 1, top, left, bottom, borderColor);
-        graphics.fill(right, top, right + 1, bottom, borderColor);
-
-        // Content area background
-        int contentLeft = left + SettingsTheme.SIDEBAR_WIDTH + 4;
-        graphics.fill(contentLeft, top, right - 1, bottom - SettingsTheme.BOTTOM_HEIGHT - 2,
-                SettingsTheme.CONTENT_BG);
     }
 
     @Override
@@ -485,7 +299,7 @@ public class SettingsScreen extends Screen {
         // Restore() undid the edits, so hasBiomeColorEdits() is normally false
         // here; route through the suspend/resume splitter regardless so a still
         // suspended WorkManager is resumed cheaply (no unconditional rebuild).
-        previewContainer.onSettingsClosed(hasBiomeColorEdits());
+        resumePreview(previewContainer, false, hasBiomeColorEdits());
         minecraft.setScreen(parent);
     }
 }

@@ -3,8 +3,13 @@
 package caeruleusTait.world.preview.client.gui.screens;
 
 import caeruleusTait.world.preview.WorldPreview;
+import caeruleusTait.world.preview.backend.runtime.UserPackRevision;
+import caeruleusTait.world.preview.backend.runtime.UserPackSnapshot;
+import caeruleusTait.world.preview.backend.runtime.PreviewRuntimeInputs;
+import caeruleusTait.world.preview.backend.runtime.PreviewPackRepository;
+import caeruleusTait.world.preview.backend.runtime.PreviewReloadTasks;
+import caeruleusTait.world.preview.client.gui.PreparedPreviewContext;
 import caeruleusTait.world.preview.backend.storage.PreviewStorage;
-import caeruleusTait.world.preview.backend.storage.PreviewStorageCacheManager;
 import caeruleusTait.world.preview.client.gui.PreviewContainerDataProvider;
 import caeruleusTait.world.preview.compat.LithostitchedCompat;
 import caeruleusTait.world.preview.mixin.client.CreateWorldScreenAccessor;
@@ -26,7 +31,9 @@ import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.RegistryLayer;
 import net.minecraft.server.WorldLoader;
-import net.minecraft.server.packs.repository.PackRepository;
+import net.minecraft.server.packs.repository.ServerPacksSource;
+import net.minecraft.world.level.validation.DirectoryValidator;
+import net.minecraft.world.level.DataPackConfig;
 import net.minecraft.world.flag.FeatureFlagSet;
 import net.minecraft.world.level.WorldDataConfiguration;
 import net.minecraft.world.level.dimension.LevelStem;
@@ -45,13 +52,9 @@ import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 import static caeruleusTait.world.preview.client.WorldPreviewComponents.LOADING_PREVIEW;
-import static caeruleusTait.world.preview.client.WorldPreviewComponents.SAVING_PREVIEW;
 import static caeruleusTait.world.preview.client.WorldPreviewComponents.TITLE;
 
 public class PreviewTab implements Tab, AutoCloseable, PreviewContainerDataProvider {
@@ -59,20 +62,25 @@ public class PreviewTab implements Tab, AutoCloseable, PreviewContainerDataProvi
     private final CreateWorldScreen createWorldScreen;
     private final WorldCreationUiState uiState;
     private final PreviewContainer previewContainer;
+    private final PreviewWarmup warmup = new PreviewWarmup();
     private final WorldPreview worldPreview = WorldPreview.get();
 
     private final Minecraft minecraft;
 
     // Cached sandbox world-creation context and its fingerprint.
     // See previewWorldCreationContext() for the caching/lifecycle contract.
-    private volatile WorldCreationContext cachedSandboxContext;
-    private volatile SandboxFingerprint cachedSandboxFingerprint;
+    private record CachedSandbox(WorldCreationContext context, SandboxFingerprint fingerprint,
+                                 @Nullable Path source, PreviewRuntimeInputs inputs) {}
+    private volatile CachedSandbox cachedSandbox;
+    private volatile boolean closed;
+    private final java.util.concurrent.atomic.AtomicLong preparationSequence = new java.util.concurrent.atomic.AtomicLong();
 
     public PreviewTab(CreateWorldScreen screen, Minecraft _minecraft) {
         createWorldScreen = screen;
         uiState = screen.getUiState();
         minecraft = _minecraft;
         previewContainer = new PreviewContainer(screen, this);
+        previewContainer.updateSettings(); // Start loading before the tab is selected.
     }
 
     @Override
@@ -95,9 +103,16 @@ public class PreviewTab implements Tab, AutoCloseable, PreviewContainerDataProvi
 
     @Override
     public void close() {
-        cachedSandboxContext = null;
-        cachedSandboxFingerprint = null;
-        previewContainer.close();
+        CachedSandbox old;
+        synchronized (this) {
+            if (closed) return;
+            closed = true;
+            preparationSequence.incrementAndGet();
+            old = cachedSandbox;
+            cachedSandbox = null;
+        }
+        try { previewContainer.close(); }
+        finally { if (old != null) old.inputs().snapshot().close(); }
     }
 
     /**
@@ -118,10 +133,15 @@ public class PreviewTab implements Tab, AutoCloseable, PreviewContainerDataProvi
      * value equality.
      */
     private record SandboxFingerprint(List<String> enabledPacks, List<String> disabledPacks,
-                                      FeatureFlagSet enabledFeatures, String presetId) {
+                                      FeatureFlagSet enabledFeatures, String presetId, @Nullable UserPackRevision userPacks) {
+        SandboxFingerprint withRevision(@Nullable UserPackRevision revision) {
+            return new SandboxFingerprint(enabledPacks, disabledPacks, enabledFeatures, presetId, revision);
+        }
     }
 
-    private SandboxFingerprint currentFingerprint(WorldDataConfiguration dataConfig) {
+    private record WarmupStructure(SandboxFingerprint fingerprint, @Nullable Path source) {}
+
+    private SandboxFingerprint currentFingerprint(WorldDataConfiguration dataConfig, UserPackRevision revision) {
         String presetId;
         try {
             presetId = uiState.getWorldType().preset().unwrapKey()
@@ -133,7 +153,7 @@ public class PreviewTab implements Tab, AutoCloseable, PreviewContainerDataProvi
                 List.copyOf(dataConfig.dataPacks().getEnabled()),     // order-sensitive: pack priority affects the registries
                 List.copyOf(dataConfig.dataPacks().getDisabled()),
                 dataConfig.enabledFeatures(),
-                presetId);
+                presetId, revision);
     }
 
     /**
@@ -157,23 +177,104 @@ public class PreviewTab implements Tab, AutoCloseable, PreviewContainerDataProvi
      */
     @Override
     public @Nullable WorldCreationContext previewWorldCreationContext() {
-        WorldCreationContext uiSettings = uiState.getSettings();
-        WorldDataConfiguration worldDataConfiguration = uiSettings.dataConfiguration();
-
-        SandboxFingerprint fingerprint = currentFingerprint(worldDataConfiguration);
-        WorldCreationContext cached = cachedSandboxContext;
-        if (cached != null && fingerprint.equals(cachedSandboxFingerprint)) {
-            try {
-                return withModCompat(cached.withOptions(o -> uiSettings.options()));
-            } catch (RuntimeException e) {
-                WorldPreview.LOGGER.warn("Sandbox context reuse failed, falling back to full load", e);
-            }
+        try (PreparedPreviewContext prepared = previewPreparation(true).get()) {
+            return prepared.context(); // compatibility: the provider cache retains its owner
         }
+    }
 
-        WorldCreationContext fresh = loadSandboxContext(worldDataConfiguration);
-        cachedSandboxContext = fresh;
-        cachedSandboxFingerprint = fingerprint;
-        return withModCompat(fresh);
+    @Override public boolean checksSourcePacks() { return true; }
+
+    @Override
+    public boolean activatePreview() {
+        warmup.activate(seed(), this::updateSeed);
+        var settings = uiState.getSettings();
+        Path source = ((CreateWorldScreenAccessor) createWorldScreen).worldPreviewSourcePackDirectory();
+        return warmup.matches(settings.options(), new WarmupStructure(
+                currentFingerprint(settings.dataConfiguration(), null), source));
+    }
+
+
+
+    @Override
+    public java.util.function.Supplier<PreparedPreviewContext> previewPreparation(boolean checkSource) {
+        return previewPreparation(checkSource, () -> true);
+    }
+
+    @Override
+    public java.util.function.Supplier<PreparedPreviewContext> previewPreparation(boolean checkSource,
+            java.util.function.BooleanSupplier stillCurrent) {
+        // This method is called on the render thread, before scheduling the byte pass.
+        WorldCreationContext settings = uiState.getSettings();
+        WorldDataConfiguration current = settings.dataConfiguration();
+        // NeoForge may augment the requested DataPackConfig during repository configuration.
+        WorldDataConfiguration config = new WorldDataConfiguration(new DataPackConfig(
+                List.copyOf(current.dataPacks().getEnabled()), List.copyOf(current.dataPacks().getDisabled())),
+                current.enabledFeatures());
+        SandboxFingerprint base = currentFingerprint(config, null);
+        Path source = ((CreateWorldScreenAccessor) createWorldScreen).worldPreviewSourcePackDirectory();
+        long sequence;
+        synchronized (this) { sequence = preparationSequence.incrementAndGet(); }
+        WorldOptions options = warmup.prepare(settings.options(), seed(), new WarmupStructure(base, source));
+        return () -> prepareSandbox(options, config, base, source, checkSource, sequence, stillCurrent);
+    }
+
+    private PreparedPreviewContext prepareSandbox(WorldOptions options, WorldDataConfiguration config,
+            SandboxFingerprint base, @Nullable Path source, boolean checkSource, long sequence,
+            java.util.function.BooleanSupplier stillCurrent) {
+        UserPackSnapshot candidate = null;
+        UserPackSnapshot.Lease cacheLease = null;
+        try {
+            CachedSandbox old;
+            synchronized (this) {
+                requireCurrent(sequence, stillCurrent);
+                old = cachedSandbox;
+                if (old != null) cacheLease = old.inputs().retain();
+            }
+            boolean sameBase = old != null && java.util.Objects.equals(source, old.source())
+                    && base.equals(old.fingerprint().withRevision(null));
+            if (checkSource || !sameBase) candidate = UserPackSnapshot.capture(source);
+            UserPackRevision revision = candidate == null
+                    ? java.util.Objects.requireNonNull(old).inputs().revision() : candidate.revision();
+            SandboxFingerprint fingerprint = base.withRevision(revision);
+            if (old != null && fingerprint.equals(old.fingerprint())) {
+                WorldCreationContext context = withModCompat(old.context().withOptions(o -> options));
+                synchronized (this) {
+                    requireCurrent(sequence, stillCurrent);
+                    return PreparedPreviewContext.borrowed(context, fingerprint, old.inputs());
+                }
+            }
+            requireCurrent(sequence, stillCurrent);
+            // Use the loader-patched factory on the private tree; never reload, mutate,
+            // or close the CreateWorldScreen's shared pack-selection repository.
+            var discovered = ServerPacksSource.createPackRepository(java.util.Objects.requireNonNull(candidate).directory(),
+                    new DirectoryValidator(path -> false));
+            discovered.reload();
+            var inputs = new PreviewRuntimeInputs(candidate, PreviewPackRepository.builtinPacks(discovered));
+            var loaded = loadSandboxContext(config, options, base.presetId(), inputs);
+            var selectedInputs = inputs.withSelection(loaded.selectedPackIds());
+            WorldCreationContext fresh = loaded.context();
+            WorldCreationContext context = withModCompat(fresh);
+            PreparedPreviewContext result;
+            synchronized (this) {
+                requireCurrent(sequence, stillCurrent);
+                result = PreparedPreviewContext.borrowed(context, fingerprint, selectedInputs);
+                cachedSandbox = new CachedSandbox(fresh, fingerprint, source, selectedInputs);
+                candidate = null; // ownership transferred to cachedSandbox
+            }
+            if (old != null) old.inputs().snapshot().close();
+            return result;
+        } catch (java.io.IOException e) {
+            throw new java.io.UncheckedIOException("Unable to prepare source datapacks", e);
+        } finally {
+            if (cacheLease != null) cacheLease.close();
+            if (candidate != null) candidate.close();
+        }
+    }
+
+    private void requireCurrent(long sequence, java.util.function.BooleanSupplier stillCurrent) {
+        if (closed || preparationSequence.get() != sequence || !stillCurrent.getAsBoolean()) {
+            throw new java.util.concurrent.CancellationException("Preview sandbox request superseded");
+        }
     }
 
     /**
@@ -220,7 +321,8 @@ public class PreviewTab implements Tab, AutoCloseable, PreviewContainerDataProvi
     @Override
     public Object worldgenStructuralFingerprint() {
         try {
-            return currentFingerprint(uiState.getSettings().dataConfiguration());
+            CachedSandbox cached = cachedSandbox;
+            return currentFingerprint(uiState.getSettings().dataConfiguration(), cached == null ? null : cached.inputs().revision());
         } catch (RuntimeException e) {
             // UI state not fingerprintable yet: differ on purpose so the
             // container takes the conservative full-rebuild path.
@@ -228,24 +330,34 @@ public class PreviewTab implements Tab, AutoCloseable, PreviewContainerDataProvi
         }
     }
 
-    /**
-     * Full sandbox load, unchanged from the original previewWorldCreationContext()
-     * body. The result only depends on the datapack configuration plus the
-     * world type preset; the seed is just an options component.
-     */
-    private WorldCreationContext loadSandboxContext(WorldDataConfiguration worldDataConfiguration) {
-        record Cookie(WorldGenSettings worldGenSettings) {}
+    /** Preserve the actual loader-selected order in addition to effective feature flags. */
+    private record LoadedSandbox(WorldCreationContext context, List<String> selectedPackIds) {}
 
-        PackRepository packRepository = ((CreateWorldScreenAccessor) createWorldScreen).invokeGetDataPackSelectionSettings(worldDataConfiguration).getSecond();
+    private LoadedSandbox loadSandboxContext(WorldDataConfiguration worldDataConfiguration,
+            WorldOptions options, String presetId, PreviewRuntimeInputs inputs) {
+        record Cookie(WorldGenSettings worldGenSettings, WorldDataConfiguration effectiveConfig) {}
+
+        var packRepository = PreviewPackRepository.create(inputs, inputs.builtins());
         WorldLoader.PackConfig packConfig = new WorldLoader.PackConfig(packRepository, worldDataConfiguration, false, true);
         WorldLoader.InitConfig initConfig = new WorldLoader.InitConfig(packConfig, Commands.CommandSelection.INTEGRATED, PermissionSet.NO_PERMISSIONS);
-        CompletableFuture<WorldCreationContext> completableFuture = WorldLoader.load(
+        var reloadTasks = new PreviewReloadTasks();
+        UserPackSnapshot.Lease loading = inputs.retain();
+        // WorldLoader can fail before the remaining listeners stop reading the
+        // private packs. Keep a lease until they exit, without closing either executor.
+        reloadTasks.drained().thenRunAsync(loading::close).exceptionally(failure -> {
+            WorldPreview.LOGGER.warn("Failed to release preview sandbox reload resources", failure);
+            return null;
+        });
+        CompletableFuture<LoadedSandbox> completableFuture;
+        try {
+            completableFuture = reloadTasks.observeResult(WorldLoader.load(
                 initConfig,
                 dataLoadContext -> {
                     WorldDimensions worldDimensions;
                     try {
                         // If a WorldPreset is available, use it to generate the dimensions
-                        ResourceKey<WorldPreset> worldPresetKey = uiState.getWorldType().preset().unwrapKey().orElseThrow();
+                        if (presetId.equals("<fallback>")) throw new NoSuchElementException();
+                        ResourceKey<WorldPreset> worldPresetKey = ResourceKey.create(Registries.WORLD_PRESET, net.minecraft.resources.Identifier.parse(presetId));
                         Holder<WorldPreset> holder = dataLoadContext.datapackWorldgen().lookupOrThrow(Registries.WORLD_PRESET).getOrThrow(worldPresetKey);
                         WorldPreset worldPreset = holder.value();
                         worldDimensions = worldPreset.createWorldDimensions();
@@ -253,31 +365,36 @@ public class PreviewTab implements Tab, AutoCloseable, PreviewContainerDataProvi
                         // Otherwise, create the dimensions using the world data (necessary if re-creating a world)
                         worldDimensions = WorldPresets.createNormalWorldDimensions(dataLoadContext.datapackWorldgen());
                     }
-                    WorldGenSettings worldGenSettings = new WorldGenSettings(uiState.getSettings().options(), worldDimensions);
+                    WorldGenSettings worldGenSettings = new WorldGenSettings(options, worldDimensions);
                     return new WorldLoader.DataLoadOutput<>(
-                            new Cookie(worldGenSettings),
+                            new Cookie(worldGenSettings, dataLoadContext.dataConfiguration()),
                             dataLoadContext.datapackDimensions()
                     );
                 }
                 ,
                 (closeableResourceManager, reloadableServerResources, layeredRegistryAccess, cookie) -> {
-                    // Do NOT close closeableResourceManager here.
-                    // In MC 1.21.11+/26.x, the vanilla resource pack's ZipFileSystem is shared
-                    // between this temporary resource manager and the game's main
-                    // resource manager. Closing it here invalidates the vanilla jar's
-                    // zip channel for ALL subsequent reads, causing
-                    // ClosedChannelException on the next previewWorldCreationContext()
-                    // call (e.g. when the user changes seed/dimension/settings).
-                    return new WorldCreationContext(cookie.worldGenSettings, layeredRegistryAccess, reloadableServerResources, worldDataConfiguration);
+                    // Pack views never close borrowed vanilla/mod resources. Private
+                    // user resources close only after the snapshot's last lease.
+                    inputs.snapshot().own(closeableResourceManager);
+                    var context = new WorldCreationContext(cookie.worldGenSettings(), layeredRegistryAccess,
+                            reloadableServerResources, cookie.effectiveConfig());
+                    return new LoadedSandbox(context, packRepository.getSelectedPacks().stream()
+                            .map(net.minecraft.server.packs.repository.Pack::getId).toList());
                 },
-                Util.backgroundExecutor(),
-                minecraft
-        );
-
+                reloadTasks.wrap(Util.backgroundExecutor()),
+                reloadTasks.wrap(minecraft)
+            ));
+        } catch (RuntimeException | Error e) {
+            reloadTasks.finishRegistration();
+            throw e;
+        }
         try {
             return completableFuture.get();
-        } catch (InterruptedException | ExecutionException e) {
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
             throw new RuntimeException(e);
+        } catch (ExecutionException e) {
+            throw new RuntimeException(e.getCause());
         }
     }
 
@@ -293,25 +410,21 @@ public class PreviewTab implements Tab, AutoCloseable, PreviewContainerDataProvi
         return Component.empty();
     }
 
-    private String filename(long seed) {
-        return String.format("%s-%s.zip", seed, cacheFileCompatPart());
-    }
-
     @Override
     public void storePreviewStorage(long seed, PreviewStorage storage) {
         if (!worldPreview.cfg().cacheInNew) {
             return;
         }
-        // Resolve the path here (it depends on the current config dir) but
-        // leave the zip write to the cache I/O thread: it used to flash a
-        // "Saving preview" screen while the render thread serialized every
-        // sampled section.
-        PreviewStorageCacheManager.writeCacheAsync(this, storage, cacheDir().resolve(filename(seed)));
+        storeBoundPreviewStorage(seed, storage);
     }
 
     @Override
     public PreviewStorage loadPreviewStorage(long seed, int yMin, int yMax) {
         if (!worldPreview.cfg().cacheInNew) {
+            return new PreviewStorage(yMin, yMax);
+        }
+        final var target = cacheTarget(seed);
+        if (target == null) {
             return new PreviewStorage(yMin, yMax);
         }
 
@@ -320,15 +433,17 @@ public class PreviewTab implements Tab, AutoCloseable, PreviewContainerDataProvi
         // CreateWorldScreen.init() which corrupts render state and causes
         // the "black screen until drag" bug.
         if (previewContainer.isUpdating()) {
-            return readCacheFile(yMin, yMax, cacheDir().resolve(filename(seed)));
+            return readBoundPreviewStorage(yMin, yMax, target);
         }
 
         previewContainer.setCacheLoading(true);
         minecraft.setScreen(new PreviewCacheLoadingScreen(LOADING_PREVIEW));
-        final PreviewStorage res = readCacheFile(yMin, yMax, cacheDir().resolve(filename(seed)));
-        minecraft.setScreen(createWorldScreen);
-        previewContainer.setCacheLoading(false);
-        return res;
+        try {
+            return readBoundPreviewStorage(yMin, yMax, target);
+        } finally {
+            minecraft.setScreen(createWorldScreen);
+            previewContainer.setCacheLoading(false);
+        }
     }
 
     public void openAnalysisScreen() {

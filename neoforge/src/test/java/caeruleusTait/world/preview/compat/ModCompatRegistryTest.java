@@ -56,6 +56,14 @@ class ModCompatRegistryTest {
     }
 
     @Test
+    void isModInstalledIgnoresDisabledCompatibilityState() {
+        registry.setInstalledMods(java.util.Set.of("test_mod"));
+        registry.setDisabledMods(java.util.Set.of("test_mod"));
+        assertTrue(registry.isModInstalled("test_mod"));
+        assertFalse(registry.isModInstalled("missing_mod"));
+    }
+
+    @Test
     void testSelectAdapterWithNullChunkGenerator() {
         ChunkGeneratorAdapter adapter = registry.selectAdapter(null, null);
         assertNotNull(adapter);

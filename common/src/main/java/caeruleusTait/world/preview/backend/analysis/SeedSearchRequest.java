@@ -63,6 +63,10 @@ public record SeedSearchRequest(
         if (maxHits < 1 || maxHits > MAX_HITS_LIMIT) {
             throw new IllegalArgumentException("maxHits must be 1-" + MAX_HITS_LIMIT);
         }
+        if (criteria.stream().anyMatch(criterion -> !(criterion instanceof SearchCriterion.Structure))) {
+            SeedSearchGrid.checkedSize(((long) viewMaxX - viewMinX) / sampleStep + 1,
+                    ((long) viewMaxZ - viewMinZ) / sampleStep + 1);
+        }
     }
 
     /**

@@ -21,6 +21,7 @@ import net.minecraft.world.level.dimension.LevelStem;
 import net.minecraft.world.level.levelgen.structure.Structure;
 import org.jetbrains.annotations.Nullable;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashSet;
@@ -118,7 +119,7 @@ final class SidebarEntryFactory {
         worldPreview.writeMissingStructures(missing);
 
         Registry<Item> itemRegistry = layeredRegistryAccess.compositeAccess().lookupOrThrow(Registries.ITEM);
-        return strucutreRegistry.listElements()
+        return collectStructureEntries(strucutreRegistry.listElements()
                 .map(x -> {
                     final short id = previewData.struct2Id().getShort(x.key().identifier().toString());
                     if (id < 0 || id >= previewData.structId2StructData().length) {
@@ -134,11 +135,27 @@ final class SidebarEntryFactory {
                             structureData.showByDefault(),
                             structureData.showByDefault()
                     );
-                })
-                .filter(Objects::nonNull)
-                .sorted(Comparator.comparingInt(StructuresList.StructureEntry::id))
-                .toArray(StructuresList.StructureEntry[]::new);
+                }));
+    }
 
+    /** A failed batch must retire every entry created before the failure. */
+    static StructuresList.StructureEntry[] collectStructureEntries(
+            java.util.stream.Stream<StructuresList.StructureEntry> candidates) {
+        List<StructuresList.StructureEntry> created = new ArrayList<>();
+        try (candidates) {
+            candidates.filter(Objects::nonNull).forEachOrdered(created::add);
+            return created.stream().sorted(Comparator.comparingInt(StructuresList.StructureEntry::id))
+                    .toArray(StructuresList.StructureEntry[]::new);
+        } catch (RuntimeException | Error failure) {
+            for (var entry : created) {
+                try {
+                    entry.closeIconTexture();
+                } catch (RuntimeException | Error cleanup) {
+                    if (failure != cleanup) failure.addSuppressed(cleanup);
+                }
+            }
+            throw failure;
+        }
     }
 
 }

@@ -105,8 +105,11 @@ public class SurfaceEstimateWorkUnit extends WorkUnit {
         if (cached != null && cached.randomState() == randomState && cached.lod() == lod) {
             return cached.field();
         }
-        final SurfaceEstimateField field =
-                new SurfaceEstimateField(randomState, settings, lod);
+        final SurfaceEstimateField field = new SurfaceEstimateField(randomState, settings, lod,
+                (x, z, width, height, stride, canceled) -> {
+                    final var gpu = utils.gpuHeightScan();
+                    return gpu == null ? null : gpu.trySurfaceEstimateGrid(x, z, width, height, stride, canceled);
+                });
         CACHED.set(new CachedField(randomState, lod, field));
         return field;
     }
@@ -147,7 +150,7 @@ public class SurfaceEstimateWorkUnit extends WorkUnit {
             for (int bz = 0; bz < spanBlocks; bz += stride) {
                 final int blockX = minBlockX + bx;
                 final int blockZ = minBlockZ + bz;
-                final float estimate = field.sampleBlock(blockX, blockZ);
+                final float estimate = field.sampleBlock(blockX, blockZ, this::isCanceled);
                 if (Float.isNaN(estimate)) {
                     continue;
                 }
