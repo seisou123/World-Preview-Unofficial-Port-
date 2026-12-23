@@ -124,6 +124,16 @@ public class BiomePickerList extends BaseObjectSelectionList<BiomePickerList.Row
         selected.clear();
     }
 
+    /** Restore only selections that still exist in the active biome registry. */
+    public void restoreSelection(List<ResourceLocation> ids) {
+        selected.clear();
+        for (var entry : entries) {
+            ResourceLocation id = entry.entry().key().location();
+            if (ids.contains(id)) selected.add(id);
+            if (selected.size() >= maxSelections) break;
+        }
+    }
+
     /** Selects exactly the given biome (used to prefill from a right-clicked entry); null clears. */
     public void selectOnly(@Nullable ResourceLocation id) {
         selected.clear();

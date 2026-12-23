@@ -175,6 +175,14 @@ class PreviewStorageCacheKeyFlagsTest {
     }
 
     @Test
+    void fullColumnAndSingleLayerCompletionDoNotShareAKey() {
+        var config = cfg(32, 255, true, false, false);
+        long layerFlags = PreviewStorageCacheManager.configSamplingFlags(config);
+        config.buildFullVertChunk = true;
+        assertEquals(1L << 41, layerFlags ^ PreviewStorageCacheManager.configSamplingFlags(config));
+    }
+
+    @Test
     void overlayFlagDoesNotDisturbTheOtherFields() {
         // Turning the overlay on must not be able to impersonate any other
         // sampling-config combination: the key with bit 39 set must be new.

@@ -16,7 +16,11 @@ package caeruleusTait.world.preview.backend.terrain;
  * </ul>
  * </p>
  * <p>
- * Performance: O(WxH) single pass, no recursion, no object allocation.
+ * Performance: O(WxH) per level, no recursion, no per-pixel allocation.
+ * The next contour level for every possible unsigned height is precomputed so
+ * the per-cell loop has no integer division, the row corners roll along X so
+ * each height is read twice per cell instead of four times, and a cell only
+ * interpolates the edges its Marching Squares case actually draws.
  * </p>
  */
 public final class ContourRenderer {
@@ -28,6 +32,12 @@ public final class ContourRenderer {
     /** Exact per-channel blend tables, shared by every pixel and render call. */
     private final int[] majorBlend;
     private final int[] minorBlend;
+    /**
+     * {@code nextLevel[h] = (h / interval + 1) * interval} for every unsigned
+     * short height, so the per-cell first contour level is a table read.
+     */
+    private final int[] majorNextLevel;
+    private final int[] minorNextLevel;
 
     /**
      * Create a contour renderer.
@@ -42,6 +52,8 @@ public final class ContourRenderer {
         this.minorInterval = drawMinor ? Math.max(1, majorInterval / 5) : 0;
         this.majorBlend = blendTable(majorColor);
         this.minorBlend = drawMinor ? blendTable(minorColor) : null;
+        this.majorNextLevel = nextLevelTable(this.majorInterval);
+        this.minorNextLevel = drawMinor ? nextLevelTable(this.minorInterval) : null;
     }
 
     /**
@@ -63,56 +75,54 @@ public final class ContourRenderer {
      * @param height  Field height
      */
     public void render(short[] heights, int[] colors, int width, int height) {
-        if (minorInterval > 0) {
-            renderContourLevel(heights, colors, width, height, minorInterval, minorBlend);
+        if (width < 2 || height < 2) {
+            return;
         }
-        renderContourLevel(heights, colors, width, height, majorInterval, majorBlend);
+        if (minorInterval > 0) {
+            renderContourLevel(heights, colors, width, height, minorInterval, minorBlend, minorNextLevel);
+        }
+        renderContourLevel(heights, colors, width, height, majorInterval, majorBlend, majorNextLevel);
     }
 
     /**
      * Execute Marching Squares contour drawing for a single interval level.
      */
     private void renderContourLevel(short[] heights, int[] colors, int width, int height,
-                                    int interval, int[] blend) {
+                                    int interval, int[] blend, int[] nextLevel) {
+        final int limit = colors.length;
         for (int y = 0; y < height - 1; y++) {
+            final int rowTop = y * width;
+            final int rowBottom = rowTop + width;
+            // The two left corners roll along X: every interior height is
+            // shared by the neighbouring cells.
+            int h00 = heights[rowTop] & 0xFFFF;
+            int h10 = heights[rowTop + 1] & 0xFFFF;
             for (int x = 0; x < width - 1; x++) {
-                int idx00 = y * width + x;
-                int idx10 = y * width + x + 1;
-                int idx01 = (y + 1) * width + x;
-                int idx11 = (y + 1) * width + x + 1;
-
-                int h00 = heights[idx00] & 0xFFFF;
-                int h10 = heights[idx10] & 0xFFFF;
-                int h01 = heights[idx01] & 0xFFFF;
-                int h11 = heights[idx11] & 0xFFFF;
+                final int h01 = heights[rowBottom + x] & 0xFFFF;
+                final int h11 = heights[rowBottom + x + 1] & 0xFFFF;
 
                 // Check if this 2x2 cell crosses any contour level
-                int minH = Math.min(Math.min(h00, h10), Math.min(h01, h11));
-                int maxH = Math.max(Math.max(h00, h10), Math.max(h01, h11));
+                final int minH = Math.min(Math.min(h00, h10), Math.min(h01, h11));
+                final int maxH = Math.max(Math.max(h00, h10), Math.max(h01, h11));
 
-                if (maxH - minH < 1) continue; // Flat area, no contours
-
-                // Find all contour levels within this cell's range
-                int firstLevel = ((minH / interval) + 1) * interval;
-                if (firstLevel < minH) firstLevel += interval;
-
-                for (int level = firstLevel; level <= maxH; level += interval) {
+                // nextLevel[minH] is always greater than minH, so a flat cell
+                // simply runs zero levels; a level inside (minH, maxH] always
+                // has one corner on each side, so mc is never 0 or 15.
+                for (int level = nextLevel[minH]; level <= maxH; level += interval) {
                     // For each contour level, check its crossing pattern in the 2x2 cell
-                    boolean above00 = h00 >= level;
-                    boolean above10 = h10 >= level;
-                    boolean above01 = h01 >= level;
-                    boolean above11 = h11 >= level;
+                    final int mc = (h00 >= level ? 1 : 0) | (h10 >= level ? 2 : 0)
+                            | (h11 >= level ? 4 : 0) | (h01 >= level ? 8 : 0);
 
-                    // Marching Squares case (4 bits)
-                    int mc = (above00 ? 1 : 0) | (above10 ? 2 : 0) | (above11 ? 4 : 0) | (above01 ? 8 : 0);
-
-                    // Skip if all corners are above or all below
-                    if (mc == 0 || mc == 15) continue;
-
-                    // Check each pixel for contour drawing
-                    // Use bilinear interpolation for contour position, draw on nearest pixel
-                    drawContourInCell(colors, width, x, y,
+                    // Interpolate only the edges this case draws; the
+                    // segment order per case is unchanged from the
+                    // original implementation.
+                    drawContourInCell(colors, limit, width, x, y,
                             h00, h10, h01, h11, level, blend, mc);
+                }
+
+                h00 = h10;
+                if (x + 2 < width) {
+                    h10 = heights[rowTop + x + 2] & 0xFFFF;
                 }
             }
         }
@@ -122,55 +132,46 @@ public final class ContourRenderer {
      * Draw contour segments within a single 2x2 cell based on Marching Squares case.
      * Uses bilinear interpolation to precisely compute contour edge crossing positions.
      */
-    private void drawContourInCell(int[] colors, int width,
-                                   int x, int y,
-                                   int h00, int h10, int h01, int h11,
-                                   int level, int[] blend, int mc) {
-        // The interpolated fraction is only used to choose the nearer endpoint.
-        // Compare against the exact midpoint instead of dividing four floats.
-        int tTop = nearestEndpoint(h00, h10, level);
-        int tRight = nearestEndpoint(h10, h11, level);
-        int tBottom = nearestEndpoint(h01, h11, level);
-        int tLeft = nearestEndpoint(h00, h01, level);
-
-        // Determine segment endpoints based on Marching Squares case
-        // and draw on corresponding pixels
+    private static void drawContourInCell(int[] colors, int limit, int width,
+                                          int x, int y,
+                                          int h00, int h10, int h01, int h11,
+                                          int level, int[] blend, int mc) {
         switch (mc) {
             case 1, 14 -> { // Top-left corner
-                drawEdgePoint(colors, width, x, y, tTop, 0, blend);
-                drawEdgePoint(colors, width, x, y, tLeft, 1, blend);
+                drawEdgePoint(colors, limit, width, x, y, nearestEndpoint(h00, h10, level), 0, blend);
+                drawEdgePoint(colors, limit, width, x, y, nearestEndpoint(h00, h01, level), 1, blend);
             }
             case 2, 13 -> { // Top-right corner
-                drawEdgePoint(colors, width, x, y, tTop, 0, blend);
-                drawEdgePoint(colors, width, x + 1, y, tRight, 1, blend);
+                drawEdgePoint(colors, limit, width, x, y, nearestEndpoint(h00, h10, level), 0, blend);
+                drawEdgePoint(colors, limit, width, x + 1, y, nearestEndpoint(h10, h11, level), 1, blend);
             }
             case 4, 11 -> { // Bottom-right corner
-                drawEdgePoint(colors, width, x + 1, y, tRight, 1, blend);
-                drawEdgePoint(colors, width, x, y + 1, tBottom, 0, blend);
+                drawEdgePoint(colors, limit, width, x + 1, y, nearestEndpoint(h10, h11, level), 1, blend);
+                drawEdgePoint(colors, limit, width, x, y + 1, nearestEndpoint(h01, h11, level), 0, blend);
             }
             case 8, 7 -> { // Bottom-left corner
-                drawEdgePoint(colors, width, x, y, tLeft, 1, blend);
-                drawEdgePoint(colors, width, x, y + 1, tBottom, 0, blend);
+                drawEdgePoint(colors, limit, width, x, y, nearestEndpoint(h00, h01, level), 1, blend);
+                drawEdgePoint(colors, limit, width, x, y + 1, nearestEndpoint(h01, h11, level), 0, blend);
             }
             case 3, 12 -> { // Horizontal line: crosses the left and right edges
-                drawEdgePoint(colors, width, x, y, tLeft, 1, blend);
-                drawEdgePoint(colors, width, x + 1, y, tRight, 1, blend);
+                drawEdgePoint(colors, limit, width, x, y, nearestEndpoint(h00, h01, level), 1, blend);
+                drawEdgePoint(colors, limit, width, x + 1, y, nearestEndpoint(h10, h11, level), 1, blend);
             }
             case 6, 9 -> { // Vertical line: crosses the top and bottom edges
-                drawEdgePoint(colors, width, x, y, tTop, 0, blend);
-                drawEdgePoint(colors, width, x, y + 1, tBottom, 0, blend);
+                drawEdgePoint(colors, limit, width, x, y, nearestEndpoint(h00, h10, level), 0, blend);
+                drawEdgePoint(colors, limit, width, x, y + 1, nearestEndpoint(h01, h11, level), 0, blend);
             }
             case 5 -> { // Saddle: top-left + bottom-right
-                drawEdgePoint(colors, width, x, y, tTop, 0, blend);
-                drawEdgePoint(colors, width, x, y, tLeft, 1, blend);
-                drawEdgePoint(colors, width, x + 1, y, tRight, 1, blend);
-                drawEdgePoint(colors, width, x, y + 1, tBottom, 0, blend);
+                drawEdgePoint(colors, limit, width, x, y, nearestEndpoint(h00, h10, level), 0, blend);
+                drawEdgePoint(colors, limit, width, x, y, nearestEndpoint(h00, h01, level), 1, blend);
+                drawEdgePoint(colors, limit, width, x + 1, y, nearestEndpoint(h10, h11, level), 1, blend);
+                drawEdgePoint(colors, limit, width, x, y + 1, nearestEndpoint(h01, h11, level), 0, blend);
             }
             case 10 -> { // Saddle: top-right + bottom-left
-                drawEdgePoint(colors, width, x, y, tTop, 0, blend);
-                drawEdgePoint(colors, width, x + 1, y, tRight, 1, blend);
-                drawEdgePoint(colors, width, x, y, tLeft, 1, blend);
-                drawEdgePoint(colors, width, x, y + 1, tBottom, 0, blend);
+                drawEdgePoint(colors, limit, width, x, y, nearestEndpoint(h00, h10, level), 0, blend);
+                drawEdgePoint(colors, limit, width, x + 1, y, nearestEndpoint(h10, h11, level), 1, blend);
+                drawEdgePoint(colors, limit, width, x, y, nearestEndpoint(h00, h01, level), 1, blend);
+                drawEdgePoint(colors, limit, width, x, y + 1, nearestEndpoint(h01, h11, level), 0, blend);
             }
         }
     }
@@ -201,15 +202,34 @@ public final class ContourRenderer {
         return table;
     }
 
-    /** Blend each edge hit separately: two edges may land on the same pixel. */
-    private static void drawEdgePoint(int[] colors, int width, int baseX, int baseY, int endpoint, int edge,
-                                      int[] blend) {
-        int px = baseX + (edge == 0 ? endpoint : 0);
-        int py = baseY + (edge == 1 ? endpoint : 0);
-        if (px < 0 || py < 0 || px >= width || py >= colors.length / width) return;
-        int idx = py * width + px;
-        if (idx < 0 || idx >= colors.length) return;
-        int base = colors[idx];
+    /**
+     * {@code (h / interval + 1) * interval} for every unsigned short height.
+     * Fits an int even for the largest interval: the result is at most
+     * 131071.
+     */
+    private static int[] nextLevelTable(int interval) {
+        int[] table = new int[65536];
+        for (int h = 0; h < 65536; h++) {
+            table[h] = (h / interval + 1) * interval;
+        }
+        return table;
+    }
+
+    /**
+     * Blend each edge hit separately: two edges may land on the same pixel.
+     * The caller's loop bounds guarantee the pixel lies inside the field; only
+     * an under-sized color buffer can still be hit, so the guard checks the
+     * index directly instead of dividing the array length by the width.
+     */
+    private static void drawEdgePoint(int[] colors, int limit, int width, int baseX, int baseY,
+                                      int endpoint, int edge, int[] blend) {
+        final int px = baseX + (edge == 0 ? endpoint : 0);
+        final int py = baseY + (edge == 1 ? endpoint : 0);
+        final int idx = py * width + px;
+        if (idx < 0 || idx >= limit) {
+            return;
+        }
+        final int base = colors[idx];
         colors[idx] = (base & 0xFF000000)
                 | blend[base & 255]
                 | blend[256 + ((base >>> 8) & 255)]

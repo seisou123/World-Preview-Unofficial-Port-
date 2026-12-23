@@ -1,6 +1,8 @@
 package caeruleusTait.world.preview.backend.storage;
 
+import caeruleusTait.world.preview.testing.TestBootstrap;
 import com.mojang.blaze3d.platform.NativeImage;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -15,6 +17,11 @@ class PreviewStorageMinimapTest {
     private static final int Y_MAX = 320;
     private static final int BACKGROUND = 0x71335577;
     private static final int[] COLORS = {0xFF112233, 0xFF445566, 0xFF778899, 0x00000000};
+
+    @BeforeEach
+    void installCompressionEnabledPreview() throws Exception {
+        TestBootstrap.installWorldPreview(true);
+    }
 
     private static NativeImage image(int width, int height) {
         NativeImage image = new NativeImage(NativeImage.Format.RGBA, width, height, true);
@@ -35,8 +42,11 @@ class PreviewStorageMinimapTest {
         }
     }
 
-    private static PreviewSection section(PreviewStorage storage, int quartX, int quartZ) {
-        return storage.section4(quartX, 0, quartZ, PreviewStorage.FLAG_BIOME);
+    private static PreviewSectionCompressed.Full section(PreviewStorage storage, int quartX, int quartZ) {
+        PreviewSection section = storage.section4(quartX, 0, quartZ, PreviewStorage.FLAG_BIOME);
+        assertInstanceOf(PreviewSectionCompressed.Full.class, section,
+                "the minimap fixture must exercise compressed sections");
+        return (PreviewSectionCompressed.Full) section;
     }
 
     private static void fill(PreviewSection section, java.util.function.IntBinaryOperator biome) {

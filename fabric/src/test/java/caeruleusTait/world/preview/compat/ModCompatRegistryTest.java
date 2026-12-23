@@ -131,6 +131,24 @@ class ModCompatRegistryTest {
         assertNotNull(ModCompatRegistry.detectInstalledMods());
     }
 
+    @Test
+    void isModInstalledIgnoresDisabledCompatibilityState() {
+        registry.setInstalledMods(java.util.Set.of("c2me-rewrites-chunk-system"));
+        registry.setDisabledMods(java.util.Set.of("c2me-rewrites-chunk-system"));
+
+        assertTrue(registry.isModInstalled("c2me-rewrites-chunk-system"));
+        assertFalse(registry.isModInstalled("missing_mod"));
+    }
+
+    @Test
+    void isModInstalledQueriesLoaderWhenInstalledCacheIsEmpty() {
+        registry.clear();
+        net.fabricmc.loader.api.FabricLoader loader = stubLoader(List.of("c2me-rewrites-chunk-system"));
+
+        assertTrue(ModCompatRegistry.isModInstalled(loader, "c2me-rewrites-chunk-system"));
+        assertFalse(ModCompatRegistry.isModInstalled(loader, "missing_mod"));
+    }
+
     /** Builds a FabricLoader whose getAllMods() returns containers for the given ids. */
     private static net.fabricmc.loader.api.FabricLoader stubLoader(Collection<String> modIds) {
         ClassLoader cl = ModCompatRegistryTest.class.getClassLoader();
@@ -139,6 +157,9 @@ class ModCompatRegistryTest {
                 (proxy, method, args) -> {
                     if ("getAllMods".equals(method.getName())) {
                         return modIds.stream().map(id -> stubContainer(cl, id)).toList();
+                    }
+                    if ("isModLoaded".equals(method.getName())) {
+                        return args != null && args.length == 1 && modIds.contains((String) args[0]);
                     }
                     return null;
                 });

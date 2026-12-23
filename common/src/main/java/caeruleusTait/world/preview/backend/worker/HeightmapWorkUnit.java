@@ -7,6 +7,7 @@ import caeruleusTait.world.preview.backend.WorkManager;
 import caeruleusTait.world.preview.backend.color.PreviewData;
 import caeruleusTait.world.preview.backend.sampler.ChunkSampler;
 import caeruleusTait.world.preview.backend.storage.PreviewStorage;
+import caeruleusTait.world.preview.backend.worker.gpu.GpuHeightScan;
 import caeruleusTait.world.preview.mixin.NoiseChunkAccessor;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.QuartPos;
@@ -50,7 +51,6 @@ public class HeightmapWorkUnit extends WorkUnit {
         }
 
         final NoiseSettings noiseSettings = noiseGeneratorSettings.noiseSettings();
-        final NoiseChunk noiseChunk = sampleUtils.getNoiseChunk(chunkPos, numChunks, false);
         final BlockPos.MutableBlockPos mutableBlockPos = new BlockPos.MutableBlockPos();
 
         final int cellWidth = noiseSettings.getCellWidth();
@@ -100,6 +100,41 @@ public class HeightmapWorkUnit extends WorkUnit {
 
         final Predicate<BlockState> predicate = Heightmap.Types.OCEAN_FLOOR_WG.isOpaque();
 
+        // GPU fast path: the same lattice, the same cell geometry and the same
+        // top-solid semantics. Only attempted when the empty-aquifer rule maps
+        // positive density to an opaque default block (otherwise every column
+        // resolves to the unsampled sentinel and the CPU loop is just as quick).
+        if (predicate.test(noiseGeneratorSettings.defaultBlock())) {
+            final int gpuStride = sampler.blockStride();
+            final GpuHeightScan gpuScan = sampleUtils.gpuHeightScan();
+            if (gpuScan != null && gpuStride % cellWidth == 0) {
+                final int ptsPerAxis = (16 * numChunks) / gpuStride;
+                final int[] heights = gpuScan.tryTopSolidHeights(minBlockX, minBlockZ,
+                        ptsPerAxis, gpuStride, effMinY, effMaxY, this::isCanceled);
+                if (heights != null) {
+                    final boolean canceled = isCanceled();
+                    for (int ix = 0; ix < ptsPerAxis; ++ix) {
+                        for (int iz = 0; iz < ptsPerAxis; ++iz) {
+                            final int height = heights[ix * ptsPerAxis + iz];
+                            mutableBlockPos.set(minBlockX + ix * gpuStride, 0,
+                                    minBlockZ + iz * gpuStride);
+                            if (height != Integer.MIN_VALUE) {
+                                sampler.expandRaw(mutableBlockPos, (short) height, res);
+                            } else if (!canceled) {
+                                sampler.expandRaw(mutableBlockPos, Short.MIN_VALUE, res);
+                            }
+                        }
+                    }
+                    return List.of(res);
+                }
+            }
+        }
+
+        if (isCanceled()) {
+            markInterrupted();
+            return List.of(res);
+        }
+        final NoiseChunk noiseChunk = sampleUtils.getNoiseChunk(chunkPos, numChunks, false);
         noiseChunk.initializeForFirstCellX();
 
         try {

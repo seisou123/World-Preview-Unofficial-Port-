@@ -1,0 +1,8 @@
+{
+  "required": true,
+  "package": "caeruleusTait.world.preview.compat.temperaturebands.mixin",
+  "minVersion": "0.8",
+  "compatibilityLevel": "JAVA_21",
+  "plugin": "caeruleusTait.world.preview.compat.temperaturebands.TemperatureBandsMixinPlugin",
+  "mixins": ["TemperatureBandsWorkManagerMixin"]
+}

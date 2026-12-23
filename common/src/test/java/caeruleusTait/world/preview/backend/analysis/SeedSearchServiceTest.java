@@ -2,15 +2,22 @@ package caeruleusTait.world.preview.backend.analysis;
 
 import net.minecraft.core.BlockPos;
 import net.minecraft.resources.ResourceLocation;
-import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
-import static caeruleusTait.world.preview.backend.analysis.SeedSearchFixtures.*;
-import static org.junit.jupiter.api.Assertions.*;
+import org.junit.jupiter.api.Test;
 
+import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
+
+import static caeruleusTait.world.preview.backend.analysis.SeedSearchFixtures.*;
+import static org.junit.jupiter.api.Assertions.*;
 
 /**
  * Tests the core logic of SeedSearchService.
@@ -19,11 +26,34 @@ import java.util.concurrent.atomic.AtomicReference;
  */
 class SeedSearchServiceTest {
 
+    private static final long TIMEOUT_SECONDS = 10;
+
     private SeedSearchService service;
+    private CompletableFuture<SeedSearchResult> completion;
+    private AtomicReference<Throwable> workerFailure;
 
     @BeforeEach
     void setUp() {
-        service = new SeedSearchService(null, 1);
+        completion = new CompletableFuture<>();
+        workerFailure = new AtomicReference<>();
+        service = new SeedSearchService(1, callback -> {
+            try {
+                callback.run();
+            } catch (Throwable failure) {
+                recordWorkerFailure(failure);
+                throw failure;
+            }
+        });
+    }
+
+    @AfterEach
+    void tearDown() {
+        // Only the test thread closes the service; callbacks run on its worker.
+        service.close();
+        var failure = workerFailure.get();
+        if (failure != null) {
+            fail("Unexpected seed-search worker failure", failure);
+        }
     }
 
     @Test
@@ -31,17 +61,16 @@ class SeedSearchServiceTest {
     void hitStopsFurtherSearch() throws Exception {
         var request = legacyRequest(PLAINS, 100);
 
-        var resultRef = new AtomicReference<SeedSearchResult>();
         // Every seed resolves to the target biome, so the first candidate hits
         var factory = new FakeSamplerFactory(seed -> "minecraft:plains");
 
-        service.startSearch(request, factory, seed -> {}, result -> resultRef.set(result), attempts -> {});
-        Thread.sleep(300);
+        assertTrue(startSearch(request, factory, seed -> {}));
+        var result = awaitResult();
 
-        assertNotNull(resultRef.get());
-        assertInstanceOf(SeedSearchResult.Hit.class, resultRef.get());
+        assertNotNull(result);
+        assertInstanceOf(SeedSearchResult.Hit.class, result);
         // A seed can be any long value, positive or negative
-        assertNotEquals(0, ((SeedSearchResult.Hit) resultRef.get()).seed());
+        assertNotEquals(0, ((SeedSearchResult.Hit) result).seed());
     }
 
     @Test
@@ -49,14 +78,13 @@ class SeedSearchServiceTest {
     void missAfterMaxAttempts() throws Exception {
         var request = legacyRequest(RARE, 10);
 
-        var resultRef = new AtomicReference<SeedSearchResult>();
         var factory = new FakeSamplerFactory(seed -> "minecraft:desert");
 
-        service.startSearch(request, factory, seed -> {}, result -> resultRef.set(result), attempts -> {});
-        Thread.sleep(500);
+        assertTrue(startSearch(request, factory, seed -> {}));
+        var result = awaitResult();
 
-        assertNotNull(resultRef.get());
-        assertInstanceOf(SeedSearchResult.Miss.class, resultRef.get());
+        assertNotNull(result);
+        assertInstanceOf(SeedSearchResult.Miss.class, result);
     }
 
     @Test
@@ -64,18 +92,17 @@ class SeedSearchServiceTest {
     void cancelStopsSearch() throws Exception {
         var request = legacyRequest(RARE, 100);
 
-        var resultRef = new AtomicReference<SeedSearchResult>();
         var hitRef = new AtomicLong(-1);
         var factory = new FakeSamplerFactory(seed -> {
             service.cancel();
             return "minecraft:desert";
         });
 
-        service.startSearch(request, factory, seed -> hitRef.set(seed), result -> resultRef.set(result), attempts -> {});
-        Thread.sleep(300);
+        assertTrue(startSearch(request, factory, hitRef::set));
+        var result = awaitResult();
 
-        assertNotNull(resultRef.get());
-        assertInstanceOf(SeedSearchResult.Cancelled.class, resultRef.get());
+        assertNotNull(result);
+        assertInstanceOf(SeedSearchResult.Cancelled.class, result);
         assertEquals(-1, hitRef.get());
     }
 
@@ -83,11 +110,26 @@ class SeedSearchServiceTest {
     @DisplayName("a duplicate request is rejected")
     void rejectsDuplicateRequest() throws Exception {
         var request = legacyRequest(PLAINS, 100);
+        var samplerEntered = new CountDownLatch(1);
+        var releaseSampler = new CountDownLatch(1);
+        SeedSearchService.SeedContextFactory factory = seed -> (x, y, z, target) -> {
+            samplerEntered.countDown();
+            assertTrue(releaseSampler.await(TIMEOUT_SECONDS, TimeUnit.SECONDS),
+                    "Timed out waiting for the test to release the sampler");
+            return false;
+        };
 
-        var factory = new FakeSamplerFactory(seed -> "minecraft:desert");
-
-        assertTrue(service.startSearch(request, factory, seed -> {}, result -> {}, attempts -> {}));
-        assertFalse(service.startSearch(request, factory, seed -> {}, result -> {}, attempts -> {}));
+        try {
+            assertTrue(startSearch(request, factory, seed -> {}));
+            assertTrue(samplerEntered.await(TIMEOUT_SECONDS, TimeUnit.SECONDS),
+                    "The first request never entered its sampler");
+            assertFalse(startSearch(request, factory, seed -> {}));
+        } finally {
+            service.cancel();
+            // Always unblock the worker before @AfterEach calls service.close().
+            releaseSampler.countDown();
+        }
+        awaitResult();
     }
 
     @Test
@@ -95,14 +137,13 @@ class SeedSearchServiceTest {
     void consecutiveFailuresEarlyAbort() throws Exception {
         var request = legacyRequest(RARE, 100);
 
-        var resultRef = new AtomicReference<SeedSearchResult>();
         var factory = new FailingSamplerFactory();
 
-        service.startSearch(request, factory, seed -> {}, result -> resultRef.set(result), attempts -> {});
-        Thread.sleep(1000);
+        assertTrue(startSearch(request, factory, seed -> {}));
+        var result = awaitResult();
 
-        assertNotNull(resultRef.get());
-        assertInstanceOf(SeedSearchResult.Miss.class, resultRef.get());
+        assertNotNull(result);
+        assertInstanceOf(SeedSearchResult.Miss.class, result);
         // Should abort early after 10 consecutive failures
         assertTrue(factory.callCount.get() >= 10 && factory.callCount.get() <= 15);
     }
@@ -112,18 +153,62 @@ class SeedSearchServiceTest {
     void samplerCloseIsCalled() throws Exception {
         var request = legacyRequest(RARE, 3);
 
-        var resultRef = new AtomicReference<SeedSearchResult>();
         var factory = new CloseTrackingSamplerFactory();
 
-        service.startSearch(request, factory, seed -> {}, result -> resultRef.set(result), attempts -> {});
-        Thread.sleep(500);
+        assertTrue(startSearch(request, factory, seed -> {}));
+        var result = awaitResult();
 
-        assertNotNull(resultRef.get());
+        assertNotNull(result);
         // Every candidate seed must close its sampler
         assertTrue(factory.closeCount.get() >= 1, "BiomeSampler.close() must be called");
     }
 
     // ========== Test helpers ==========
+
+    private boolean startSearch(SeedSearchRequest request, SeedSearchService.SeedContextFactory factory,
+                                Consumer<Long> onHit) {
+        // These fakes use identifier sampling only. Observe creation, sampling and
+        // resource cleanup so production's failure-budget handling cannot hide a test bug.
+        return service.startSearch(request, seed -> {
+            var sampler = onWorker(() -> factory.createSampler(seed));
+            return new SeedSearchService.BiomeSampler() {
+                @Override
+                public boolean sampleContains(int x, int y, int z, ResourceLocation target) throws Exception {
+                    return onWorker(() -> sampler.sampleContains(x, y, z, target));
+                }
+
+                @Override
+                public void close() throws Exception {
+                    onWorker(() -> {
+                        sampler.close();
+                        return null;
+                    });
+                }
+            };
+        }, onHit, completion::complete, attempts -> {});
+    }
+
+    private SeedSearchResult awaitResult() throws Exception {
+        // TimeoutException fails the test; no assumptions, polling or timing delay.
+        return completion.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+    }
+
+    private <T> T onWorker(Callable<T> action) throws Exception {
+        try {
+            return action.call();
+        } catch (SimulatedSamplingException expected) {
+            // Only the failure-budget fixture deliberately throws this exact type.
+            throw expected;
+        } catch (Throwable failure) {
+            recordWorkerFailure(failure);
+            throw failure;
+        }
+    }
+
+    private void recordWorkerFailure(Throwable failure) {
+        workerFailure.compareAndSet(null, failure);
+        completion.completeExceptionally(failure);
+    }
 
     /** Fake seed-context factory that injects results through the BiomeSampler interface. */
     private static class FakeSamplerFactory implements SeedSearchService.SeedContextFactory {
@@ -138,13 +223,19 @@ class SeedSearchServiceTest {
         }
     }
 
+    private static final class SimulatedSamplingException extends RuntimeException {
+        SimulatedSamplingException() {
+            super("simulated error");
+        }
+    }
+
     // Helper: a factory whose samplers always throw
     private static class FailingSamplerFactory implements SeedSearchService.SeedContextFactory {
         final AtomicInteger callCount = new AtomicInteger(0);
         @Override
         public SeedSearchService.BiomeSampler createSampler(long seed) {
             callCount.incrementAndGet();
-            return (x, y, z, target) -> { throw new RuntimeException("simulated error"); };
+            return (x, y, z, target) -> { throw new SimulatedSamplingException(); };
         }
     }
 
@@ -180,11 +271,10 @@ class SeedSearchServiceTest {
             }
         };
 
-        var resultRef = new AtomicReference<SeedSearchResult>();
-        service.startSearch(request, factory, seed -> {}, result -> resultRef.set(result), attempts -> {});
-        Thread.sleep(1000);
+        assertTrue(startSearch(request, factory, seed -> {}));
+        var result = awaitResult();
 
-        assertNotNull(resultRef.get());
+        assertNotNull(result);
         // Each seed appears once, so the deduplicated set size equals the seed count
         assertEquals(20, seedsSeen.size());
     }

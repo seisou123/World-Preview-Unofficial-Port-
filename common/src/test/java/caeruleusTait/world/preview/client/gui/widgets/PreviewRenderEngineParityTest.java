@@ -90,4 +90,103 @@ class PreviewRenderEngineParityTest {
             }
         }
     }
+
+    /**
+     * The preloaded overlay grid must reproduce the coordinate-window
+     * neighbour rule of the section-reading implementation, for every edge,
+     * stride and window size (including windows whose span is not a multiple
+     * of the stride).
+     */
+    @Test
+    void overlayGridMatchesTheCoordinateWindowEverywhere() {
+        final Random random = new Random(0x47524944);
+        final int[] world = {0xFF102030, 0x00000000, 0xFFFFFFFF};
+        for (int stride = 1; stride <= 3; stride++) {
+            for (int cols = 1; cols <= 7; cols++) {
+                for (int rows = 1; rows <= 5; rows++) {
+                    for (int spanX = (cols - 1) * stride + 1; spanX <= cols * stride; spanX++)
+                        for (int spanZ = (rows - 1) * stride + 1; spanZ <= rows * stride; spanZ++) {
+                            final short[] grid = new short[cols * rows];
+                            for (int i = 0; i < grid.length; i++) {
+                                final int sel = random.nextInt(10);
+                                grid[i] = sel == 0 ? Short.MIN_VALUE
+                                        : sel < 4 ? (short) (60 + random.nextInt(10))
+                                        : (short) (40 + random.nextInt(70));
+                            }
+                            final int seaLevel = 63;
+                            for (int gj = 0; gj < rows; gj++) {
+                                for (int gi = 0; gi < cols; gi++) {
+                                    for (int color : world) {
+                                        assertEquals(
+                                                referenceOverlay(color, grid, cols, gi, gj,
+                                                        stride, spanX, spanZ, seaLevel),
+                                                PreviewRenderEngine.applyNoiseOverlayFromGrid(
+                                                        color, grid, gi, gj, cols, rows, seaLevel),
+                                                "noise overlay gi=" + gi + ", gj=" + gj
+                                                        + ", cols=" + cols + ", rows=" + rows
+                                                        + ", stride=" + stride + ", span="
+                                                        + spanX + "x" + spanZ);
+                                        assertEquals(
+                                                referenceIsolines(color, grid, cols, gi, gj,
+                                                        stride, spanX, spanZ),
+                                                PreviewRenderEngine.applyIsolinesFromGrid(
+                                                        color, grid, gi, gj, cols, rows, 3),
+                                                "isolines gi=" + gi + ", gj=" + gj
+                                                        + ", cols=" + cols + ", rows=" + rows
+                                                        + ", stride=" + stride + ", spanX=" + spanX);
+                                    }
+                                }
+                            }
+                        }
+                }
+            }
+        }
+    }
+
+    /** Original overlay semantics: neighbours only inside the loaded access window. */
+    private static int referenceOverlay(int color, short[] grid, int cols, int gi, int gj,
+                                        int stride, int maxX, int maxZ, int seaLevel) {
+        final int x = gi * stride;
+        final int z = gj * stride;
+        final int height = grid[gj * cols + gi];
+        if (height == Short.MIN_VALUE) {
+            return color;
+        }
+        final boolean eastIn = x + stride < maxX;
+        final boolean westIn = x - stride >= 0;
+        final boolean southIn = z + stride < maxZ;
+        final boolean northIn = z - stride >= 0;
+        final int east = eastIn ? grid[gj * cols + gi + 1] : Short.MIN_VALUE;
+        final int west = westIn ? grid[gj * cols + gi - 1] : Short.MIN_VALUE;
+        final int south = southIn ? grid[(gj + 1) * cols + gi] : Short.MIN_VALUE;
+        final int north = northIn ? grid[(gj - 1) * cols + gi] : Short.MIN_VALUE;
+        if (height >= seaLevel) {
+            return caeruleusTait.world.preview.backend.terrain.NoiseTerrainOverlay.apply(
+                    color, height, east, west, south, north,
+                    Short.MIN_VALUE, Short.MIN_VALUE, Short.MIN_VALUE, Short.MIN_VALUE, seaLevel);
+        }
+        final int northEast = eastIn && northIn ? grid[(gj - 1) * cols + gi + 1] : Short.MIN_VALUE;
+        final int northWest = westIn && northIn ? grid[(gj - 1) * cols + gi - 1] : Short.MIN_VALUE;
+        final int southEast = eastIn && southIn ? grid[(gj + 1) * cols + gi + 1] : Short.MIN_VALUE;
+        final int southWest = westIn && southIn ? grid[(gj + 1) * cols + gi - 1] : Short.MIN_VALUE;
+        return caeruleusTait.world.preview.backend.terrain.NoiseTerrainOverlay.apply(
+                color, height, east, west, south, north,
+                northEast, northWest, southEast, southWest, seaLevel);
+    }
+
+    private static int referenceIsolines(int color, short[] grid, int cols, int gi, int gj,
+                                         int stride, int maxX, int maxZ) {
+        final int x = gi * stride;
+        final int z = gj * stride;
+        final short value = grid[gj * cols + gi];
+        if (value == caeruleusTait.world.preview.backend.terrain.NoiseIsolines.UNKNOWN) {
+            return color;
+        }
+        final int east = x + stride < maxX ? grid[gj * cols + gi + 1]
+                : caeruleusTait.world.preview.backend.terrain.NoiseIsolines.UNKNOWN;
+        final int south = z + stride < maxZ ? grid[(gj + 1) * cols + gi]
+                : caeruleusTait.world.preview.backend.terrain.NoiseIsolines.UNKNOWN;
+        return caeruleusTait.world.preview.backend.terrain.NoiseIsolines.apply(
+                color, value, east, south, 3);
+    }
 }

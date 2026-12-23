@@ -2,6 +2,7 @@
 // See CHANGES.md for details.
 package caeruleusTait.world.preview.backend.worker;
 
+import caeruleusTait.world.preview.backend.FillLevel;
 import caeruleusTait.world.preview.backend.color.PreviewData;
 import caeruleusTait.world.preview.backend.storage.PreviewSection;
 import caeruleusTait.world.preview.domain.preview.accuracy.StructureAnchor;
@@ -63,10 +64,10 @@ public class WorkBatch {
         this.workUnits = workUnits;
         this.completedSynchro = completedSynchro;
         this.previewData = previewData;
-        this.taskGroup = new TaskGroup();
-        for (WorkUnit unit : workUnits) {
-            taskGroup.add(unit);
-        }
+        // TaskGroup uses a copy-on-write list. Register the initial membership
+        // in one copy, retaining the old constructor's rejection of null units.
+        for (WorkUnit unit : workUnits) java.util.Objects.requireNonNull(unit, "task");
+        this.taskGroup = new TaskGroup().addAll(workUnits);
     }
 
     public boolean isCanceled() {
@@ -124,8 +125,8 @@ public class WorkBatch {
             // added to doneUnits, so it keeps no completion bit and is
             // re-sampled by a later pass; the finally block still marks the
             // batch finished, so this cannot become an unbounded retry.
-            List<WorkResult> res = new ArrayList<>();
-            List<WorkUnit> doneUnits = new ArrayList<>();
+            List<WorkResult> res = new ArrayList<>(workUnits.size());
+            List<WorkUnit> doneUnits = new ArrayList<>(workUnits.size());
             int failures = 0;
             for (WorkUnit unit : workUnits) {
                 if (isCanceled()) {
@@ -243,12 +244,19 @@ public class WorkBatch {
             final int qStartZ = QuartPos.fromSection(chunkPos.z);
 
             PreviewSection section = workResult.section();
+            final boolean substitute = workResult.workUnit().isSubstituteSampling();
+            // This method runs under completedSynchro, shared with exact publication.
+            // A region's exact anchor protects the entire covered area.
+            if (substitute && section.isCompletedAtLeast(chunkPos, FillLevel.FULL)) continue;
             PreviewSection.AccessData offsetData = section.calcQuartOffsetData(qStartX, qStartZ, qStartX + 4, qStartZ + 4);
 
             if (workResult.results() instanceof BlockResultBuffer buffer) {
-                section.setAll(buffer, false);
+                section.setAll(buffer, substitute);
             } else {
                 for (var x : workResult.results()) {
+                    if (substitute && section.isCompletedAtLeast(new ChunkPos(
+                            x.quartX() >> PreviewSection.QUART_TO_SECTION_SHIFT,
+                            x.quartZ() >> PreviewSection.QUART_TO_SECTION_SHIFT), FillLevel.FULL)) continue;
                     section.set(
                             offsetData.minX() + x.quartX() - qStartX,
                             offsetData.minZ() + x.quartZ() - qStartZ,

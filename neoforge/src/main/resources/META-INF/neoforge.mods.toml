@@ -29,3 +29,6 @@ logoFile = "assets/world_preview/icon.png"
 
 [[mixins]]
     config = "world_preview.mixins.json"
+
+[[mixins]]
+    config = "world_preview.temperaturebands-3.0.2.mixins.json"

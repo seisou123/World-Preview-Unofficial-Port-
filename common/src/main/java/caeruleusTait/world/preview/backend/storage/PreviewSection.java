@@ -12,6 +12,7 @@ import net.minecraft.world.level.levelgen.structure.BoundingBox;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.List;
 
@@ -54,6 +55,10 @@ public abstract class PreviewSection {
     // fill.  Like the coarse marks they are session-local, never serialized,
     // and are swept as soon as the chunk is refined to full resolution.
     private final BitSet quarterCompleted = new BitSet(SECTION_SIZE * HALF_SIZE);
+    private StagedSections stagedSections;
+
+    // Session-local estimate density; deliberately invisible to exact completion and cache metadata.
+    private final byte[] estimateLevels = new byte[SECTION_SIZE * HALF_SIZE];
 
     // Raster-dirty tracking: bumped whenever sampled values change (once per
     // applied work result, not per cell).  The renderer compares this against
@@ -135,6 +140,8 @@ public abstract class PreviewSection {
             if (count < 0 || count > 1_000_000) {
                 throw new IOException("Invalid structure count: " + count);
             }
+            // Grow only as records decode; an accepted count can still describe a truncated stream.
+            final List<PreviewStruct> restored = new ArrayList<>();
             for (int i = 0; i < count; i++) {
                 final int cX = in.readInt();
                 final int cY = in.readInt();
@@ -146,12 +153,13 @@ public abstract class PreviewSection {
                 final int bbMaxX = in.readInt();
                 final int bbMaxY = in.readInt();
                 final int bbMaxZ = in.readInt();
-                section.addStructure(new PreviewStruct(
+                restored.add(new PreviewStruct(
                         new BlockPos(cX, cY, cZ),
                         structureId,
                         new BoundingBox(bbMinX, bbMinY, bbMinZ, bbMaxX, bbMaxY, bbMaxZ)
                 ));
             }
+            ((PreviewSectionStructure) section).installRestoredStructures(restored);
             return section;
         }
 
@@ -305,7 +313,7 @@ public abstract class PreviewSection {
      * the marks on release so the fine pass re-samples those chunks.
      */
     public synchronized void markCompletedCoarse(ChunkPos chunkPos) {
-        coarseCompleted.set(chunkIndex(chunkPos));
+        markStaged(coarseCompleted, chunkPos);
     }
 
     /**
@@ -315,7 +323,64 @@ public abstract class PreviewSection {
      * re-samples the chunks that reached this level.
      */
     public synchronized void markCompletedQuarter(ChunkPos chunkPos) {
-        quarterCompleted.set(chunkIndex(chunkPos));
+        markStaged(quarterCompleted, chunkPos);
+    }
+
+    // Only called on a newly allocated/decoded section, before it is put in a block slot.
+    // Synchronize with the setters even when the caller got the section through a read-only lookup.
+    synchronized void attachStagedSections(StagedSections owner) {
+        stagedSections = owner;
+    }
+
+    private boolean hasStagedMarks() {
+        return !coarseCompleted.isEmpty() || !quarterCompleted.isEmpty();
+    }
+
+    private void markStaged(BitSet marks, ChunkPos chunkPos) {
+        boolean first = stagedSections != null && !hasStagedMarks();
+        marks.set(chunkIndex(chunkPos));
+        if (first) stagedSections.add(this);
+    }
+
+    /** Estimate marks never satisfy any exact/staged completion probe. */
+    public synchronized void markCompletedEstimate(ChunkPos chunkPos) {
+        markCompletedEstimate(chunkPos, FillLevel.FULL);
+    }
+
+    public synchronized void markCompletedEstimate(ChunkPos chunkPos, FillLevel level) {
+        final int index = chunkIndex(chunkPos);
+        if (!completed.get(index)) {
+            estimateLevels[index] = (byte) Math.max(estimateLevels[index], level.ordinal() + 1);
+        }
+    }
+
+    public synchronized boolean isCompletedEstimate(ChunkPos chunkPos) {
+        final int index = chunkIndex(chunkPos);
+        return estimateLevels[index] > 0 && !completed.get(index);
+    }
+
+    public synchronized boolean isCompletedEstimateAt(ChunkPos chunkPos, FillLevel level) {
+        final int index = chunkIndex(chunkPos);
+        return estimateLevels[index] >= level.ordinal() + 1 && !completed.get(index);
+    }
+
+    public synchronized int clearSupersededEstimates() {
+        int dropped = 0;
+        for (int i = 0; i < estimateLevels.length; i++) {
+            if (estimateLevels[i] != 0 && completed.get(i)) {
+                estimateLevels[i] = 0;
+                dropped++;
+            }
+        }
+        return dropped;
+    }
+
+    public synchronized int estimatedChunkCount() {
+        int count = 0;
+        for (int i = 0; i < estimateLevels.length; i++) {
+            if (estimateLevels[i] > 0 && !completed.get(i)) count++;
+        }
+        return count;
     }
 
     /**
@@ -330,7 +395,10 @@ public abstract class PreviewSection {
      * untouched.
      */
     public synchronized void clearCoarseCompletions() {
-        clearAndDropFine(coarseCompleted);
+        if (!coarseCompleted.isEmpty()) {
+            clearAndDropFine(coarseCompleted);
+            forgetStagedIfEmpty();
+        }
     }
 
     /**
@@ -339,7 +407,10 @@ public abstract class PreviewSection {
      * {@link #clearCoarseCompletions}.
      */
     public synchronized void clearQuarterCompletions() {
-        clearAndDropFine(quarterCompleted);
+        if (!quarterCompleted.isEmpty()) {
+            clearAndDropFine(quarterCompleted);
+            forgetStagedIfEmpty();
+        }
     }
 
     /**
@@ -350,8 +421,10 @@ public abstract class PreviewSection {
      * "not ground truth".
      */
     public synchronized void clearStagedMarks() {
+        if (!hasStagedMarks()) return;
         coarseCompleted.clear();
         quarterCompleted.clear();
+        if (stagedSections != null) stagedSections.remove(this);
     }
 
     /**
@@ -360,8 +433,14 @@ public abstract class PreviewSection {
      * as full-resolution data, so the touched chunks must be re-sampled.
      */
     public synchronized void clearStagedCompletions() {
+        if (!hasStagedMarks()) return;
         clearAndDropFine(coarseCompleted);
         clearAndDropFine(quarterCompleted);
+        if (stagedSections != null) stagedSections.remove(this);
+    }
+
+    private void forgetStagedIfEmpty() {
+        if (stagedSections != null && !hasStagedMarks()) stagedSections.remove(this);
     }
 
     /** Clears {@code marks} and the fine completion of every chunk it covers. */
@@ -383,7 +462,7 @@ public abstract class PreviewSection {
      * per-cell bump keeps the cost negligible while still guaranteeing that a
      * section is repainted when any of its data changed.
      */
-    public void bumpWriteVersion() {
+    public synchronized void bumpWriteVersion() {
         writeVersion++;
     }
 

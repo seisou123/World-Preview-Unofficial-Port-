@@ -127,6 +127,22 @@ class WorkBatchCancellationTest {
     }
 
     @Test
+    void groupSnapshotsInitialMembershipButCancelAlsoReachesLaterAdditions() {
+        TestUnit first = new TestUnit(0, ignored -> {});
+        TestUnit second = new TestUnit(1, ignored -> {});
+        TestUnit later = new TestUnit(2, ignored -> {});
+        List<WorkUnit> units = new ArrayList<>(List.of(first, second));
+        WorkBatch batch = new WorkBatch(units, new Object(), null);
+        units.add(later);
+        assertEquals(List.of(first, second), batch.taskGroup().tasks());
+        batch.cancel();
+        assertTrue(units.stream().allMatch(WorkUnit::isCanceled));
+        units.add(null);
+        org.junit.jupiter.api.Assertions.assertThrows(NullPointerException.class,
+                () -> new WorkBatch(units, new Object(), null));
+    }
+
+    @Test
     void cancellationBetweenUnitsDoesNotEnterNextUnitAndPublishesCompletedWork() {
         TestUnit completed = new TestUnit(0, ignored -> {});
         TestUnit next = new TestUnit(1, ignored -> {});

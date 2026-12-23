@@ -40,6 +40,10 @@ public class WorldPreviewConfig {
     public boolean backgroundSampleVertChunk = false;
     public boolean sampleStructures = false;
     public boolean sampleHeightmap = false;
+    /** Prefill provisional height values before the exact scan; never an exact completion. */
+    public boolean surfaceEstimateFill = true;
+    /** Opt-in approximate hover/measure heights when the exact height layer is disabled. */
+    public boolean surfaceEstimateBiomeView = false;
     public boolean sampleIntersections = false;
     public boolean storeNoiseSamples = false;
     public boolean usePerNoiseTypeGradients = true;
@@ -70,6 +74,14 @@ public class WorldPreviewConfig {
      * that must be rebuilt for each preview.
      */
     public boolean cachePreviewRuntime = true;
+    /**
+     * Run the GPU-accelerated sampling passes (OpenGL compute) when a
+     * compatible device is found. Results are identical to the CPU paths,
+     * which run automatically when there is no usable device or the world's
+     * generator is not supported. Off forces the CPU paths, e.g. on a
+     * misbehaving driver.
+     */
+    public boolean gpuAcceleration = true;
     public boolean cacheInGame = true;
     public boolean cacheInNew = false;
     public boolean enableCompression = true;
@@ -149,7 +161,10 @@ public class WorldPreviewConfig {
         backgroundSampleVertChunk = source.backgroundSampleVertChunk;
         sampleStructures = source.sampleStructures;
         sampleHeightmap = source.sampleHeightmap;
+        surfaceEstimateFill = source.surfaceEstimateFill;
+        surfaceEstimateBiomeView = source.surfaceEstimateBiomeView;
         cachePreviewRuntime = source.cachePreviewRuntime;
+        gpuAcceleration = source.gpuAcceleration;
         sampleIntersections = source.sampleIntersections;
         storeNoiseSamples = source.storeNoiseSamples;
         usePerNoiseTypeGradients = source.usePerNoiseTypeGradients;

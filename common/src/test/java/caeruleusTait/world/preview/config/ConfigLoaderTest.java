@@ -93,7 +93,45 @@ class ConfigLoaderTest {
         assertEquals(WorldPreviewConfig.defaults().preloadRadius, loaded.preloadRadius);
         assertEquals(WorldPreviewConfig.defaults().analysisMaxRegionBlocks, loaded.analysisMaxRegionBlocks);
         assertTrue(loaded.usePerNoiseTypeGradients);
+        assertTrue(loaded.surfaceEstimateFill);
+        assertFalse(loaded.surfaceEstimateBiomeView);
         assertEquals("auto", loaded.activeCompatProfile);
+    }
+
+    @Test
+    void surfaceEstimateOptionsSurviveCopyApplyAndNormalization() {
+        for (boolean fill : new boolean[]{false, true}) {
+            for (boolean biome : new boolean[]{false, true}) {
+                WorldPreviewConfig source = WorldPreviewConfig.defaults();
+                source.surfaceEstimateFill = fill;
+                source.surfaceEstimateBiomeView = biome;
+                WorldPreviewConfig copied = source.copy();
+                WorldPreviewConfig applied = WorldPreviewConfig.defaults();
+                applied.apply(source);
+                WorldPreviewConfig normalized = source.normalized();
+
+                source.surfaceEstimateFill = !fill;
+                source.surfaceEstimateBiomeView = !biome;
+                for (WorldPreviewConfig candidate : new WorldPreviewConfig[]{copied, applied, normalized}) {
+                    assertEquals(fill, candidate.surfaceEstimateFill);
+                    assertEquals(biome, candidate.surfaceEstimateBiomeView,
+                            "disabling the master must not erase the saved biome preference");
+                }
+            }
+        }
+    }
+
+    @Test
+    void surfaceEstimateOptionsSurviveSaveAndReload() throws IOException {
+        WorldPreviewConfig config = WorldPreviewConfig.defaults();
+        config.surfaceEstimateFill = false;
+        config.surfaceEstimateBiomeView = true;
+
+        loader().saveConfig(configFile(), config);
+        WorldPreviewConfig loaded = loader().loadConfig(configFile());
+
+        assertFalse(loaded.surfaceEstimateFill);
+        assertTrue(loaded.surfaceEstimateBiomeView);
     }
 
     @Test
