@@ -1,3 +1,67 @@
+## 1.5.9
+
+This update adds Minecraft 26.4 and 26.4.1 ports alongside seed comparison, map search, site-finding tools and wider GPU acceleration.
+
+_Unless a specific version or loader is noted, changes apply to all supported Minecraft versions: 1.20.1, 1.21.1, 1.21.11, 26.1.2, 26.2, 26.3, 26.4 and 26.4.1. “26.4 port” refers to the 26.4 and 26.4.1 line._
+
+### Features
+
+- Added a Fabric port for Minecraft 26.4 and 26.4.1: one JAR built with Java 25, requiring Fabric Loader 0.20.1 or later and the Fabric API matching the installed game version
+- Added a NeoForge port for Minecraft 26.4.1, using Java 25 and NeoForge 26.4.1.3-beta
+- Compare up to eight seeds side by side, added from search results, the current preview, saved seeds, history, favourites or manual input. Edit the shortlist without applying a seed, compare around the origin or map centre, and copy or explicitly apply a selected seed
+- Added _Find_ to the map: search sampled structures and biome samples by name or ID around the map centre, or browse waypoints for the current seed and dimension. Results are sorted by distance and can be located, copied or saved as waypoints without generating extra terrain
+- Added _Find a site_ to the map finder: look for spots on the current seed by biome, local height difference, and distance to sampled water biomes and vanilla village markers. Sort candidates by distance or flatness, inspect their measurements, and locate, copy or save them without world generation
+- Map jumps now leave a temporary marker. You can also click a sampled point on the analysis profile to open its map location, and use a separate action to save it as a named waypoint
+- New _GPU acceleration_ setting under _Sampling & Performance_ (on by default) controls all GPU sampling passes: Vulkan on 26.2, 26.3 and the 26.4 port, and OpenGL on 1.20.1, 1.21.1, 1.21.11 and 26.1.2. Unsupported workloads and GPU failures fall back to CPU sampling
+- On 1.20.1, 1.21.1, 1.21.11 and 26.1.2, OpenGL acceleration uses libraries already included with Minecraft, so no extra libraries are bundled. It requires OpenGL 4.3 with 64-bit shader floats, and is unavailable on macOS or under Wayland on 26.1.2
+- Surface estimates are now available on 1.20.1 and 1.21.1: _Prefill surface estimate_ is on by default, and the optional _Surface estimate on the biome view_ adds approximate height readouts (off by default; requires prefill). Estimates never overwrite completed exact heights. Terrain shading and the terrain palette on the biome view remain limited to 1.21.11 and the 26.x line
+
+### Fixes
+
+- Fixed startup crashes with Temperature Bands 3.0.2 on 1.20.1 (Fabric and Forge) and 1.21.1 (Fabric and NeoForge)
+- Seed search now checks active structure placement rules before scanning. Unsupported structures such as vanilla strongholds no longer produce a misleading run of misses, and partial or unknown support requires a second confirmation before searching
+- Biome searches no longer include coarse or intermediate samples. Map changes now invalidate pending finder results, and switching rows cannot cause accidental duplicate waypoint saves in the same session
+- Returning from another seed tool keeps your biome choices without repeating a quick search or applying an earlier result. Stale queued edits cannot overwrite a newer seed choice, and an open waypoint dialog rejects edits after the map context changes
+- Zooming and panning are more reliable: consecutive zoom steps no longer restart redraws, slider drags no longer drop after a level change, wheel zoom no longer applies a live pan twice, and a missed mouse release no longer changes the map position
+- Rapid viewport changes no longer spend time preparing superseded requests or hand off an older request after a newer one. Obsolete layer preparation can also stop earlier, before tasks are submitted
+- Fixed cases where partial batch-submission failures left earlier batches untracked, or canceled tasks registering late after a zoom rebuild blocked the next pass. A failed preview-storage swap now requests a full rebuild
+- Fixed staged biome fills sometimes treating coarse passes as complete and skipping finer detail, and full-column refinement re-sampling points that were already done
+- Fixed cached map sections occasionally failing to repaint after a failed texture upload or a same-size texture replacement
+- Zoom and sampling resolution changes in Settings now stay pending until you select _Done_; _Cancel_ discards them. The final values are applied before deciding whether to resample
+- New-world previews now use the same captured datapacks in the sandbox and runtime, including pack order and feature flags. Failed or outdated setup runs can no longer replace the active cached runtime
+- Disk-cached previews now use separate cache keys for whole-column and per-layer sampling, and include world generation settings, registries and loaded server data so stale or incompatible cache data is ignored. On the 26.4 port, cache filenames also include the game version
+- Terrain exports now use one consistent sampling grid across tiles, and `realHeightPixels` in the metadata counts only pixels measured directly by the height probe rather than interpolated or tile-boundary samples
+- On the 26.4 port, canceled or replaced analysis runs can no longer publish results into a newer run, and cancelling an analysis preserves the results it had already published
+- Improved floating-point precision in OpenGL spline calculations (1.20.1, 1.21.1, 1.21.11 and 26.1.2)
+- OpenGL sampling recovers more gracefully from temporary shader-link or GPU memory pressure through retries and CPU fallback, instead of marking a shader as broken for the session. Cleanup when the game closes is also more reliable (1.20.1, 1.21.1, 1.21.11 and 26.1.2)
+
+### Improvements
+
+- Settings are reorganised into General, World & Biomes, Map Style, Heightmap, Sampling & Performance, and Cache & Export. Smaller windows get a compact category selector, and _Restore Page Defaults_ now affects only the open page
+- Reworked the map finder with an icon-and-name catalogue, themed controls, and an aligned results table for coordinates, distances and site measurements. Drag with the middle mouse button to scroll the catalogue, results and site biome list; selected coordinates stay visible while scrolling
+- Site criteria now have separate switches and values, a searchable biome list and sampling hints
+- Comparison rows explain their sampling window and estimated score (new text available in English, Simplified Chinese, Russian and Portuguese)
+- Biome and site lookups keep only the best matches up to the requested limit. Multi-hit seed searches also keep the ranked results requested while still using the full search budget and counting every hit
+- Large biome-sampling queues now start with a quick wave of batches around the centre of the missing area before spreading the remaining work across workers. Queue checks also skip already-sampled or already-queued chunks earlier, reducing repeated work
+- Biome counts in the sidebar can update after sampling settles without forcing a full map repaint or texture upload
+- Faster map rendering: contour lines, hillshading, noise-view terrain overlays and isolines avoid repeated calculations and lookups. On 1.21.11 and the 26.x line, the biome-view terrain palette also precomputes height colour blends
+- Hover readouts and terrain exports now batch storage reads and reuse buffers, reducing repeated locking and memory allocations
+- Background disk-cache saves now combine pending writes to the same file, and clearing the cache invalidates older queued writes
+- OpenGL compiles shader variants only when needed instead of building unused variants up front (1.20.1, 1.21.1, 1.21.11 and 26.1.2)
+- On 1.20.1, 1.21.1, 1.21.11 and 26.1.2, an optional OpenGL shader-binary cache can reuse compiled shaders across sessions, reducing repeat compilation (default folder: `config/world_preview/gpu-cache/`). When disk caching is enabled, successful link-retry preferences can also be remembered for seven days
+- On 26.3, compatible vanilla biome and preview batches reuse climate samples, biome resolvers and batch-local CPU samplers instead of recalculating them repeatedly. Custom or wrapped biome sources keep their existing sampling paths
+- On 26.3, larger supported raw-noise height batches can evaluate climate channels on Vulkan when _GPU acceleration_ is enabled. Uncertain results are rechecked on the CPU, while smaller batches, unsupported graphs and custom wrappers stay on or fall back to the CPU. Seed search remains on the CPU
+- On the 26.4 port, compatible Overworld and Large Biomes previews reuse climate values across layers instead of recalculating them for each layer
+- On the 26.4 port, Vulkan height scans describe regular corner grids with compact parameters, and CPU height checks keep their original density inputs while reusing scratch buffers within each scan
+- On the 26.4 port, the minimap skips unnecessary repainting and texture uploads when visible biomes are unchanged. Measurement lines draw only visible samples without shifting them when either endpoint is off screen
+- On the 26.4 port, staged-fill cleanup avoids scanning unrelated sections. Completed fills keep their fine-detail marks, while abandoned fills clear them so affected chunks can be sampled again
+- On the 26.4 port, terrain export workers write directly into the final image buffers instead of allocating and copying per-tile arrays, and the PNG encoder always releases its compressor on completion, failure or cancellation
+
+### Known Issues
+
+- On NeoForge 26.4.1, previews of custom dimensions can differ from the generated world if the dimension uses `neoforge:seed_override` to override the world seed
+- On 1.21.1 NeoForge with Temperature Bands 3.0.2, the refined humidity algorithm (mode 3) can make new-world previews CPU-intensive, especially with _Store raw noise_ enabled. _Terrain Overlay on Noise Views_ can also add a separate height scan even when heightmap sampling is off. If you only need the biome map, turn off both options to reduce the load without changing world generation
+
 ## 1.5.8
 
 ### Features
