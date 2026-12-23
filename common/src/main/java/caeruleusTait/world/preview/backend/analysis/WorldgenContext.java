@@ -1,11 +1,17 @@
 package caeruleusTait.world.preview.backend.analysis;
 
+import caeruleusTait.world.preview.WorldPreview;
 import caeruleusTait.world.preview.backend.worker.SampleUtils;
+import caeruleusTait.world.preview.backend.runtime.PreviewRuntimeInputs;
+import caeruleusTait.world.preview.backend.runtime.PreviewRuntimeCache;
+import caeruleusTait.world.preview.backend.runtime.UserPackSnapshot;
+import caeruleusTait.world.preview.backend.worker.gpu.GpuPolicy;
 import caeruleusTait.world.preview.compat.ChunkGeneratorAdapter;
 import net.minecraft.core.LayeredRegistryAccess;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.RegistryLayer;
 import net.minecraft.server.packs.resources.CloseableResourceManager;
+import net.minecraft.server.packs.resources.ResourceManager;
 import net.minecraft.world.level.LevelHeightAccessor;
 import net.minecraft.world.level.WorldDataConfiguration;
 import net.minecraft.world.level.biome.BiomeSource;
@@ -19,6 +25,8 @@ import java.io.IOException;
 import java.net.Proxy;
 import java.nio.file.Path;
 import java.util.Objects;
+import java.util.UUID;
+import java.util.function.Supplier;
 
 public final class WorldgenContext implements AutoCloseable {
     private final WorldOptions worldOptions;
@@ -30,10 +38,16 @@ public final class WorldgenContext implements AutoCloseable {
     private final Proxy proxy;
     private final Path tempDataPackDir;
     private final MinecraftServer server;
+    private PreviewRuntimeInputs runtimeInputs;
+    private UserPackSnapshot.Lease runtimeInputsLease;
+    private volatile boolean contextClosed;
     private volatile SampleUtils sampleUtils;
     private volatile boolean ownsSampleUtils = true;
     private volatile ChunkGeneratorAdapter chunkGeneratorAdapter;
     private volatile WorldIdentity identity;
+    private volatile String fingerprint;
+    private final Supplier<? extends ResourceManager> identityResources;
+    private final String nonReusableRevision = "unavailable:" + UUID.randomUUID();
 
     public WorldgenContext(
             WorldOptions worldOptions,
@@ -44,6 +58,31 @@ public final class WorldgenContext implements AutoCloseable {
             @Nullable Path tempDataPackDir,
             @Nullable MinecraftServer server
     ) {
+        this(worldOptions, levelStem, registryAccess, worldDataConfiguration, proxy, tempDataPackDir, server, null);
+    }
+
+    /** Borrowed resource source; useful when registries exist before a sampler/server is constructed. */
+    WorldgenContext(
+            WorldOptions worldOptions,
+            LevelStem levelStem,
+            LayeredRegistryAccess<RegistryLayer> registryAccess,
+            WorldDataConfiguration worldDataConfiguration,
+            Proxy proxy,
+            @Nullable Path tempDataPackDir,
+            @Nullable MinecraftServer server,
+            @Nullable Supplier<? extends ResourceManager> identityResources
+    ) {
+        this(worldOptions, levelStem, registryAccess, worldDataConfiguration, proxy, tempDataPackDir, server,
+                identityResources, null);
+    }
+
+    /** Compatibility overload: existing public and identity-resource constructors keep their contracts. */
+    public WorldgenContext(
+            WorldOptions worldOptions, LevelStem levelStem, LayeredRegistryAccess<RegistryLayer> registryAccess,
+            WorldDataConfiguration worldDataConfiguration, Proxy proxy, @Nullable Path tempDataPackDir,
+            @Nullable MinecraftServer server, @Nullable Supplier<? extends ResourceManager> identityResources,
+            @Nullable PreviewRuntimeInputs runtimeInputs
+    ) {
         this.worldOptions = Objects.requireNonNull(worldOptions, "worldOptions");
         this.levelStem = Objects.requireNonNull(levelStem, "levelStem");
         this.registryAccess = Objects.requireNonNull(registryAccess, "registryAccess");
@@ -51,42 +90,77 @@ public final class WorldgenContext implements AutoCloseable {
         this.proxy = Objects.requireNonNull(proxy, "proxy");
         this.tempDataPackDir = tempDataPackDir;
         this.server = server;
+        this.runtimeInputs = runtimeInputs;
+        this.identityResources = identityResources != null ? identityResources
+                : () -> this.server != null ? this.server.getResourceManager() : resourceManager();
         this.dimensionType = levelStem.type().value();
         this.chunkGenerator = levelStem.generator();
+        this.runtimeInputsLease = runtimeInputs == null ? null : runtimeInputs.retain();
     }
 
     public SampleUtils createSampleUtils() throws IOException {
+        return createSampleUtilsForSetup(null);
+    }
+
+    /** Only the live setup passes a publication transaction; derived samplers do not inherit it. */
+    public SampleUtils createSampleUtilsForSetup(@Nullable PreviewRuntimeCache.Setup runtimeSetup) throws IOException {
+        if (contextClosed) throw new IOException("Worldgen context is closed");
         SampleUtils su = sampleUtils;
         if (su != null) return su;
         synchronized (this) {
+            if (contextClosed) throw new IOException("Worldgen context is closed");
             su = sampleUtils;
             if (su != null) return su;
-            sampleUtils = su = createSampleUtils(worldOptions);
+            sampleUtils = su = createSampleUtils(worldOptions, runtimeSetup);
+            // SampleUtils has finished mod injection and made its resource manager available.
+            // Snapshot once during setup, before the live preview's render-thread cache lookup.
+            identity();
             return su;
         }
     }
 
     public SampleUtils createSampleUtils(long seed) throws IOException {
-        return createSampleUtils(worldOptions.withSeed(java.util.OptionalLong.of(seed)));
+        return createSampleUtils(worldOptions.withSeed(java.util.OptionalLong.of(seed)), null);
     }
 
-    private SampleUtils createSampleUtils(WorldOptions options) throws IOException {
+    private SampleUtils createSampleUtils(WorldOptions options, @Nullable PreviewRuntimeCache.Setup runtimeSetup) throws IOException {
+        // Analysis, seed search and structure probes build their samplers here,
+        // outside WorkManager; push the live "GPU acceleration" setting before
+        // any scanner can be created.
+        final WorldPreview preview = WorldPreview.get();
+        if (preview != null && preview.cfg() != null) {
+            GpuPolicy.configure(preview.cfg().gpuAcceleration);
+        }
         LevelHeightAccessor height = LevelHeightAccessor.create(dimensionType.minY(), dimensionType.height());
-        return SampleUtils.createForWorldgen(
-                server,
-                chunkGenerator.getBiomeSource(),
-                chunkGenerator,
-                registryAccess,
-                options,
-                levelStem,
-                height,
-                worldDataConfiguration,
-                proxy,
-                tempDataPackDir
-        );
+        PreviewRuntimeInputs inputs;
+        UserPackSnapshot.Lease building;
+        synchronized (this) {
+            inputs = runtimeInputs();
+            building = inputs == null ? null : inputs.retain();
+        }
+        try (building) {
+            return SampleUtils.createForWorldgen(
+                    server, chunkGenerator.getBiomeSource(), chunkGenerator, registryAccess, options,
+                    levelStem, height, worldDataConfiguration, proxy, tempDataPackDir, inputs, runtimeSetup);
+        }
     }
 
-    public WorldgenContext createSeedContext(long seed, LevelStem seedLevelStem) {
+    synchronized PreviewRuntimeInputs runtimeInputs() throws IOException {
+        if (contextClosed) throw new IOException("Worldgen context is closed");
+        if (server != null) return null;
+        if (runtimeInputs == null) {
+            UserPackSnapshot snapshot = UserPackSnapshot.capture(tempDataPackDir);
+            runtimeInputs = new PreviewRuntimeInputs(snapshot);
+            runtimeInputsLease = runtimeInputs.retain();
+            snapshot.close(); // context lease now owns the compatibility-path snapshot
+        }
+        return runtimeInputs;
+    }
+
+    public synchronized WorldgenContext createSeedContext(long seed, LevelStem seedLevelStem) {
+        PreviewRuntimeInputs inherited;
+        try { inherited = runtimeInputs(); }
+        catch (IOException e) { throw new java.io.UncheckedIOException(e); }
         return new WorldgenContext(
                 worldOptions.withSeed(java.util.OptionalLong.of(seed)),
                 Objects.requireNonNull(seedLevelStem, "seedLevelStem"),
@@ -94,7 +168,9 @@ public final class WorldgenContext implements AutoCloseable {
                 worldDataConfiguration,
                 proxy,
                 tempDataPackDir,
-                server
+                server,
+                identityResources,
+                inherited
         );
     }
 
@@ -126,14 +202,22 @@ public final class WorldgenContext implements AutoCloseable {
         // digest and compat configuration, so results produced under a
         // different datapack or mod layout are rejected instead of silently
         // reused; the value is never persisted, so the format change is safe.
-        return identity().shortKey();
+        String key = fingerprint;
+        if (key == null) {
+            synchronized (this) {
+                key = fingerprint;
+                if (key == null) fingerprint = key = identity().shortKey();
+            }
+        }
+        return key;
     }
 
     /**
      * Full identity of this world generation configuration (seed, dimension,
-     * generator, datapacks, biome/structure registry layout and compat
-     * configuration). Computed lazily on first use and cached; the registry
-     * digest walks the biome and structure registries once.
+     * encoded generator/dimension configuration, loaded dynamic registry payloads,
+     * ordered datapack contents and compat configuration). Computed once after
+     * sampler setup, or lazily on first use when there is no sampler. Failed
+     * snapshots remain context-local safe misses, including on subsequent calls.
      */
     public WorldIdentity identity() {
         WorldIdentity id = identity;
@@ -149,7 +233,35 @@ public final class WorldgenContext implements AutoCloseable {
     }
 
     private WorldIdentity computeIdentity() {
-        String registryDigest = computeRegistryDigest();
+        final long started = System.nanoTime();
+        long generationDone = started;
+        long registriesDone = started;
+        String generationDigest = nonReusableRevision;
+        String registryDigest = nonReusableRevision;
+        String dataPacks = nonReusableRevision;
+        try {
+            var composite = registryAccess.compositeAccess();
+            generationDigest = WorldgenContentFingerprint.generation(levelStem, worldOptions, composite);
+            generationDone = System.nanoTime();
+            registryDigest = WorldgenContentFingerprint.registries(
+                    registryAccess.getAccessFrom(RegistryLayer.WORLDGEN), composite);
+            registriesDone = System.nanoTime();
+            ResourceManager resources = Objects.requireNonNull(identityResources.get(),
+                    "Worldgen identity requires the loaded server-data resources");
+            dataPacks = WorldgenContentFingerprint.dataPacks(worldDataConfiguration, resources, composite);
+        } catch (Exception | LinkageError e) {
+            // A missing codec, partial encoding, unavailable manager or unreadable file must
+            // never turn multiple contexts into the same generic \"none\" cache identity.
+            org.slf4j.LoggerFactory.getLogger(WorldgenContext.class).warn(
+                    "Worldgen cache identity is context-local because its content snapshot failed", e);
+        } finally {
+            long finished = System.nanoTime();
+            org.slf4j.LoggerFactory.getLogger(WorldgenContext.class).debug(
+                    "Worldgen identity snapshot: generator={}ms, registries={}ms, resources={}ms, total={}ms",
+                    (generationDone - started) / 1_000_000.0,
+                    (registriesDone - generationDone) / 1_000_000.0,
+                    (finished - registriesDone) / 1_000_000.0, (finished - started) / 1_000_000.0);
+        }
         String compatProfile;
         try {
             caeruleusTait.world.preview.WorldPreview preview = caeruleusTait.world.preview.WorldPreview.get();
@@ -159,54 +271,18 @@ public final class WorldgenContext implements AutoCloseable {
                         + "|" + cfg.activeCompatProfile
                         + "|" + (cfg.disabledCompatMods == null ? "" :
                             cfg.disabledCompatMods.stream().sorted().reduce((a, b) -> a + "," + b).orElse(""));
-        } catch (Exception e) {
-            compatProfile = "n/a";
+        } catch (Exception | LinkageError e) {
+            compatProfile = nonReusableRevision;
         }
         return WorldIdentity.of(
                 seed(),
                 dimension(),
                 levelStem.generator().getClass().getName(),
-                describeDataPacks(),
+                dataPacks,
                 registryDigest,
-                compatProfile
+                compatProfile,
+                generationDigest
         );
-    }
-
-    /**
-     * Stable description of the enabled/disabled datapack lists.
-     *
-     * <p>{@code DataPackConfig} does not override {@code toString()} on any
-     * supported version, so {@code String.valueOf(...)} yielded the record's
-     * identity hash: the world identity differed on every JVM start and the
-     * on-disk preview cache was effectively never reused across sessions. The
-     * enabled order is kept verbatim because pack priority affects generation.
-     */
-    private String describeDataPacks() {
-        try {
-            final var packs = worldDataConfiguration.dataPacks();
-            return String.join(",", packs.getEnabled())
-                    + "|" + String.join(",", packs.getDisabled());
-        } catch (Exception e) {
-            return "unknown";
-        }
-    }
-
-    /**
-     * Compact digest of the biome and structure registry key sets. Registry
-     * access is essential but must never break context setup, so any failure
-     * degrades to "none" (which only weakens cache-key precision).
-     */
-    private String computeRegistryDigest() {
-        try {
-            var composite = registryAccess.compositeAccess();
-            String biomes = composite.lookupOrThrow(net.minecraft.core.registries.Registries.BIOME)
-                    .keySet().stream().sorted().map(Object::toString).reduce((a, b) -> a + "," + b).orElse("");
-            String structures = composite.lookupOrThrow(net.minecraft.core.registries.Registries.STRUCTURE)
-                    .keySet().stream().sorted().map(Object::toString).reduce((a, b) -> a + "," + b).orElse("");
-            return Integer.toHexString(biomes.hashCode()) + ":" + Integer.toHexString(structures.hashCode());
-        } catch (Exception e) {
-            return "none";
-        }
     }
 
     public WorldOptions worldOptions() {
@@ -298,9 +374,18 @@ public final class WorldgenContext implements AutoCloseable {
 
     @Override
     public synchronized void close() throws Exception {
-        if (ownsSampleUtils && sampleUtils != null) {
-            sampleUtils.close();
-            sampleUtils = null;
+        if (contextClosed) return;
+        contextClosed = true;
+        try {
+            if (ownsSampleUtils && sampleUtils != null) {
+                sampleUtils.close();
+                sampleUtils = null;
+            }
+        } finally {
+            if (runtimeInputsLease != null) {
+                runtimeInputsLease.close();
+                runtimeInputsLease = null;
+            }
         }
     }
 }

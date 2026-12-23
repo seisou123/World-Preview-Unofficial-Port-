@@ -7,12 +7,17 @@ import caeruleusTait.world.preview.WorldPreviewConfig;
 import caeruleusTait.world.preview.backend.PreviewSetupProgress;
 import caeruleusTait.world.preview.backend.WorkManager;
 import caeruleusTait.world.preview.backend.runtime.PreviewRuntimeCache;
+import caeruleusTait.world.preview.backend.runtime.PreviewRuntimeInputs;
+import caeruleusTait.world.preview.backend.runtime.UserPackSnapshot;
 import caeruleusTait.world.preview.backend.storage.PreviewLevel;
 import caeruleusTait.world.preview.backend.stubs.DummyMinecraftServer;
 import caeruleusTait.world.preview.backend.stubs.DummyServerLevelData;
 import caeruleusTait.world.preview.backend.stubs.EmptyAquifer;
+import caeruleusTait.world.preview.backend.worker.gpu.GpuHeightScan;
+import caeruleusTait.world.preview.backend.worker.gpu.GpuPolicy;
 import caeruleusTait.world.preview.backend.stubs.IntersectionAquifer;
 import caeruleusTait.world.preview.compat.LithostitchedCompat;
+import caeruleusTait.world.preview.compat.ModCompatRegistry;
 import caeruleusTait.world.preview.mixin.MinecraftServerAccessor;
 import caeruleusTait.world.preview.mixin.NoiseBasedChunkGeneratorAccessor;
 import caeruleusTait.world.preview.mixin.NoiseChunkAccessor;
@@ -79,6 +84,8 @@ import static net.minecraft.core.registries.Registries.LEVEL_STEM;
 
 public class SampleUtils implements AutoCloseable {
     private static final long EXECUTOR_SHUTDOWN_SECONDS = 5;
+    private static final String C2ME_MOD_ID = "c2me";
+    private static final String C2ME_CHUNK_SYSTEM_MOD_ID = "c2me-rewrites-chunk-system";
 
     private final Path tempDir;
     private final DataFixer dataFixer;
@@ -99,6 +106,8 @@ public class SampleUtils implements AutoCloseable {
     private final NoiseGeneratorSettings noiseGeneratorSettings;
     private final MinecraftServer minecraftServer;
     private final ServerLevel serverLevel;
+    private GpuHeightScan gpuHeightScan;
+    private boolean gpuHeightScanTried;
     /** First dummy ServerLevel created only to fire constructor mixins; closed in close(). */
     private final ServerLevel mixinBootstrapLevel;
     private final WorldPreviewConfig cfg;
@@ -116,6 +125,13 @@ public class SampleUtils implements AutoCloseable {
      * stay open across setups, so close() must leave them alone.
      */
     private final @Nullable PreviewRuntimeCache.Entry borrowedRuntime;
+    /**
+     * Live thread owning the dummy preview server and both temporary levels when
+     * an installed mod (currently C2ME's chunk system) enforces its server main
+     * thread identity. Null on the normal path and on the real-server path.
+     */
+    private final @Nullable DummyServerLifecycle dummyServerLifecycle;
+    private final java.util.concurrent.atomic.AtomicBoolean closed = new java.util.concurrent.atomic.AtomicBoolean();
     /** Mod compatibility adapter selected for this chunk generator. */
     private final caeruleusTait.world.preview.compat.ChunkGeneratorAdapter chunkGeneratorAdapter;
     /** Infrastructure abstraction layer for chunk generation. */
@@ -133,6 +149,24 @@ public class SampleUtils implements AutoCloseable {
             Proxy proxy,
             @Nullable Path tempDataPackDir
     ) throws IOException {
+        return createForWorldgen(server, biomeSource, chunkGenerator, layeredRegistryAccess, worldOptions,
+                levelStem, levelHeightAccessor, worldDataConfiguration, proxy, tempDataPackDir, null);
+    }
+
+    public static SampleUtils createForWorldgen(@Nullable MinecraftServer server, BiomeSource biomeSource,
+            ChunkGenerator chunkGenerator, LayeredRegistryAccess<RegistryLayer> layeredRegistryAccess,
+            WorldOptions worldOptions, LevelStem levelStem, LevelHeightAccessor levelHeightAccessor,
+            WorldDataConfiguration worldDataConfiguration, Proxy proxy, @Nullable Path tempDataPackDir,
+            @Nullable PreviewRuntimeInputs runtimeInputs) throws IOException {
+        return createForWorldgen(server, biomeSource, chunkGenerator, layeredRegistryAccess, worldOptions,
+                levelStem, levelHeightAccessor, worldDataConfiguration, proxy, tempDataPackDir, runtimeInputs, null);
+    }
+
+    public static SampleUtils createForWorldgen(@Nullable MinecraftServer server, BiomeSource biomeSource,
+            ChunkGenerator chunkGenerator, LayeredRegistryAccess<RegistryLayer> layeredRegistryAccess,
+            WorldOptions worldOptions, LevelStem levelStem, LevelHeightAccessor levelHeightAccessor,
+            WorldDataConfiguration worldDataConfiguration, Proxy proxy, @Nullable Path tempDataPackDir,
+            @Nullable PreviewRuntimeInputs runtimeInputs, @Nullable PreviewRuntimeCache.Setup runtimeSetup) throws IOException {
         // Select the appropriate chunk generator adapter via mod compatibility registry
         caeruleusTait.world.preview.compat.ChunkGeneratorAdapter adapter =
                 selectAdapter(chunkGenerator, null);
@@ -148,7 +182,9 @@ public class SampleUtils implements AutoCloseable {
                     worldDataConfiguration,
                     proxy,
                     tempDataPackDir,
-                    adapter
+                    adapter,
+                    runtimeInputs,
+                    runtimeSetup
             );
         }
         return new SampleUtils(server, biomeSource, chunkGenerator, worldOptions, levelStem, levelHeightAccessor, adapter);
@@ -276,6 +312,7 @@ public class SampleUtils implements AutoCloseable {
             }
             serverLevel = null;
             mixinBootstrapLevel = null;
+            dummyServerLifecycle = null;
 
             // Initialize mod compatibility adapter
             this.chunkGeneratorAdapter = adapter;
@@ -301,9 +338,8 @@ public class SampleUtils implements AutoCloseable {
             @Nullable Path tempDataPackDir,
             caeruleusTait.world.preview.compat.ChunkGeneratorAdapter adapter
     ) throws IOException, RuntimeException {
-        this(chunkGenerator, biomeSource, chunkGenerator, layeredRegistryAccess,
-                worldOptions, levelStem, levelHeightAccessor,
-                worldDataConfiguration, proxy, tempDataPackDir, adapter);
+        this(biomeSource, chunkGenerator, layeredRegistryAccess, worldOptions, levelStem, levelHeightAccessor,
+                worldDataConfiguration, proxy, tempDataPackDir, adapter, null, null);
     }
 
     /**
@@ -321,7 +357,6 @@ public class SampleUtils implements AutoCloseable {
      * @param adapter the chunk generator adapter
      */
     private SampleUtils(
-            ChunkGenerator genForAdapter,
             BiomeSource biomeSource,
             ChunkGenerator chunkGenerator,
             LayeredRegistryAccess<RegistryLayer> layeredRegistryAccess,
@@ -331,9 +366,16 @@ public class SampleUtils implements AutoCloseable {
             WorldDataConfiguration worldDataConfiguration,
             Proxy proxy,
             @Nullable Path tempDataPackDir,
-            caeruleusTait.world.preview.compat.ChunkGeneratorAdapter adapter
+            caeruleusTait.world.preview.compat.ChunkGeneratorAdapter adapter,
+            @Nullable PreviewRuntimeInputs runtimeInputs,
+            @Nullable PreviewRuntimeCache.Setup runtimeSetup
     ) throws IOException, RuntimeException {
         WorkManager.PREVIEW_GENERATION.set(true);
+        PreviewRuntimeCache.Entry acquired = null;
+        ServerLevel bootstrapCreated = null;
+        ServerLevel levelCreated = null;
+        MinecraftServer createdServer = null;
+        DummyServerLifecycle lifecycle = null;
         try {
             this.cfg = WorldPreview.get().cfg();
             this.ownsResourceManager = true;
@@ -347,21 +389,20 @@ public class SampleUtils implements AutoCloseable {
             // contents, the pack selection and the feature flags, never on the
             // seed or the dimension, so reopening the preview (or switching
             // seeds) skips the multi-second reload entirely.
-            final String runtimeFingerprint = cfg.cachePreviewRuntime
-                    ? PreviewRuntimeCache.fingerprint(tempDataPackDir, worldDataConfiguration, layeredRegistryAccess)
-                    : "uncached:" + System.nanoTime();
             final PreviewRuntimeCache runtimeCache = PreviewRuntimeCache.get();
-            final boolean cacheHit = cfg.cachePreviewRuntime && runtimeCache.isCached(runtimeFingerprint);
-            final PreviewRuntimeCache.Entry runtime = runtimeCache.acquire(
-                    runtimeFingerprint,
-                    fingerprint -> PreviewRuntimeCache.build(
-                            fingerprint,
-                            tempDataPackDir,
-                            worldDataConfiguration,
-                            dataFixer,
-                            layeredRegistryAccess
-                    )
-            );
+            final boolean cacheHit;
+            try (UserPackSnapshot compatibility = runtimeInputs == null ? UserPackSnapshot.capture(tempDataPackDir) : null) {
+                final PreviewRuntimeInputs inputs = runtimeInputs != null ? runtimeInputs : new PreviewRuntimeInputs(compatibility);
+                final String runtimeFingerprint = cfg.cachePreviewRuntime
+                        ? PreviewRuntimeCache.fingerprintForInputs(inputs, worldDataConfiguration, layeredRegistryAccess)
+                        : "uncached:" + java.util.UUID.randomUUID();
+                cacheHit = cfg.cachePreviewRuntime && runtimeCache.isCached(runtimeFingerprint);
+                PreviewRuntimeCache.EntryBuilder builder = fingerprint -> PreviewRuntimeCache.buildPrepared(
+                        fingerprint, inputs, worldDataConfiguration, dataFixer, layeredRegistryAccess);
+                acquired = runtimeSetup == null ? runtimeCache.acquireBorrowed(runtimeFingerprint, builder)
+                        : runtimeSetup.borrow(runtimeFingerprint, builder, cfg.cachePreviewRuntime);
+            }
+            final PreviewRuntimeCache.Entry runtime = acquired;
             this.borrowedRuntime = runtime;
             this.tempDir = runtime.tempDir();
             this.levelStorageAccess = runtime.levelStorageAccess();
@@ -419,25 +460,55 @@ public class SampleUtils implements AutoCloseable {
             };
 
             PreviewSetupProgress.stage(PreviewSetupProgress.Stage.RUNTIME);
-            minecraftServer = new DummyMinecraftServer(
-                    new Thread(() -> {}), // Dummy thread is required for the spark mod
-                    levelStorageAccess,
-                    runtime.packRepository(),
-                    worldStem,
-                    proxy,
-                    dataFixer,
-                    new Services(null, null, null, null, null),
-                    LevelLoadListener
-            );
-
-            // All this stuff, just so we can give Forge a fake minecraft server...
-            WorldPreview.get().loaderSpecificSetup(minecraftServer);
-
-            // Lithostitched only injects biomes when a server starts. Replay that
-            // step on the dummy server so the create-world preview matches the
-            // real world; the stem registry here contains the fresh copies the
-            // preview tab prepared for this setup, so nothing accumulates.
-            LithostitchedCompat.applyServerBiomeInjectors(minecraftServer, worldOptions.seed());
+            // C2ME's chunk system checks Thread.currentThread() against the
+            // thread that constructed ServerChunkCache when a level saves or
+            // closes. Constructing and closing the dummy server and its two
+            // temporary levels on one live lifecycle thread keeps that identity
+            // intact while WorkManager.cancel() may be called from the render thread.
+            lifecycle = requiresDedicatedDummyServerLifecycle() ? new DummyServerLifecycle() : null;
+            this.dummyServerLifecycle = lifecycle;
+            final DummyServerLifecycle activeLifecycle = lifecycle;
+            if (activeLifecycle != null) {
+                final MinecraftServer activeServer = callLifecycleAsPreviewGeneration(activeLifecycle, () -> new DummyMinecraftServer(
+                        activeLifecycle.thread(),
+                        levelStorageAccess,
+                        runtime.packRepository(),
+                        worldStem,
+                        proxy,
+                        dataFixer,
+                        new Services(null, null, null, null, null),
+                        LevelLoadListener
+                ));
+                createdServer = activeServer;
+                minecraftServer = activeServer;
+                runLifecycleAsPreviewGeneration(activeLifecycle, () -> {
+                    // All this stuff, just so we can give Forge a fake minecraft server...
+                    WorldPreview.get().loaderSpecificSetup(activeServer);
+                    // Lithostitched only injects biomes when a server starts. Replay that
+                    // step on the dummy server so the create-world preview matches the
+                    // real world; the stem registry here contains the fresh copies the
+                    // preview tab prepared for this setup, so nothing accumulates.
+                    LithostitchedCompat.applyServerBiomeInjectors(activeServer, worldOptions.seed());
+                });
+            } else {
+                minecraftServer = createdServer = new DummyMinecraftServer(
+                        new Thread(() -> {}), // Dummy thread is required for the spark mod
+                        levelStorageAccess,
+                        runtime.packRepository(),
+                        worldStem,
+                        proxy,
+                        dataFixer,
+                        new Services(null, null, null, null, null),
+                        LevelLoadListener
+                );
+                // All this stuff, just so we can give Forge a fake minecraft server...
+                WorldPreview.get().loaderSpecificSetup(minecraftServer);
+                // Lithostitched only injects biomes when a server starts. Replay that
+                // step on the dummy server so the create-world preview matches the
+                // real world; the stem registry here contains the fresh copies the
+                // preview tab prepared for this setup, so nothing accumulates.
+                LithostitchedCompat.applyServerBiomeInjectors(minecraftServer, worldOptions.seed());
+            }
             this.biomeSource = chunkGenerator.getBiomeSource();
 
             // Use this (or add an option) to do things "properly"
@@ -446,22 +517,43 @@ public class SampleUtils implements AutoCloseable {
             // Now "create" a world, to trigger mixins hooking the ServerLevel constructor.
             // Keep the instance so we can close it and avoid leaking its resources.
             PreviewSetupProgress.stage(PreviewSetupProgress.Stage.WORLD);
-            mixinBootstrapLevel = new ServerLevel(
-                    minecraftServer,
-                    newOwnedSingleThreadExecutor(),
-                    levelStorageAccess,
-                    new DerivedLevelData(
-                            worldStem.worldData(),
-                            worldStem.worldData().overworldData()
-                    ),
-                    dimension,
-                    levelStem,
-                    false, // debug
-                    BiomeManager.obfuscateSeed(worldOptions.seed()),
-                    List.of(),
-                    false, // tickTime
-                    null
-            );
+            final ServerLevel bootstrapLevel;
+            if (activeLifecycle != null) {
+                bootstrapLevel = callLifecycleAsPreviewGeneration(activeLifecycle, () -> new ServerLevel(
+                        minecraftServer,
+                        newOwnedSingleThreadExecutor(),
+                        levelStorageAccess,
+                        new DerivedLevelData(
+                                worldStem.worldData(),
+                                worldStem.worldData().overworldData()
+                        ),
+                        dimension,
+                        levelStem,
+                        false, // debug
+                        BiomeManager.obfuscateSeed(worldOptions.seed()),
+                        List.of(),
+                        false, // tickTime
+                        null
+                ));
+            } else {
+                bootstrapLevel = new ServerLevel(
+                        minecraftServer,
+                        newOwnedSingleThreadExecutor(),
+                        levelStorageAccess,
+                        new DerivedLevelData(
+                                worldStem.worldData(),
+                                worldStem.worldData().overworldData()
+                        ),
+                        dimension,
+                        levelStem,
+                        false, // debug
+                        BiomeManager.obfuscateSeed(worldOptions.seed()),
+                        List.of(),
+                        false, // tickTime
+                        null
+                );
+            }
+            mixinBootstrapLevel = bootstrapCreated = bootstrapLevel;
 
             // Noise / Heightmap stuff -- and random state
             if (chunkGenerator instanceof NoiseBasedChunkGenerator noiseBasedChunkGenerator) {
@@ -505,19 +597,37 @@ public class SampleUtils implements AutoCloseable {
             chunkGeneratorStructureState.ensureStructuresGenerated();
 
             // Create fake , to trigger mixins for some mods...
-            serverLevel = new ServerLevel(
-                    minecraftServer,
-                    newOwnedSingleThreadExecutor(),
-                    levelStorageAccess,
-                    new DummyServerLevelData(),
-                    dimension,
-                    levelStem,
-                    true, // isDebugWorld
-                    worldOptions.seed(),
-                    List.of(),
-                    false,
-                    null
+            final ServerLevel fakeLevel;
+            if (activeLifecycle != null) {
+                fakeLevel = callLifecycleAsPreviewGeneration(activeLifecycle, () -> new ServerLevel(
+                        minecraftServer,
+                        newOwnedSingleThreadExecutor(),
+                        levelStorageAccess,
+                        new DummyServerLevelData(),
+                        dimension,
+                        levelStem,
+                        true, // isDebugWorld
+                        worldOptions.seed(),
+                        List.of(),
+                        false,
+                        null
+                ));
+            } else {
+                fakeLevel = new ServerLevel(
+                        minecraftServer,
+                        newOwnedSingleThreadExecutor(),
+                        levelStorageAccess,
+                        new DummyServerLevelData(),
+                        dimension,
+                        levelStem,
+                        true, // isDebugWorld
+                        worldOptions.seed(),
+                        List.of(),
+                        false,
+                        null
                 );
+            }
+            serverLevel = levelCreated = fakeLevel;
 
             // The fake level is the only ServerLevel this path has, so it is what
             // getLevel() reports to third-party structure code. It is detached in
@@ -529,9 +639,87 @@ public class SampleUtils implements AutoCloseable {
             this.minecraftChunkGenerator = new caeruleusTait.world.preview.infra.minecraft.MinecraftChunkGeneratorImpl(
                     adapter, null, levelStem);
             PreviewSetupProgress.stage(PreviewSetupProgress.Stage.FINISHING);
+        } catch (IOException | RuntimeException | Error failed) {
+            final MinecraftServer teardownServer = createdServer;
+            rollbackFailedDummySetup(
+                    lifecycle,
+                    levelCreated,
+                    bootstrapCreated,
+                    ownedExecutors,
+                    teardownServer == null ? null : () -> WorldPreview.get().loaderSpecificTeardown(teardownServer),
+                    failed
+            );
+            if (acquired != null) PreviewRuntimeCache.get().releaseBorrowed(acquired);
+            throw failed;
         } finally {
             WorkManager.PREVIEW_GENERATION.remove();
         }
+    }
+
+    static boolean requiresDedicatedDummyServerLifecycle() {
+        // Do not gate on isModEnabled(): disabling a compatibility adapter or
+        // auto-detection must not disable C2ME's own server-thread requirement.
+        final ModCompatRegistry registry = ModCompatRegistry.getInstance();
+        return registry.isModInstalled(C2ME_MOD_ID)
+                || registry.isModInstalled(C2ME_CHUNK_SYSTEM_MOD_ID);
+    }
+
+    private static <T> T callLifecycleAsPreviewGeneration(DummyServerLifecycle lifecycle,
+                                                          java.util.concurrent.Callable<T> action) throws IOException {
+        try {
+            return lifecycle.callAsPreviewGeneration(action);
+        } catch (IOException | RuntimeException | Error e) {
+            throw e;
+        } catch (Exception e) {
+            throw new IOException(e);
+        }
+    }
+
+    private static void runLifecycleAsPreviewGeneration(DummyServerLifecycle lifecycle,
+                                                        DummyServerLifecycle.ThrowingRunnable action) throws IOException {
+        try {
+            lifecycle.runAsPreviewGeneration(action);
+        } catch (IOException | RuntimeException | Error e) {
+            throw e;
+        } catch (Exception e) {
+            throw new IOException(e);
+        }
+    }
+
+    static void rollbackFailedDummySetup(
+            @Nullable DummyServerLifecycle lifecycle,
+            @Nullable AutoCloseable levelCreated,
+            @Nullable AutoCloseable bootstrapCreated,
+            List<ExecutorService> ownedExecutors,
+            @Nullable Runnable serverTeardown,
+            Throwable failure
+    ) {
+        final Runnable rollback = () -> {
+            ownedExecutors.forEach(ExecutorService::shutdownNow);
+            closeFailedLevel(levelCreated, failure);
+            closeFailedLevel(bootstrapCreated, failure);
+            if (serverTeardown != null) {
+                try { serverTeardown.run(); }
+                catch (RuntimeException cleanup) { failure.addSuppressed(cleanup); }
+            }
+        };
+        if (lifecycle != null) {
+            try {
+                lifecycle.runAsPreviewGeneration(rollback::run);
+            } catch (Exception | Error cleanup) {
+                failure.addSuppressed(cleanup);
+            } finally {
+                lifecycle.close();
+            }
+        } else {
+            rollback.run();
+        }
+    }
+
+    private static void closeFailedLevel(@Nullable AutoCloseable level, Throwable failure) {
+        if (level == null) return;
+        try { level.close(); }
+        catch (Exception cleanup) { failure.addSuppressed(cleanup); }
     }
 
     private ExecutorService newOwnedSingleThreadExecutor() {
@@ -695,9 +883,64 @@ public class SampleUtils implements AutoCloseable {
         return chunkGenerator.getBaseColumn(pos.getX(), pos.getZ(), levelHeightAccessor, randomState);
     }
 
+    /**
+     * Lazily creates the GPU height scanner for this world epoch. Returns
+     * {@code null} when the compute device or the density graph is
+     * unsupported; the caller then uses the {@code NoiseChunk} path.
+     */
+    public synchronized GpuHeightScan gpuHeightScan() {
+        if (gpuHeightScanTried) {
+            return gpuHeightScan;
+        }
+        if (!GpuPolicy.enabled()) {
+            // Not latched: switching the setting on is picked up by the next unit of work.
+            return null;
+        }
+        final GpuHeightScan.Creation creation = GpuHeightScan.tryCreate(this);
+        // Only an actual attempt is cached; a policy skip or canceled request can retry.
+        gpuHeightScanTried = creation.attempted();
+        gpuHeightScan = creation.scanner();
+        return gpuHeightScan;
+    }
+
     @Override
     public void close() throws Exception {
+        if (!closed.compareAndSet(false, true)) return;
         Exception closeError = null;
+        try {
+            if (dummyServerLifecycle != null) {
+                try {
+                    dummyServerLifecycle.closeWith(this::closeSampler);
+                } catch (Exception e) {
+                    closeError = e;
+                }
+            } else {
+                try {
+                    closeSampler();
+                } catch (Exception e) {
+                    closeError = e;
+                }
+            }
+        } finally {
+            if (borrowedRuntime != null) PreviewRuntimeCache.get().releaseBorrowed(borrowedRuntime);
+        }
+        if (closeError != null) {
+            throw closeError;
+        }
+    }
+
+    private void closeSampler() throws Exception {
+        Exception closeError = null;
+
+        final GpuHeightScan gpuScan;
+        synchronized (this) {
+            gpuHeightScanTried = true;
+            gpuScan = this.gpuHeightScan;
+            this.gpuHeightScan = null;
+        }
+        if (gpuScan != null) {
+            gpuScan.close();
+        }
 
         // Shut down executors we created (dummy-server path).
         for (ExecutorService executor : ownedExecutors) {

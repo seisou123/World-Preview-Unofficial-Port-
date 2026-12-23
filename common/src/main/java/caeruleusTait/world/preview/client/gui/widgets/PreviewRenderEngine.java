@@ -13,6 +13,8 @@ import caeruleusTait.world.preview.backend.terrain.NoiseTerrainOverlay;
 import caeruleusTait.world.preview.backend.terrain.TerrainPalette;
 import caeruleusTait.world.preview.client.WorldPreviewClient;
 import caeruleusTait.world.preview.client.gui.PreviewDisplayDataProvider;
+import caeruleusTait.world.preview.client.gui.ResourceCleanup;
+import caeruleusTait.world.preview.client.gui.StructureIconTextures;
 import caeruleusTait.world.preview.domain.preview.accuracy.ViewportMapping;
 import it.unimi.dsi.fastutil.shorts.Short2LongMap;
 import it.unimi.dsi.fastutil.shorts.Short2LongOpenHashMap;
@@ -25,7 +27,7 @@ import com.mojang.blaze3d.platform.NativeImage;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.levelgen.NoiseRouterData;
 import net.minecraft.world.level.material.MapColor;
-import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -57,20 +59,20 @@ class PreviewRenderEngine {
             int sectionStartTexZ
     ) {}
 
-    record IconData(@NotNull NativeImage img, @NotNull DynamicTexture texture) {
-        public void close() {
-            // Unregister before close so TextureManager does not retain the id.
-            WorldPreviewClient.unregisterTexture(texture);
-            texture.close();
-            // Only the private image copy is freed here; the shared source
-            // image stays owned by PreviewContainer / the provider.
-        }
-    }
+    /** Borrowed pixels/texture: iconTextureOwner closes each unique GPU resource. */
+    record IconData(@Nullable NativeImage img, @Nullable DynamicTexture texture) { }
 
     private final PreviewDisplay host;
 
     private short[] heightFieldBuffer;
     private int[] heightFieldColors;
+    /**
+     * Per-section sample grids for the noise overlays: every sample point of a
+     * section window is read once into these arrays instead of re-reading up
+     * to nine neighbours per column from the (possibly compressed) section.
+     */
+    private short[] noiseHeightGrid;
+    private short[] noiseValueGrid;
     /**
      * Upper bound on the supersampled shading grid.  Ultra doubles each axis,
      * so the cell count is four times the height field; past this size the
@@ -92,6 +94,12 @@ class PreviewRenderEngine {
     private HillshadeRenderer.ShadeLut shadeLut;
     private int shadeLutNeutral = -1;
     private boolean shadeLutSymmetric;
+    // Height-only part of the terrain palette, rebuilt when yMin or the sea
+    // level changes.  The palette colour is a pure function of (height, slope);
+    // four of its five blends depend on the height alone.
+    private TerrainPalette.Lut paletteLut;
+    private int paletteLutYMin = Integer.MIN_VALUE;
+    private int paletteLutSeaLevel = Integer.MIN_VALUE;
     private final NativeImagePixelSink pixelSink = new NativeImagePixelSink();
     // Reduced-quality biome shading: the hillshade is computed on a coarser
     // grid and expanded back, so the biome colours stay at full resolution.
@@ -130,6 +138,7 @@ class PreviewRenderEngine {
     private short[] peaksValleysLut;
     private boolean[] cavesMap;
     private IconData[] structureIcons;
+    private StructureIconTextures<DynamicTexture> iconTextureOwner;
     private IconData playerIcon;
     private IconData spawnIcon;
     private ItemStack[] structureItems;
@@ -159,6 +168,7 @@ class PreviewRenderEngine {
     private boolean fullRasterDue = true;
     private boolean forceFullRaster = true;
     private boolean partialRasterUsed = false;
+    private long[] recountedBiomes;
     private boolean textureChanged;
     private boolean rasterWorkDue;
 
@@ -363,9 +373,9 @@ class PreviewRenderEngine {
      * last pass.
      *
      * <p>A full pass resets the visible-count aggregates ({@link #beginFrameCounts()});
-     * a partial pass leaves them untouched, because repainted sections would
-     * otherwise be counted twice.  The display forces one full pass once
-     * sampling settles, which refreshes the aggregates.
+     * a partial pass leaves biome counts untouched to avoid double-counting,
+     * but structures are recounted independently. Once sampling settles,
+     * the biome view can recount without rasterizing an unchanged viewport.
      *
      * @return true when the pass must repaint everything
      */
@@ -413,7 +423,10 @@ class PreviewRenderEngine {
         final int count = structureRenderInfoMap == null ? 0 : structureRenderInfoMap.length;
         if (structureVisibility.length != count) structureVisibility = new boolean[count];
         for (int i = 0; i < count; i++) structureVisibility[i] = structureRenderInfoMap[i].show();
-        partialRasterUsed |= !fullRasterDue && textureChanged;
+        // Only biome increments defer counts. Other modes have no biome
+        // recount debt; their pixel dependencies already replay late writes.
+        partialRasterUsed |= pendingRasterSignature.mode() == RenderSettings.RenderMode.BIOMES
+                && !fullRasterDue && textureChanged;
         if (fullRasterDue) partialRasterUsed = false;
         fullRasterDue = false;
         forceFullRaster = false;
@@ -432,9 +445,47 @@ class PreviewRenderEngine {
                 && (config.sampleHeightmap || config.noiseTerrainOverlay || config.surfaceEstimateFill);
     }
 
-    /** True when the last heavy pass was incremental (some sections skipped). */
+    /** True while incremental biome counts still need a final full recount. */
     boolean partialRasterUsed() {
         return partialRasterUsed;
+    }
+
+    /**
+     * Settles deferred biome counts without touching pixels, structure counts or
+     * hover entries. The caller only requests this while idle and not dragging.
+     * Never commits dependency versions: a publication during the scan must
+     * still drive the normal raster/overlay path on the next frame.
+     */
+    boolean recountBiomesIfUnchanged(List<RenderHelper> helpers) {
+        if (!partialRasterUsed || helpers == null || renderStateChanged()
+                || host.renderSettings().mode != RenderSettings.RenderMode.BIOMES
+                || visibleDependencies.changed(helpers) || rasterDependenciesChanged(helpers)) {
+            return false;
+        }
+        final int stride = host.renderSettings().quartStride();
+        if (recountedBiomes == null || recountedBiomes.length != workingVisibleBiomes.length) {
+            recountedBiomes = new long[workingVisibleBiomes.length];
+        }
+        Arrays.fill(recountedBiomes, 0L);
+        for (RenderHelper helper : helpers) {
+            final PreviewSection.AccessData access = helper.accessData();
+            for (int x = access.minX(); x < access.maxX(); x += stride) {
+                for (int z = access.minZ(); z < access.maxZ(); z += stride) {
+                    final short biome = helper.dataSection().get(x, z);
+                    if (biome >= 0 && biome < colorMap.length) recountedBiomes[biome]++;
+                }
+            }
+        }
+        // Do not publish a mixed count or consume debt when a worker wrote
+        // during the scan. The committed pre-raster snapshot stays untouched.
+        if (renderStateChanged() || visibleDependencies.changed(helpers)
+                || rasterDependenciesChanged(helpers)) {
+            return false;
+        }
+        System.arraycopy(recountedBiomes, 0, workingVisibleBiomes, 0, workingVisibleBiomes.length);
+        biomeCountsDirty = true;
+        partialRasterUsed = false;
+        return true;
     }
 
     /** Forces the next heavy raster pass to repaint the whole viewport. */
@@ -448,6 +499,16 @@ class PreviewRenderEngine {
         previewTexture.upload();
     }
 
+    /** Keeps CPU-painted versions from acknowledging a failed GPU upload. */
+    final void uploadMainTextureOrInvalidate() {
+        try {
+            uploadMainTexture();
+        } catch (RuntimeException | Error failure) {
+            invalidateRasterCache();
+            throw failure;
+        }
+    }
+
     void uploadMainTexture() {
         previewTexture.upload();
     }
@@ -456,27 +517,22 @@ class PreviewRenderEngine {
         return previewTexture;
     }
 
-    /**
-     * Creates a DynamicTexture over a PRIVATE copy of the given image.
-     * Vanilla's DynamicTexture.close() unconditionally frees the wrapped
-     * NativeImage, and the unregister path reaches it via
-     * TextureManager.release. The provider's icon images are shared, so
-     * wrapping them directly lets a teardown free pixels another owner still
-     * uses; the copy keeps same format/size so copyFrom is a straight memCopy.
-     */
-    private static DynamicTexture privateCopyTexture(String label, NativeImage source) {
-        if (source == null) {
-            return null;
-        }
-        NativeImage copy = new NativeImage(source.format(), source.getWidth(), source.getHeight(), true);
-        copy.copyFrom(source);
-        return new DynamicTexture(() -> label, copy);
-    }
-
     /** Loads world-dependent rendering inputs (icons, colormaps, count arrays). */
     void reloadData() {
         closeIconTextures();
+        try {
+            reloadDataInputs();
+        } catch (RuntimeException | Error failure) {
+            try {
+                closeIconTextures();
+            } catch (RuntimeException | Error cleanup) {
+                if (failure != cleanup) failure.addSuppressed(cleanup);
+            }
+            throw failure;
+        }
+    }
 
+    private void reloadDataInputs() {
         // Reset the cached visible-biome / visible-structure maps so that the
         // next render frame does not mistake stale data from a previous world
         // configuration for the current one.  Without this reset,
@@ -493,17 +549,8 @@ class PreviewRenderEngine {
         PreviewDisplayDataProvider provider = host.dataProvider();
         structureRenderInfoMap = provider.renderStructureMap();
         structureItems = provider.structureItems();
-        // Provider icon images are shared with PreviewContainer (structure
-        // icons) and its player/spawn images, and the unregister path does
-        // reach DynamicTexture.close(), which frees the wrapped image. Every
-        // texture therefore wraps a private copy; rendering keeps reading
-        // pixels from the shared IconData.img.
-        structureIcons = Arrays.stream(provider.structureIcons()).map(x -> new IconData(x, privateCopyTexture("struct_icon", x))).toArray(IconData[]::new);
-        playerIcon = new IconData(provider.playerIcon(), privateCopyTexture("player_icon", provider.playerIcon()));
-        spawnIcon = new IconData(provider.spawnIcon(), privateCopyTexture("spawn_icon", provider.spawnIcon()));
-        playerIcon.texture.upload();
-        spawnIcon.texture.upload();
-        Arrays.stream(structureIcons).map(IconData::texture).forEach(DynamicTexture::upload);
+        reloadIconTextures(provider.structureIcons(), structureItems, provider.playerIcon(), provider.spawnIcon(),
+                StructureIconTextures.dynamicTextures());
         try {
             heightColorMap = provider.heightColorMap();
             noiseColorMap = provider.noiseColorMap();
@@ -561,40 +608,57 @@ class PreviewRenderEngine {
         }
     }
 
+    /** Owner injection keeps upload/cleanup regressions independent of the render device. */
+    void reloadIconTextures(NativeImage[] images, ItemStack[] items, @Nullable NativeImage player,
+                            @Nullable NativeImage spawn, StructureIconTextures<DynamicTexture> owner) {
+        closeIconTextures();
+        iconTextureOwner = owner;
+        try {
+            // Keep borrowed pixels and dimensions even when an item avoids an
+            // upload: renderStructures uses them for visibility and positioning.
+            structureIcons = new IconData[images.length];
+            for (int i = 0; i < images.length; i++) {
+                ItemStack item = i < items.length ? items[i] : null;
+                structureIcons[i] = new IconData(images[i], owner.acquire("struct_icon", images[i], item).texture());
+            }
+            playerIcon = new IconData(player, owner.acquire("player_icon", player, null).texture());
+            spawnIcon = new IconData(spawn, owner.acquire("spawn_icon", spawn, null).texture());
+        } catch (RuntimeException | Error failure) {
+            try {
+                closeIconTextures();
+            } catch (RuntimeException | Error cleanup) {
+                if (failure != cleanup) failure.addSuppressed(cleanup);
+            }
+            throw failure;
+        }
+    }
+
     private void closeIconTextures() {
-        if (structureIcons != null) {
-            Arrays.stream(structureIcons).forEach(IconData::close);
-            structureIcons = new IconData[0];
-        }
-        if (playerIcon != null) {
-            WorldPreviewClient.unregisterTexture(playerIcon.texture);
-            playerIcon.texture.close();
-            playerIcon = null;
-        }
-        if (spawnIcon != null) {
-            WorldPreviewClient.unregisterTexture(spawnIcon.texture);
-            spawnIcon.texture.close();
-            spawnIcon = null;
-        }
+        var retiring = iconTextureOwner;
+        iconTextureOwner = null;
+        structureIcons = new IconData[0];
+        playerIcon = null;
+        spawnIcon = null;
+        if (retiring != null) retiring.close();
     }
 
     void closeDisplayTextures() {
-        if (previewTexture != null) {
-            WorldPreviewClient.unregisterTexture(previewTexture);
-            previewTexture.close();
-            previewTexture = null;
-        }
-        if (previewImg != null) {
-            previewImg.close();
-            previewImg = null;
-        }
+        // Texture identity is not in RasterSignature. Even a same-size
+        // recreation must discard the versions painted into the old image.
+        var texture = previewTexture;
+        var image = previewImg;
+        // Retire handles before invoking closers, including throwing closers.
+        previewTexture = null;
+        previewImg = null;
+        ResourceCleanup.runAll(this::invalidateRasterCache,
+                () -> StructureIconTextures.closeDynamicTexture(texture),
+                () -> { if (image != null) image.close(); });
     }
 
     void close() {
-        closeIconTextures();
-        closeDisplayTextures();
-        // Display-owned placeholder; structure NativeImages are freed by PreviewContainer
-        dummyIcon.close();
+        // All owners are independent: do not let a later failure mask the first
+        // one, or prevent the remaining GPU/pixel resources from being tried.
+        ResourceCleanup.runAll(this::closeIconTextures, this::closeDisplayTextures, dummyIcon::close);
     }
 
     /**
@@ -872,7 +936,51 @@ class PreviewRenderEngine {
             final long heightVersionAtPaintStart = r.heightSection() == null ? 0 : r.heightSection().writeVersion();
             textureChanged = true;
 
-            for (int x = r.accessData().minX(); x < r.accessData().maxX(); x += quartStride) {
+            // Preload the overlay sample grids for this section window.  The
+            // overlays read up to nine neighbours per column; over a section
+            // window every sample point is visited once, so a grid read turns
+            // five to nine storage lookups per column into one.
+            final PreviewSection.AccessData access = r.accessData();
+            final int gridCols;
+            final int gridRows;
+            short[] overlayHeights = null;
+            short[] overlayValues = null;
+            if (renderSettings.mode.isNoise() && (noiseOverlay || isolineBands > 0)) {
+                gridCols = (access.maxX() - access.minX() + quartStride - 1) / quartStride;
+                gridRows = (access.maxZ() - access.minZ() + quartStride - 1) / quartStride;
+                if (noiseOverlay && r.heightSection() != null && gridCols > 0 && gridRows > 0) {
+                    overlayHeights = ensureNoiseGrid(noiseHeightGrid, gridCols * gridRows);
+                    noiseHeightGrid = overlayHeights;
+                    final PreviewSection heights = r.heightSection();
+                    for (int gi = 0; gi < gridCols; gi++) {
+                        final int x = access.minX() + gi * quartStride;
+                        for (int gj = 0; gj < gridRows; gj++) {
+                            overlayHeights[gj * gridCols + gi] =
+                                    heights.get(x, access.minZ() + gj * quartStride);
+                        }
+                    }
+                }
+                if (isolineBands > 0
+                        && renderSettings.mode != RenderSettings.RenderMode.NOISE_PEAKS_AND_VALLEYS
+                        && gridCols > 0 && gridRows > 0) {
+                    overlayValues = ensureNoiseGrid(noiseValueGrid, gridCols * gridRows);
+                    noiseValueGrid = overlayValues;
+                    for (int gi = 0; gi < gridCols; gi++) {
+                        final int x = access.minX() + gi * quartStride;
+                        for (int gj = 0; gj < gridRows; gj++) {
+                            overlayValues[gj * gridCols + gi] =
+                                    dataSection.get(x, access.minZ() + gj * quartStride);
+                        }
+                    }
+                }
+            } else {
+                gridCols = 0;
+                gridRows = 0;
+            }
+            final short[] heightGrid = overlayHeights;
+            final short[] valueGrid = overlayValues;
+
+            for (int x = access.minX(), gi = 0; x < access.maxX(); x += quartStride, gi++) {
                 int texZ = r.sectionStartTexZ();
 
                 // Batch state for consecutive same-color pixels along Z
@@ -881,9 +989,9 @@ class PreviewRenderEngine {
                 int batchColor = 0xFF000000;
                 boolean batchActive = false;
 
-                for (int z = r.accessData().minZ(); z < r.accessData().maxZ(); z += quartStride) {
-                    // Read the biome data
-                    short rawData = r.dataSection().get(x, z);
+                for (int z = access.minZ(), gj = 0; z < access.maxZ(); z += quartStride, gj++) {
+                    // Use the same sample for palette lookup and isoline neighbours.
+                    final short rawData = valueGrid == null ? dataSection.get(x, z) : valueGrid[gj * gridCols + gi];
                     int color = 0xFF000000;
                     boolean deferredPaint = false;
                     switch (renderSettings.mode) {
@@ -971,12 +1079,18 @@ class PreviewRenderEngine {
                                 // no isolines rather than misplaced ones.
                                 if (isolineBands > 0
                                         && renderSettings.mode != RenderSettings.RenderMode.NOISE_PEAKS_AND_VALLEYS) {
-                                    color = applyIsolines(color, r.dataSection(), x, z,
-                                            quartStride, r.accessData(), isolineBands);
+                                    color = valueGrid != null
+                                            ? applyIsolinesFromGrid(color, valueGrid, gi, gj,
+                                                    gridCols, gridRows, isolineBands)
+                                            : applyIsolines(color, r.dataSection(), x, z,
+                                                    quartStride, access, isolineBands);
                                 }
                                 if (noiseOverlay && r.heightSection() != null) {
-                                    color = applyNoiseOverlay(color, r.heightSection(), x, z,
-                                            quartStride, r.accessData(), overlaySeaLevel);
+                                    color = heightGrid != null
+                                            ? applyNoiseOverlayFromGrid(color, heightGrid, gi, gj,
+                                                    gridCols, gridRows, overlaySeaLevel)
+                                            : applyNoiseOverlay(color, r.heightSection(), x, z,
+                                                    quartStride, access, overlaySeaLevel);
                                 }
                             }
                         }
@@ -1044,6 +1158,58 @@ class PreviewRenderEngine {
         return expand > 0 && (color & 0xFF000000) != 0 && fieldWidth >= 2 && fieldHeight >= 2
                 && texX >= 0 && texY >= 0 && texX % expand == 0 && texY % expand == 0
                 && texX / expand < fieldWidth && texY / expand < fieldHeight;
+    }
+
+    private static short[] ensureNoiseGrid(short[] current, int size) {
+        return current != null && current.length >= size ? current : new short[size];
+    }
+
+    /**
+     * Grid-fed clone of {@link #applyNoiseOverlay}: the centre and its eight
+     * neighbours come from the preloaded section grid, indices outside it are
+     * unknown.  The access-window rule is preserved because the grid only
+     * contains sample points of that window.
+     */
+    static int applyNoiseOverlayFromGrid(int color, short[] grid, int gi, int gj,
+                                         int cols, int rows, int seaLevel) {
+        final int index = gj * cols + gi;
+        final int height = grid[index];
+        if (height == NoiseTerrainOverlay.UNKNOWN_HEIGHT) {
+            return color;
+        }
+        final int east = gi + 1 < cols ? grid[index + 1] : NoiseTerrainOverlay.UNKNOWN_HEIGHT;
+        final int west = gi > 0 ? grid[index - 1] : NoiseTerrainOverlay.UNKNOWN_HEIGHT;
+        final int south = gj + 1 < rows ? grid[index + cols] : NoiseTerrainOverlay.UNKNOWN_HEIGHT;
+        final int north = gj > 0 ? grid[index - cols] : NoiseTerrainOverlay.UNKNOWN_HEIGHT;
+        if (height >= seaLevel) {
+            return NoiseTerrainOverlay.apply(color, height, east, west, south, north,
+                    NoiseTerrainOverlay.UNKNOWN_HEIGHT, NoiseTerrainOverlay.UNKNOWN_HEIGHT,
+                    NoiseTerrainOverlay.UNKNOWN_HEIGHT, NoiseTerrainOverlay.UNKNOWN_HEIGHT,
+                    seaLevel);
+        }
+        final int northEast = gi + 1 < cols && gj > 0
+                ? grid[index - cols + 1] : NoiseTerrainOverlay.UNKNOWN_HEIGHT;
+        final int northWest = gi > 0 && gj > 0
+                ? grid[index - cols - 1] : NoiseTerrainOverlay.UNKNOWN_HEIGHT;
+        final int southEast = gi + 1 < cols && gj + 1 < rows
+                ? grid[index + cols + 1] : NoiseTerrainOverlay.UNKNOWN_HEIGHT;
+        final int southWest = gi > 0 && gj + 1 < rows
+                ? grid[index + cols - 1] : NoiseTerrainOverlay.UNKNOWN_HEIGHT;
+        return NoiseTerrainOverlay.apply(color, height, east, west, south, north,
+                northEast, northWest, southEast, southWest, seaLevel);
+    }
+
+    /** Grid-fed clone of {@link #applyIsolines}. */
+    static int applyIsolinesFromGrid(int color, short[] values, int gi, int gj,
+                                     int cols, int rows, int bands) {
+        final int index = gj * cols + gi;
+        final short value = values[index];
+        if (value == NoiseIsolines.UNKNOWN) {
+            return color;
+        }
+        final int east = gi + 1 < cols ? values[index + 1] : NoiseIsolines.UNKNOWN;
+        final int south = gj + 1 < rows ? values[index + cols] : NoiseIsolines.UNKNOWN;
+        return NoiseIsolines.apply(color, value, east, south, bands);
     }
 
     /**
@@ -1218,6 +1384,7 @@ class PreviewRenderEngine {
             final float cellBlocks = 4f * quartStride;
             final boolean ultraTint = ultra && !palette && host.workManager().hasWaterSea();
             final int neutral = biomeShading ? hillshadeRenderer.neutralShade() : 128;
+            final TerrainPalette.Lut terrainPalette = palette ? paletteLut(yMin, seaLevel) : null;
             if (shadeLut == null || shadeLutNeutral != neutral || shadeLutSymmetric != wideShade) {
                 shadeLut = new HillshadeRenderer.ShadeLut(neutral, wideShade);
                 shadeLutNeutral = neutral;
@@ -1236,7 +1403,7 @@ class PreviewRenderEngine {
                     if (biomeShading && heightFieldBuffer[idx] == Short.MIN_VALUE) continue;
                     if (palette) {
                         final float slope = heightSlope(heightFieldBuffer, fx, fy, fw, fh, cellBlocks);
-                        baseColor = TerrainPalette.color(heightFieldBuffer[idx] + yMin, slope, seaLevel);
+                        baseColor = terrainPalette.color(heightFieldBuffer[idx] + yMin, slope);
                     } else if (ultraTint) {
                         baseColor = applyUltraTerrainTint(baseColor, heightFieldBuffer,
                                 fx, fy, fw, fh, yMin, seaLevel, cellBlocks);
@@ -1266,6 +1433,20 @@ class PreviewRenderEngine {
         // in bulk. The sink keeps skipped zero cells and texture-edge strips,
         // and dithers in texture coordinates before converting ARGB to RGBA.
         pixelSink.write(previewImg, heightFieldColors, fw, fh, quartExpand, palette);
+    }
+
+    /**
+     * Height-only palette tables for the current data provider / dimension.
+     * Kept across passes; the key is the same pair that makes the static
+     * palette computation reproducible, so no invalidation hook is needed.
+     */
+    private TerrainPalette.Lut paletteLut(int yMin, int seaLevel) {
+        if (paletteLut == null || paletteLutYMin != yMin || paletteLutSeaLevel != seaLevel) {
+            paletteLut = new TerrainPalette.Lut(yMin, yMin + 2047, seaLevel);
+            paletteLutYMin = yMin;
+            paletteLutSeaLevel = seaLevel;
+        }
+        return paletteLut;
     }
 
     /**
@@ -1544,7 +1725,8 @@ class PreviewRenderEngine {
                 NativeImage icon = iconData.img;
                 DynamicTexture iconTexture = iconData.texture;
                 ItemStack item = structureItems[id];
-                if (icon == null && item == null) {
+                boolean hasItem = item != null && !item.isEmpty();
+                if (icon == null && !hasItem) {
                     continue;
                 }
                 if (icon == null) {
@@ -1584,21 +1766,21 @@ class PreviewRenderEngine {
 
                 final int itemX;
                 final int itemZ;
-                if (item != null) {
+                if (hasItem) {
                     // Items are always 16 GUI pixels; center on texCenter in GUI space
                     itemX = map.textureToScreenXRound(texCenter.x(), host.getX()) - 8;
                     itemZ = map.textureToScreenZRound(texCenter.z(), host.getY()) - 8;
-                    guiGraphics.renderItem(item, itemX, itemZ);
+                    renderStructureItem(guiGraphics, item, itemX, itemZ);
                 } else {
                     itemX = rXMin;
                     itemZ = rZMin;
                     if (iconTexture != null) {
-                        WorldPreviewClient.renderTexture(guiGraphics, iconTexture, rXMin, rZMin, rXMax, rZMax);
+                        renderStructureTexture(guiGraphics, iconTexture, rXMin, rZMin, rXMax, rZMax);
                     }
                 }
 
                 if (updateHoverGrid) {
-                    if (item != null) {
+                    if (hasItem) {
                         // Drawn at a fixed 16 GUI pixels, not at the icon
                         // texture size: register the box the player sees.
                         host.hoverInspector.putStructEntryGui(itemX, itemZ, ITEM_ICON_GUI_SIZE, structure);
@@ -1614,6 +1796,16 @@ class PreviewRenderEngine {
                 }
             }
         }
+    }
+
+    /** Device-free dispatch seam; renderStructures owns selection and geometry. */
+    void renderStructureItem(GuiGraphics graphics, ItemStack item, int x, int y) {
+        graphics.renderItem(item, x, y);
+    }
+
+    void renderStructureTexture(GuiGraphics graphics, DynamicTexture texture,
+                                int x0, int y0, int x1, int y1) {
+        WorldPreviewClient.renderTexture(graphics, texture, x0, y0, x1, y1);
     }
 
     void renderSpawnPin(GuiGraphics guiGraphics) {

@@ -3,6 +3,8 @@
 package caeruleusTait.world.preview.client.gui.widgets.lists;
 
 import caeruleusTait.world.preview.client.WorldPreviewClient;
+import caeruleusTait.world.preview.backend.analysis.StructurePlacementSupport;
+import java.util.function.Function;
 import caeruleusTait.world.preview.client.WorldPreviewComponents;
 import com.mojang.blaze3d.platform.InputConstants;
 import net.minecraft.client.Minecraft;
@@ -11,12 +13,16 @@ import net.minecraft.client.resources.sounds.SimpleSoundInstance;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
 import net.minecraft.sounds.SoundEvents;
+import net.minecraft.client.renderer.texture.DynamicTexture;
+import net.minecraft.world.item.ItemStack;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Objects;
 import java.util.function.Consumer;
 
@@ -37,15 +43,18 @@ public class StructurePickList extends BaseObjectSelectionList<StructurePickList
     /** Identifier of the currently selected structure (null = the "None" row). */
     @Nullable private final Identifier currentId;
 
+    private final Map<Identifier, StructurePlacementSupport.Result> supportCache = new HashMap<>();
+    private final Function<Identifier, StructurePlacementSupport.Result> supportResolver;
     @Nullable private String filter = null;
 
     /** Called with the picked option when a row is clicked. */
     @Nullable private Consumer<Pick> onPick;
 
-    public StructurePickList(Minecraft minecraft, List<StructuresList.StructureEntry> entries, @Nullable Identifier currentId) {
+    public StructurePickList(Minecraft minecraft, List<StructuresList.StructureEntry> entries, @Nullable Identifier currentId, Function<Identifier, StructurePlacementSupport.Result> supportResolver) {
         super(minecraft, 100, 100, 0, 0, 20);
         this.entries = List.copyOf(entries);
         this.currentId = currentId;
+        this.supportResolver = supportResolver;
         rebuild();
     }
 
@@ -88,6 +97,16 @@ public class StructurePickList extends BaseObjectSelectionList<StructurePickList
         return new Row(entry);
     }
 
+    /** Device-free draw hooks; Row.extractIcon retains production selection/scaling. */
+    protected void renderStructureItem(GuiGraphics graphics, ItemStack item, int x, int y) {
+        graphics.renderItem(item, x, y);
+    }
+
+    protected void renderStructureTexture(GuiGraphics graphics, DynamicTexture texture,
+                                          int x0, int y0, int x1, int y1) {
+        WorldPreviewClient.renderTexture(graphics, texture, x0, y0, x1, y1);
+    }
+
     public class Row extends BaseObjectSelectionList.Entry<Row> {
         @Nullable private final StructuresList.StructureEntry entry;
 
@@ -107,6 +126,12 @@ public class StructurePickList extends BaseObjectSelectionList<StructurePickList
         private String rowText() {
             String text = isSelected() ? "§a✔ §r" : "";
             text += entry != null ? entry.name() : WorldPreviewComponents.SEARCH_STRUCTURE_NONE.getString();
+            if (entry != null) text += " [" + Component.translatable(switch (supportCache.computeIfAbsent(entry.structureId(), supportResolver).level()) {
+                case SUPPORTED -> "world_preview.search.placement.label.supported";
+                case PARTIAL -> "world_preview.search.placement.label.partial";
+                case UNSUPPORTED -> "world_preview.search.placement.label.unsupported";
+                case UNKNOWN -> "world_preview.search.placement.label.unknown";
+            }).getString() + "]";
             return text;
         }
 
@@ -119,8 +144,15 @@ public class StructurePickList extends BaseObjectSelectionList<StructurePickList
         public void renderContent(@NotNull GuiGraphics guiGraphics, int mouseX, int mouseY, boolean hovered, float partialTick) {
             int top = getContentY();
             int left = getContentX();
-            if (entry != null && entry.displayItem() != null) {
-                guiGraphics.renderItem(entry.displayItem(), left + 2, top + 2);
+            extractIcon(guiGraphics, left, top);
+            guiGraphics.drawString(StructurePickList.this.minecraft.font, rowText(), left + 20, top + 6, 0xFFFFFFFF);
+        }
+
+        /** Production picker-symbol dispatch without unrelated text/font work. */
+        void extractIcon(GuiGraphics graphics, int left, int top) {
+            ItemStack item = entry == null ? null : entry.displayItem();
+            if (item != null && !item.isEmpty()) {
+                renderStructureItem(graphics, item, left + 2, top + 2);
             } else if (entry != null && entry.hasIconTexture()) {
                 // Texture-based structures have no item icon: draw their loaded
                 // icon texture, scaled to fit the 16x16 icon box without distortion.
@@ -132,10 +164,9 @@ public class StructurePickList extends BaseObjectSelectionList<StructurePickList
                     final int dh = Math.max(1, Math.round(ih * scale));
                     final int x0 = left + 2 + (16 - dw) / 2;
                     final int y0 = top + 2 + (16 - dh) / 2;
-                    WorldPreviewClient.renderTexture(guiGraphics, entry.iconTexture(), x0, y0, x0 + dw, y0 + dh);
+                    renderStructureTexture(graphics, entry.iconTexture(), x0, y0, x0 + dw, y0 + dh);
                 }
             }
-            guiGraphics.drawString(StructurePickList.this.minecraft.font, rowText(), left + 20, top + 6, 0xFFFFFFFF);
         }
 
         @Override

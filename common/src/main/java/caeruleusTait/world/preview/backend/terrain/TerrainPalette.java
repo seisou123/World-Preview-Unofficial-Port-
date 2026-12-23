@@ -95,4 +95,61 @@ public final class TerrainPalette {
         final float t = Math.max(0f, Math.min(1f, (x - edge0) / (edge1 - edge0)));
         return t * t * (3f - 2f * t);
     }
+
+    /**
+     * Precomputed {@link TerrainPalette#color(int, float, int)} for a fixed
+     * world-Y window and sea level.
+     *
+     * <p>Four of the five land blends depend on the height alone, and the two
+     * smoothstep factors are height-only as well; the per-cell loop then pays
+     * one slope smoothstep and two blends instead of five smoothsteps and five
+     * blends.  The tables store exactly the values the static method computes,
+     * so the result is bit-identical for every height inside the window;
+     * heights outside it fall back to the static computation.</p>
+     */
+    public static final class Lut {
+        private final int minY;
+        private final int maxY;
+        private final int seaLevel;
+        /** Land colour after the grass/forest, sand and rock(height) blends. */
+        private final int[] base;
+        /** Snow blend factor for the same height. */
+        private final float[] snowT;
+        /** Water depth blend factor for the same height. */
+        private final float[] waterT;
+
+        public Lut(int minY, int maxY, int seaLevel) {
+            final int size = Math.max(0, maxY - minY + 1);
+            this.minY = minY;
+            this.maxY = maxY;
+            this.seaLevel = seaLevel;
+            this.base = new int[size];
+            this.snowT = new float[size];
+            this.waterT = new float[size];
+            for (int i = 0; i < size; i++) {
+                final int worldY = minY + i;
+                final float h = worldY - seaLevel;
+                waterT[i] = smoothstep(2f, 42f, seaLevel - worldY);
+                int color = blend(GRASS, FOREST, smoothstep(0f, 35f, h));
+                color = blend(color, SAND, 1f - smoothstep(0f, 4f, h));
+                color = blend(color, ROCK, smoothstep(35f, 70f, h));
+                base[i] = color;
+                snowT[i] = smoothstep(65f, 105f, h);
+            }
+        }
+
+        /** Same contract as {@link TerrainPalette#color(int, float, int)}. */
+        public int color(int worldY, float slope) {
+            if (worldY < minY || worldY > maxY) {
+                return TerrainPalette.color(worldY, slope, seaLevel);
+            }
+            final int i = worldY - minY;
+            if (worldY < seaLevel) {
+                return blend(SHORE_WATER, DEEP_WATER, waterT[i]);
+            }
+            int color = base[i];
+            color = blend(color, ROCK, smoothstep(0.7f, 1.3f, slope) * 0.55f);
+            return blend(color, SNOW, snowT[i]);
+        }
+    }
 }

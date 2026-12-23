@@ -23,6 +23,7 @@ import org.slf4j.LoggerFactory;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
 
 public abstract class WorkUnit implements Task {
@@ -94,8 +95,10 @@ public abstract class WorkUnit implements Task {
         return tierEpoch;
     }
 
-    // Task interface support
-    private final TaskId taskId = TaskId.generate();
+    // Task interface support.  Keep the creation timestamp eager, but defer the
+    // UUID and TaskId allocation until a caller actually requests the trace id.
+    private final long taskCreatedAtNanos = System.nanoTime();
+    private volatile TaskId taskId;
     private final AtomicReference<TaskState> taskState = new AtomicReference<>(TaskState.QUEUED);
     private final AtomicReference<TaskResult<?>> taskResult = new AtomicReference<>();
     private volatile boolean paused;
@@ -237,7 +240,17 @@ public abstract class WorkUnit implements Task {
 
     @Override
     public TaskId id() {
-        return taskId;
+        TaskId id = taskId;
+        if (id == null) {
+            synchronized (this) {
+                id = taskId;
+                if (id == null) {
+                    id = new TaskId(UUID.randomUUID(), taskCreatedAtNanos);
+                    taskId = id;
+                }
+            }
+        }
+        return id;
     }
 
     @Override

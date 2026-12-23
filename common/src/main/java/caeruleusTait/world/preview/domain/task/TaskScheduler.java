@@ -1,23 +1,27 @@
 package caeruleusTait.world.preview.domain.task;
 
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 
 /**
-     * Task scheduler: submits, cancels, pauses, resumes and waits for tasks.
-     *
-     * <p>Internally maintains an {@link ExecutorService} and replaces the
-     * previous production-only {@code AnalysisScheduler} implementation.
-     */
-    public final class TaskScheduler implements AutoCloseable {
-        private static final long SHUTDOWN_TIMEOUT_SECONDS = 10;
+ * Task scheduler: submits, cancels, pauses, resumes and waits for tasks.
+ *
+ * <p>Internally maintains an {@link ExecutorService} and replaces the
+ * previous production-only {@code AnalysisScheduler} implementation.
+ */
+public final class TaskScheduler implements AutoCloseable {
+    private static final long SHUTDOWN_TIMEOUT_SECONDS = 10;
 
     /**
      * Functional interface for a unit of work that receives a unit index
@@ -44,7 +48,7 @@ import java.util.function.BooleanSupplier;
     private static final class InternalTask {
         final TaskHandle handle;
         final long totalUnits;
-        final WorkUnit workUnit;
+        WorkUnit workUnit;
         final AtomicBoolean cancelled = new AtomicBoolean();
         final AtomicBoolean paused = new AtomicBoolean();
         final java.util.concurrent.atomic.AtomicLong nextUnit = new java.util.concurrent.atomic.AtomicLong();
@@ -63,8 +67,9 @@ import java.util.function.BooleanSupplier;
     }
 
     private final ExecutorService executor;
+    private final CompletableFuture<Void> drained = new CompletableFuture<>();
     private final int parallelism;
-    private final java.util.List<InternalTask> tasks = new java.util.ArrayList<>();
+    private final Map<TaskHandle, InternalTask> tasks = new HashMap<>();
     private volatile boolean closed;
 
     public TaskScheduler(int parallelism) {
@@ -72,11 +77,17 @@ import java.util.function.BooleanSupplier;
             throw new IllegalArgumentException("parallelism must be at least 1");
         }
         this.parallelism = parallelism;
-        this.executor = Executors.newFixedThreadPool(parallelism, runnable -> {
-            Thread thread = new Thread(runnable, "task-scheduler-worker");
-            thread.setDaemon(true);
-            return thread;
-        });
+        this.executor = new ThreadPoolExecutor(parallelism, parallelism, 0L, TimeUnit.MILLISECONDS,
+                new LinkedBlockingQueue<>(), runnable -> {
+                    Thread thread = new Thread(runnable, "task-scheduler-worker");
+                    thread.setDaemon(true);
+                    return thread;
+                }) {
+            @Override
+            protected void terminated() {
+                drained.complete(null);
+            }
+        };
     }
 
     public TaskHandle submit(long totalUnits, WorkUnit workUnit) {
@@ -84,20 +95,36 @@ import java.util.function.BooleanSupplier;
             throw new IllegalArgumentException("totalUnits must not be negative");
         }
         Objects.requireNonNull(workUnit, "workUnit");
-        ensureOpen();
         InternalTask task = new InternalTask(totalUnits, workUnit);
+        // Serialize acceptance with close: no task can appear after its shutdown snapshot.
         synchronized (tasks) {
-            tasks.add(task);
-        }
-        if (totalUnits == 0) {
-            task.state.set(TaskState.COMPLETED);
-            task.stage = "complete";
-        } else {
-            for (int i = 0; i < parallelism; i++) {
-                executor.submit(() -> runWorker(task));
+            ensureOpen();
+            tasks.put(task.handle, task);
+            if (totalUnits == 0) {
+                synchronized (task) {
+                    task.state.set(TaskState.COMPLETED);
+                    task.stage = "complete";
+                    releaseWorkIfDrained(task);
+                }
+            } else {
+                try {
+                    for (int i = 0; i < Math.min((long) parallelism, totalUnits); i++) {
+                        executor.execute(() -> runWorker(task));
+                    }
+                } catch (RuntimeException error) {
+                    synchronized (task) {
+                        task.cancelled.set(true);
+                        task.state.set(TaskState.FAILED);
+                        task.error = error.toString();
+                        task.notifyAll();
+                        task.workerThreads.forEach(Thread::interrupt);
+                        releaseWorkIfDrained(task);
+                    }
+                    throw error;
+                }
             }
+            return task.handle;
         }
-        return task.handle;
     }
 
     public void pause(TaskHandle handle) {
@@ -126,8 +153,11 @@ import java.util.function.BooleanSupplier;
             task.cancelled.set(true);
             task.state.set(TaskState.CANCELLED);
             task.notifyAll();
+            // Registration/removal uses the same monitor, so a pooled thread
+            // cannot move on to another task before this interrupt is delivered.
+            task.workerThreads.forEach(Thread::interrupt);
+            releaseWorkIfDrained(task);
         }
-        task.workerThreads.forEach(Thread::interrupt);
     }
 
     public TaskProgress snapshot(TaskHandle handle) {
@@ -153,30 +183,39 @@ import java.util.function.BooleanSupplier;
 
     /** Waits for a task to reach a terminal state, up to the given timeout. */
     public boolean awaitTerminal(TaskHandle handle, long timeout, TimeUnit unit) throws InterruptedException {
-        long deadlineNanos = System.nanoTime() + unit.toNanos(timeout);
-        while (System.nanoTime() < deadlineNanos) {
-            if (task(handle).state.get().isTerminal()) return true;
-            Thread.sleep(10);
+        InternalTask task = task(handle);
+        long remaining = Objects.requireNonNull(unit, "unit").toNanos(timeout);
+        final long started = System.nanoTime();
+        synchronized (task) {
+            while (!task.state.get().isTerminal()) {
+                if (remaining <= 0) return false;
+                TimeUnit.NANOSECONDS.timedWait(task, remaining);
+                remaining = unit.toNanos(timeout) - (System.nanoTime() - started);
+            }
+            return true;
         }
-        return task(handle).state.get().isTerminal();
     }
 
     private void runWorker(InternalTask task) {
         Thread worker = Thread.currentThread();
-        task.workerThreads.add(worker);
+        synchronized (task) {
+            if (task.state.get().isTerminal()) return;
+            task.workerThreads.add(worker);
+        }
         try {
             while (true) {
                 long unit;
                 synchronized (task) {
-                    while (task.paused.get() && !task.cancelled.get()) {
+                    while (task.paused.get() && !task.state.get().isTerminal()) {
                         task.state.set(TaskState.PAUSED);
                         try {
                             task.wait();
                         } catch (InterruptedException e) {
                             Thread.currentThread().interrupt();
-                            if (!task.cancelled.get()) {
+                            if (!task.state.get().isTerminal()) {
                                 task.cancelled.set(true);
                                 task.state.set(TaskState.CANCELLED);
+                                task.notifyAll();
                             }
                             return;
                         }
@@ -191,40 +230,49 @@ import java.util.function.BooleanSupplier;
                 try {
                     task.workUnit.run(unit, task.cancelled::get);
                 } catch (Throwable throwable) {
-                    if (!task.cancelled.get()) {
-                        task.error = throwable.getMessage() == null ? throwable.toString() : throwable.getMessage();
-                        task.state.set(TaskState.FAILED);
-                        task.cancelled.set(true);
-                        synchronized (task) {
+                    synchronized (task) {
+                        if (!task.state.get().isTerminal()) {
+                            task.error = throwable.getMessage() == null ? throwable.toString() : throwable.getMessage();
+                            task.cancelled.set(true);
+                            task.state.set(TaskState.FAILED);
                             task.notifyAll();
+                            task.workerThreads.forEach(Thread::interrupt);
                         }
-                        task.workerThreads.forEach(Thread::interrupt);
                     }
                     return;
                 }
-                if (task.cancelled.get()) return;
-                long completed = task.completedUnits.incrementAndGet();
-                if (completed >= task.totalUnits) {
-                    task.state.set(TaskState.COMPLETED);
-                    task.stage = "complete";
-                    synchronized (task) {
+                synchronized (task) {
+                    if (task.state.get().isTerminal()) return;
+                    long completed = task.completedUnits.incrementAndGet();
+                    if (completed >= task.totalUnits) {
+                        task.state.set(TaskState.COMPLETED);
+                        task.stage = "complete";
                         task.notifyAll();
+                        return;
                     }
-                    return;
                 }
             }
         } finally {
-            task.workerThreads.remove(worker);
+            synchronized (task) {
+                task.workerThreads.remove(worker);
+                releaseWorkIfDrained(task);
+            }
+        }
+    }
+
+    /** Called under the task monitor; historical handles keep metadata, not sampling closures. */
+    private static void releaseWorkIfDrained(InternalTask task) {
+        if (task.state.get().isTerminal() && task.workerThreads.isEmpty()) {
+            task.workUnit = null;
         }
     }
 
     private InternalTask task(TaskHandle handle) {
         Objects.requireNonNull(handle, "handle");
         synchronized (tasks) {
-            return tasks.stream()
-                    .filter(task -> task.handle.equals(handle))
-                    .findFirst()
-                    .orElseThrow(() -> new IllegalArgumentException("Unknown task: " + handle.id()));
+            InternalTask task = tasks.get(handle);
+            if (task == null) throw new IllegalArgumentException("Unknown task: " + handle.id());
+            return task;
         }
     }
 
@@ -234,16 +282,27 @@ import java.util.function.BooleanSupplier;
         }
     }
 
-    @Override
-    public void close() {
-        if (closed) return;
-        closed = true;
+    /**
+     * Cancels work without waiting on the caller. Completion means no worker can
+     * access the task's sampling resources, not merely that its state is terminal.
+     * Inline continuations must not wait for this executor's termination; resource
+     * cleanup should use an asynchronous continuation on a separate executor.
+     */
+    public CompletableFuture<Void> closeAsync() {
         java.util.List<InternalTask> currentTasks;
         synchronized (tasks) {
-            currentTasks = new java.util.ArrayList<>(tasks);
+            if (closed) return drained.copy();
+            closed = true;
+            currentTasks = new java.util.ArrayList<>(tasks.values());
         }
         currentTasks.forEach(task -> cancel(task.handle));
         executor.shutdownNow();
+        return drained.copy();
+    }
+
+    @Override
+    public void close() {
+        closeAsync();
         boolean interrupted = false;
         try {
             if (!executor.awaitTermination(SHUTDOWN_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {

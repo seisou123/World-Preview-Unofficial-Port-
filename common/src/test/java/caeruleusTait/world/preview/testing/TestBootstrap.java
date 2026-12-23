@@ -9,7 +9,7 @@ import java.lang.reflect.Field;
 
 /**
  * Shared reflective bootstrap for tests that need a live {@link WorldPreview}
- * singleton with compression disabled.
+ * singleton with a controlled compression setting.
  *
  * <p>{@code WorldPreview.INSTANCE} holds mutable per-run state, so a fresh
  * instance must be installed for every test (call this from
@@ -22,7 +22,7 @@ public final class TestBootstrap {
 
     /**
      * Installs a new {@link WorldPreview} as {@code WorldPreview.INSTANCE} with
-     * {@code cfg.enableCompression = false} and default render settings.
+     * the requested compression setting and default render settings.
      *
      * <p>Loader-neutral: invokes the constructor with the fewest parameters
      * (Fabric declares {@code WorldPreview()}, NeoForge a single-argument
@@ -30,6 +30,11 @@ public final class TestBootstrap {
      * {@code newWorldPreviewInstance} helper.</p>
      */
     public static void installWorldPreview() throws Exception {
+        installWorldPreview(false);
+    }
+
+    /** Installs a fresh preview instance with the requested compression setting. */
+    public static void installWorldPreview(boolean enableCompression) throws Exception {
         Constructor<?> ctor = null;
         for (Constructor<?> c : WorldPreview.class.getDeclaredConstructors()) {
             if (ctor == null || c.getParameterCount() < ctor.getParameterCount()) {
@@ -45,7 +50,7 @@ public final class TestBootstrap {
         Field cfg = WorldPreview.class.getDeclaredField("cfg");
         cfg.setAccessible(true);
         WorldPreviewConfig config = WorldPreviewConfig.defaults();
-        config.enableCompression = false;
+        config.enableCompression = enableCompression;
         cfg.set(preview, config);
         Field settings = WorldPreview.class.getDeclaredField("renderSettings");
         settings.setAccessible(true);

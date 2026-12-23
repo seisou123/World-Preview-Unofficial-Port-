@@ -2,7 +2,6 @@ package caeruleusTait.world.preview.client.gui.widgets;
 
 import caeruleusTait.world.preview.RenderSettings;
 import caeruleusTait.world.preview.backend.analysis.Region;
-import caeruleusTait.world.preview.backend.storage.PreviewStorage;
 import caeruleusTait.world.preview.domain.waypoint.Waypoint;
 import com.mojang.blaze3d.platform.InputConstants;
 import net.minecraft.client.input.KeyEvent;
@@ -23,10 +22,9 @@ class MapInteractionController {
     private final PreviewDisplay host;
 
     private boolean clicked = false;
+    private boolean panCommittedByZoom;
     private double totalDragX = 0;
     private double totalDragZ = 0;
-    private double clickMouseX = 0;
-    private double clickMouseY = 0;
 
     // === Spawn Pin ===
     private boolean spawnPinMode = false;
@@ -164,6 +162,10 @@ class MapInteractionController {
         return clicked;
     }
 
+    boolean isDragging() {
+        return clicked && (panCommittedByZoom || totalDragX != 0 || totalDragZ != 0);
+    }
+
     double totalDragX() {
         return totalDragX;
     }
@@ -175,6 +177,7 @@ class MapInteractionController {
     /** Drops any in-progress press/drag (used when a screen change interrupts input). */
     void resetInteractionState() {
         clicked = false;
+        panCommittedByZoom = false;
         zoomSliderDragging = false;
         minimapNavigating = false;
         totalDragX = 0;
@@ -192,13 +195,20 @@ class MapInteractionController {
         long window = host.minecraft().getWindow().handle();
         boolean leftPressed = GLFW.glfwGetMouseButton(window, GLFW.GLFW_MOUSE_BUTTON_LEFT) == GLFW.GLFW_PRESS;
         boolean rightPressed = GLFW.glfwGetMouseButton(window, GLFW.GLFW_MOUSE_BUTTON_RIGHT) == GLFW.GLFW_PRESS;
-        if (!leftPressed && !rightPressed) {
-            clicked = false;
-            zoomSliderDragging = false;
-            minimapNavigating = false;
-            totalDragX = 0;
-            totalDragZ = 0;
+        endDragIfButtonsReleased(leftPressed, rightPressed);
+    }
+
+    void endDragIfButtonsReleased(boolean leftPressed, boolean rightPressed) {
+        if (leftPressed || rightPressed) return;
+        // A missed release ends a pan, but must not synthesize a biome click.
+        // The render loop calls queueGeneration immediately after this poll.
+        if (isDragging() && !zoomSliderDragging && !minimapNavigating && !regionSelectMode) {
+            host.renderSettings().setCenter(host.center());
+            host.throttle.invalidateRenderedContent();
+            host.throttle.resetDragTimers();
+            host.resetQueuedRange();
         }
+        resetInteractionState();
     }
 
     // === Event handlers ===
@@ -370,10 +380,9 @@ class MapInteractionController {
             }
         }
 
+        panCommittedByZoom = false;
         clicked = true;
         host.throttle.touchDragRenderTimer();
-        clickMouseX = event.x();
-        clickMouseY = event.y();
     }
 
     void onDrag(MouseButtonEvent event, double dragX, double dragY) {
@@ -448,7 +457,10 @@ class MapInteractionController {
         double mouseY = event.y();
 
         // Check if dragged was minimal
-        if (Math.abs(totalDragX) <= CLICK_DRAG_THRESHOLD && Math.abs(totalDragZ) <= CLICK_DRAG_THRESHOLD) {
+        final boolean didDrag = panCommittedByZoom || Math.abs(totalDragX) > CLICK_DRAG_THRESHOLD
+                || Math.abs(totalDragZ) > CLICK_DRAG_THRESHOLD;
+        panCommittedByZoom = false;
+        if (!didDrag) {
             HoverInspector.HoverInfo hoverInfo = host.hoverInspector.hoveredBiome(mouseX, mouseY);
             if (hoverInfo == null || hoverInfo.entry() == null) {
                 return;
@@ -466,7 +478,6 @@ class MapInteractionController {
         // sample queue for the final viewport.  During drag, queueGeneration()
         // already samples on a 50ms cadence from the drag center; release still
         // re-queues so the last throttle window (and any pending range) is not lost.
-        final boolean didDrag = Math.abs(totalDragX) > CLICK_DRAG_THRESHOLD || Math.abs(totalDragZ) > CLICK_DRAG_THRESHOLD;
         host.renderSettings().setCenter(host.center());
         host.throttle.invalidateRenderedContent();
         host.throttle.resetDragTimers();
@@ -567,6 +578,11 @@ class MapInteractionController {
                     host.center().getY(),
                     host.center().getZ() + (anchorWorldZ - newAnchorWorldZ)
             ));
+            // The new base center already includes the live pan. Further motion
+            // starts at the new zoom scale; release must still finalize the pan.
+            panCommittedByZoom = isDragging();
+            totalDragX = 0;
+            totalDragZ = 0;
         }
 
         if (caeruleusTait.world.preview.RenderSettings.samplerStrideFor(before)
@@ -614,7 +630,13 @@ class MapInteractionController {
             return;
         }
         renderSettings.setPixelsPerChunk(target);
+        // A stride-crossing step synchronously invalidates the whole display
+        // through requestZoomRebuild(). Keep only this physical slider gesture,
+        // not the old world's throttle, raster, queue or hover state. An ordinary
+        // full invalidation outside this zoom call still clears the gesture.
+        final boolean continueSliderDrag = zoomSliderDragging;
         applyZoomChange(before, target, mouseX, host.widgetHeight() / 2.0, false);
+        zoomSliderDragging = continueSliderDrag;
         host.showTransientHud(Component.translatable(
                 "world_preview.preview-display.hud.zoom", target));
     }
@@ -669,7 +691,7 @@ class MapInteractionController {
             host.renderSettings().setCenter(host.center().offset(0, 0, step));
             handled = true;
         } else if (event.key() == InputConstants.KEY_HOME) {
-            host.renderSettings().resetCenter();
+            host.resetMapCenter();
             handled = true;
         }
         if (handled) {
