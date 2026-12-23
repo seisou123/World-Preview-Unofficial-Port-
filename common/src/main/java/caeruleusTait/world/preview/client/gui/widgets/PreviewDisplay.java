@@ -52,6 +52,8 @@ public class PreviewDisplay extends AbstractWidget implements AutoCloseable {
 
     private Component coordinatesCopiedMsg = null;
     private long coordinatesCopiedNanos = 0;
+    @Nullable private BlockPos locationMarker;
+    private long locationMarkerNanos;
     private Component transientHudMsg = null;
     private long transientHudNanos = 0;
     private static final long TRANSIENT_HUD_NANOS = 1_500_000_000L;
@@ -96,7 +98,7 @@ public class PreviewDisplay extends AbstractWidget implements AutoCloseable {
     boolean highlightCaves() { return highlightCaves; }
     int widgetWidth() { return width; }
     int widgetHeight() { return height; }
-    boolean isDragging() { return interaction.isClicked() && (interaction.totalDragX() != 0 || interaction.totalDragZ() != 0); }
+    boolean isDragging() { return interaction.isDragging(); }
     boolean isClicked() { return interaction.isClicked(); }
     boolean isHoveredFlag() { return isHovered; }
     boolean widgetIsMouseOver(double mouseX, double mouseY) { return isMouseOver(mouseX, mouseY); }
@@ -135,7 +137,9 @@ public class PreviewDisplay extends AbstractWidget implements AutoCloseable {
      */
     public void applyIncrementalZoom() {
         applyZoomToVisualizer();
-        invalidateRenderCache();
+        // This is the same world/storage, not a screen or world lifecycle reset.
+        // Keep the open zoom window and the input gesture that requested this step.
+        invalidateRenderCacheForZoom();
         // Coalesce the heavy re-render into a short window: consecutive zoom
         // steps (wheel bursts / slider drags) apply their level immediately,
         // but pay at most one full re-rasterize + upload per window instead
@@ -259,10 +263,21 @@ public class PreviewDisplay extends AbstractWidget implements AutoCloseable {
      * new viewport (the same recipe as the pan finalize / locateStructure).
      */
     public void locateTo(BlockPos center) {
+        locationMarker = center.immutable();
+        locationMarkerNanos = System.nanoTime();
         renderSettings().setCenter(center);
         invalidateRenderCache();
         resetQueuedRange();
         queueGeneration();
+    }
+
+    public void resetMapCenter() {
+        renderSettings.resetCenter();
+        clearLocationMarker();
+    }
+
+    public void clearLocationMarker() {
+        locationMarker = null;
     }
 
     /**
@@ -298,6 +313,8 @@ public class PreviewDisplay extends AbstractWidget implements AutoCloseable {
     private boolean dragDeferredLayersState = false;
     /** Latches the drag fast-mode across a whole physical drag (see queueGeneration). */
     private boolean dragLatchActive = false;
+    /** Tracks physical drag ownership separately from deferred detail-layer state. */
+    private boolean physicalDragActive = false;
 
     // --- Staged initial fill (coarse-first, then progressive refinement) ---
     // On a fresh world the first viewport pass used to run at full resolution,
@@ -443,8 +460,7 @@ resizeImage();
     }
 
     public void close() {
-        engine.close();
-        dataVisualizer.close();
+        caeruleusTait.world.preview.client.gui.ResourceCleanup.runAll(engine::close, dataVisualizer::close);
     }
 
     /** Current mouse position in GUI coordinates (used by overlays that react to hover). */
@@ -594,10 +610,12 @@ resizeImage();
                     hoverInspector.invalidateQueryCache();
                     lastHoverWriteCounter = currentWriteCounter;
                 }
-                // Partial biome counts must catch up when sampling settles,
-                // even if the final publication happened during the last pass.
-                if (engine.partialRasterUsed() && !isDragging() && workManager.isIdle()) {
-                    engine.requestFullRaster();
+                // Settle counts independently when the uploaded viewport and
+                // all dependencies are unchanged. A racing write stays pending
+                // for the normal raster path; never force a count-only upload.
+                if (engine.partialRasterUsed() && !isDragging() && workManager.isIdle()
+                        && engine.recountBiomesIfUnchanged(cachedRenderData)) {
+                    engine.biomesChanged();
                 }
                 final boolean renderStateChanged = engine.renderStateChanged();
                 final boolean visibleDependenciesChanged = cachedRenderData != null
@@ -652,7 +670,7 @@ resizeImage();
                     // A structure-only pass changes overlays and counts, not
                     // the NativeImage. Do not upload the identical base map.
                     if (engine.textureChanged()) {
-                        engine.uploadMainTexture();
+                        engine.uploadMainTextureOrInvalidate();
                         throttle.markTextureUploaded();
                     }
                     // Only commit the render as done once the heavy path has
@@ -680,13 +698,11 @@ resizeImage();
 
                     // Commit the raster pass (records the viewport signature).
                     engine.finishRaster();
-                    // A partial pass deliberately leaves the visible-count
-                    // aggregates untouched; once sampling drains, run exactly
-                    // one full pass so the sidebar counts catch up and any
-                    // section skipped while a worker wrote it is normalized.
+                    // A completed incremental pass may already be the final
+                    // publication. Settle only its count debt, retaining the
+                    // helper list, structure counts and rebuilt hover grid.
                     if (engine.partialRasterUsed() && !isDragging() && workManager.isIdle()) {
-                        engine.requestFullRaster();
-                        cachedRenderData = null;
+                        engine.recountBiomesIfUnchanged(renderData);
                     }
 
                     // Sidebar biome list updates are noisy while dragging; defer.
@@ -903,6 +919,22 @@ resizeImage();
         }
         renderMeasureOverlay(guiGraphics);
         renderRegionOverlay(guiGraphics);
+        if (locationMarker != null) {
+            if (System.nanoTime() - locationMarkerNanos >= 3_000_000_000L) {
+                locationMarker = null;
+            } else {
+                BlockPos pos = blockToScreen(locationMarker.getX(), locationMarker.getZ());
+                int x = pos.getX(), z = pos.getZ();
+                // Open crosshair keeps the actual sample visible on any map colour.
+                for (int sign = -1; sign <= 1; sign += 2) {
+                    int dx = x + sign * 6, dz = z + sign * 6;
+                    guiGraphics.fill(dx - 3, z - 1, dx + 4, z + 2, 0xFF191919);
+                    guiGraphics.fill(x - 1, dz - 3, x + 2, dz + 4, 0xFF191919);
+                    guiGraphics.fill(dx - 2, z, dx + 3, z + 1, 0xFFFFE24D);
+                    guiGraphics.fill(x, dz - 2, x + 1, dz + 3, 0xFFFFE24D);
+                }
+            }
+        }
     }
 
     private void renderMeasureOverlay(GuiGraphicsExtractor guiGraphics) {
@@ -921,15 +953,12 @@ resizeImage();
         }
         BlockPos sb = blockToScreen(b.getX(), b.getZ());
 
-        // Line between the two markers (Bresenham via 1px fills)
-        int dx = sb.getX() - sa.getX();
-        int dz = sb.getZ() - sa.getZ();
-        int steps = Math.max(1, Math.max(Math.abs(dx), Math.abs(dz)));
-        for (int i = 0; i <= steps; i++) {
-            int px = sa.getX() + dx * i / steps;
-            int pz = sa.getZ() + dz * i / steps;
-            guiGraphics.fill(px, pz, px + 1, pz + 1, 0xFFFFEB3B);
-        }
+        // Keep the original DDA's rounding phase, but never traverse its
+        // off-screen samples. Scissoring alone only discards submitted pixels;
+        // it does not bound this per-frame CPU loop after a long measurement zooms in.
+        MeasureLineClipper.forEachVisible(sa.getX(), sa.getZ(), sb.getX(), sb.getZ(),
+                getX(), getY(), getX() + width, getY() + height,
+                (px, pz) -> guiGraphics.fill(px, pz, px + 1, pz + 1, 0xFFFFEB3B));
         drawMeasureMarker(guiGraphics, sb, 0xFFEF5350);
 
         // Distance label at the midpoint
@@ -938,8 +967,8 @@ resizeImage();
         int dist = (int) Math.round(Math.sqrt((double) ddx * ddx + (double) ddz * ddz));
         // Height difference from the same storage-backed probe the hover uses;
         // omitted (not "0") when either endpoint's column is unsampled.
-        HoverInspector.HoverInfo ha = hoverInspector.heightProbeAt(sa.getX(), sa.getZ());
-        HoverInspector.HoverInfo hb = hoverInspector.heightProbeAt(sb.getX(), sb.getZ());
+        HoverInspector.HoverInfo ha = hoverInspector.heightProbeAt(a);
+        HoverInspector.HoverInfo hb = hoverInspector.heightProbeAt(b);
         String dhPart = "";
         if (ha != null && hb != null && ha.height() != Short.MIN_VALUE && hb.height() != Short.MIN_VALUE) {
             dhPart = String.format(", Δh §b%+d§r", hb.height() - ha.height());
@@ -1025,10 +1054,8 @@ resizeImage();
         if (found == null) {
             return false;
         }
-        renderSettings.setCenter(new BlockPos(found.getX(), center().getY(), found.getZ()));
-        invalidateRenderCache();
-        resetQueuedRange();
-        queueGeneration();
+        BlockPos from = center();
+        locateTo(new BlockPos(found.getX(), from.getY(), found.getZ()));
         showTransientHud(Component.translatable(
                 "world_preview.preview.located", found.getX(), found.getZ()));
         return true;
@@ -1201,8 +1228,22 @@ resizeImage();
             dragLatchActive = false;
         }
         final boolean dragging = dragLatchActive && interaction.isClicked();
-        maybeStartInitialFill();
-        updateInitialFill(System.nanoTime());
+        if (dragging && !physicalDragActive) {
+            // A physical drag takes ownership even when initial fill already
+            // enabled deferred layers. Stop its driver before the tier change
+            // so it cannot advance or finish the new drag-owned stage.
+            lastQueueKey = null;
+            lastQueuedRange = null;
+        }
+        physicalDragActive = dragging;
+        if (dragging) {
+            initialFillRequested = false;
+            initialFillActive = false;
+            workManager.ensureDragTierWhileDragging();
+        } else {
+            maybeStartInitialFill();
+            updateInitialFill(System.nanoTime());
+        }
         // Both fast modes feed the same deferred-detail state: while either
         // one is active the queue pass samples the biome layer only.
         final boolean wantDeferred = dragging || initialFillActive;
@@ -1534,8 +1575,15 @@ resizeImage();
      * WorldAnalysisScreen) to avoid stale cached state preventing rendering.
      */
     public void invalidateRenderCache() {
-        cachedRenderData = null;
         throttle.invalidateAll();
+        invalidateRenderCacheForZoom();
+        // Full lifecycle invalidation must still discard interrupted gestures.
+        interaction.resetInteractionState();
+    }
+
+    /** Same-world zoom invalidation: discard pixels/helpers, not throttle or input state. */
+    private void invalidateRenderCacheForZoom() {
+        cachedRenderData = null;
         // Pixels from unchanged sections can no longer be reused: the display
         // is about to re-render under a new mode/scale/color mapping.
         engine.invalidateRasterCache();
@@ -1553,11 +1601,6 @@ resizeImage();
         blackStateUploaded = false;
         setupFailLines = null;
         dataVisualizer.invalidateCache();
-        // Reset mouse interaction state in case a mouse press was interrupted
-        // by a screen change (e.g. opening TerrainExportScreen while dragging).
-        // Without this, clicked=true can persist and cause the widget to think
-        // the mouse is still held down after returning from the sub-screen.
-        interaction.resetInteractionState();
         // Invalidate hover cache so the tooltip re-queries on the next frame.
         // (C4) Query cache only: the resolved-tooltip cache is keyed on the
         // hover result and rebuilds itself if the key changed; the next heavy

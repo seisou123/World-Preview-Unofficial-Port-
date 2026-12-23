@@ -3,6 +3,7 @@
 package caeruleusTait.world.preview.client.gui.widgets.lists;
 
 import caeruleusTait.world.preview.client.WorldPreviewClient;
+import caeruleusTait.world.preview.client.gui.StructureIconTextures;
 import caeruleusTait.world.preview.client.gui.screens.PreviewContainer;
 import caeruleusTait.world.preview.client.gui.widgets.ToggleButton;
 import com.mojang.blaze3d.platform.NativeImage;
@@ -33,6 +34,7 @@ public class StructuresList extends BaseObjectSelectionList<StructuresList.Struc
 
     @Nullable private java.util.function.Consumer<StructureEntry> onRightClick;
     @Nullable private java.util.function.Consumer<StructureEntry> onDoubleClick;
+    private final StructureIconTextures<DynamicTexture> iconTextures = StructureIconTextures.dynamicTextures();
 
     public StructuresList(Minecraft minecraft, int width, int height, int x, int y) {
         super(minecraft, width, height, x, y, 24);
@@ -52,19 +54,20 @@ public class StructuresList extends BaseObjectSelectionList<StructuresList.Struc
         return new StructureEntry(id, Identifier, icon, item, name, show, showByDefault);
     }
 
+    /** Device-free draw hooks; entry extraction still selects the real icon path and geometry. */
+    protected void renderStructureItem(GuiGraphicsExtractor graphics, ItemStack item, int x, int y) {
+        graphics.item(item, x, y);
+    }
+
+    protected void renderStructureTexture(GuiGraphicsExtractor graphics, DynamicTexture texture,
+                                          int x0, int y0, int x1, int y1) {
+        WorldPreviewClient.renderTexture(graphics, texture, x0, y0, x1, y1);
+    }
+
     @Override
     public void replaceEntries(Collection<StructureEntry> entryList) {
-        // Release GPU/registry resources held by outgoing entries before swap.
-        // CRITICAL: only close textures for entries that are NOT in the new list.
-        // StructureEntry objects are reused across calls (they come from
-        // allStructures[]), so closing a texture that will be re-added causes
-        // "Texture view does not exist" crashes when the entry is rendered.
-        final java.util.Set<StructureEntry> newSet = new java.util.HashSet<>(entryList);
-        for (StructureEntry entry : children()) {
-            if (!newSet.contains(entry)) {
-                entry.closeIconTexture();
-            }
-        }
+        // Rows are filtered and reused by the structure picker and finder.
+        // Keep their textures until PreviewContainer retires the complete entry set.
         super.replaceEntries(entryList);
 
         // If we have more than one page, make sure we don't let the scrollbar run away
@@ -91,10 +94,9 @@ public class StructuresList extends BaseObjectSelectionList<StructuresList.Struc
     public class StructureEntry extends BaseObjectSelectionList.Entry<StructuresList.StructureEntry> implements StructureRenderInfo {
         private final short id;
         private final Identifier structureKey;
-        private final NativeImage icon;
         private final Item item;
         private final ItemStack itemStack;
-        private final DynamicTexture iconTexture;
+        private final StructureIconTextures.Lease<DynamicTexture> iconTexture;
         private final int iconWidth;
         private final int iconHeight;
         private final String name;
@@ -105,24 +107,13 @@ public class StructuresList extends BaseObjectSelectionList<StructuresList.Struc
         private boolean show;
         public final ToggleButton toggleVisible;
 
-        // Set to true when closeIconTexture() is called, so extractContent()
-        // can skip rendering a closed/invalid DynamicTexture.
-        private volatile boolean textureClosed = false;
-
         public StructureEntry(short id, Identifier Identifier, @NotNull NativeImage icon, @Nullable Item item, String name, boolean show, boolean showByDefault) {
             this.id = id;
             this.structureKey = Identifier;
             this.item = item;
             this.itemStack = this.item == null ? null : new ItemStack(this.item, 1);
-            this.icon = icon;
-            // icon pixels are shared with PreviewContainer's structure icon
-            // array; DynamicTexture.close() frees the wrapped image, so wrap a
-            // private copy instead.
-            NativeImage iconCopy = new NativeImage(icon.format(), icon.getWidth(), icon.getHeight(), true);
-            iconCopy.copyFrom(icon);
-            this.iconTexture = new DynamicTexture(() -> "wp_structure_icon", iconCopy);
-            this.iconWidth = this.icon.getWidth();
-            this.iconHeight = this.icon.getHeight();
+            this.iconWidth = icon.getWidth();
+            this.iconHeight = icon.getHeight();
             this.showByDefault = showByDefault;
             this.show = show;
             this.toggleVisible = new ToggleButton(
@@ -132,7 +123,6 @@ public class StructuresList extends BaseObjectSelectionList<StructuresList.Struc
                     this::toggleVisible
             );
 
-            this.iconTexture.upload();
             this.toggleVisible.selected = show;
 
             this.isPrimaryNamespace = Identifier.getNamespace().equals("minecraft");
@@ -142,15 +132,14 @@ public class StructuresList extends BaseObjectSelectionList<StructuresList.Struc
                     .displayString(Identifier, name);
             this.tooltip = Tooltip.create(caeruleusTait.world.preview.client.gui.StructureNames
                     .withId(Identifier, name));
+            // Acquire last: a failure while building metadata/widgets cannot
+            // strand a lease. Old/new entry sets may overlap during reload.
+            this.iconTexture = iconTextures.acquire("wp_structure_icon", icon, itemStack);
         }
 
-        /** Unregister and close the list-owned DynamicTexture (NativeImage is owned elsewhere). */
+        /** Retires this entry only; another entry may still lease the same upload. */
         public void closeIconTexture() {
-            if (iconTexture != null && !textureClosed) {
-                textureClosed = true;
-                WorldPreviewClient.unregisterTexture(iconTexture);
-                iconTexture.close();
-            }
+            iconTexture.close();
         }
 
         public void reset() {
@@ -191,20 +180,22 @@ public class StructuresList extends BaseObjectSelectionList<StructuresList.Struc
         ) {
             int top = getContentY();
             int left = getContentX();
-            final int xMin = left + 2;
-            final int yMin = top + 2;
-            final int xMax = xMin + iconWidth;
-            final int yMax = yMin + iconHeight;
-
-            if (item != null) {
-                guiGraphicsExtractor.item(itemStack, xMin, yMin);
-            } else if (iconTexture != null && !textureClosed) {
-                WorldPreviewClient.renderTexture(guiGraphicsExtractor, iconTexture, xMin, yMin, xMax, yMax);
-            }
+            extractIcon(guiGraphicsExtractor, left, top);
             String formatName = renderedName();
             guiGraphicsExtractor.text(minecraft.font, formatName, left + 16 + 4, top + 6, 0xFFFFFFFF);
             toggleVisible.setPosition(getRowRight() - 22, top);
             toggleVisible.extractRenderState(guiGraphicsExtractor, mouseX, mouseY, partialTick);
+        }
+
+        /** Actual sidebar symbol dispatch, separated from text/widgets for headless coverage. */
+        void extractIcon(GuiGraphicsExtractor graphics, int left, int top) {
+            int x0 = left + 2;
+            int y0 = top + 2;
+            if (itemStack != null && !itemStack.isEmpty()) {
+                renderStructureItem(graphics, itemStack, x0, y0);
+            } else if (hasIconTexture()) {
+                renderStructureTexture(graphics, iconTexture(), x0, y0, x0 + iconWidth, y0 + iconHeight);
+            }
         }
 
         @Override
@@ -261,11 +252,12 @@ public class StructuresList extends BaseObjectSelectionList<StructuresList.Struc
 
         /** Whether the uploaded icon texture is alive and safe to draw. */
         public boolean hasIconTexture() {
-            return iconTexture != null && !textureClosed;
+            return iconTexture.texture() != null;
         }
 
+        @Nullable
         public DynamicTexture iconTexture() {
-            return iconTexture;
+            return iconTexture.texture();
         }
 
         public int iconWidth() {

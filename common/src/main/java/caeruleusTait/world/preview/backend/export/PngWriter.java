@@ -1,13 +1,13 @@
 package caeruleusTait.world.preview.backend.export;
 
 import java.io.BufferedOutputStream;
-import java.io.Closeable;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.concurrent.CancellationException;
 import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 import java.util.zip.CRC32;
 import java.util.zip.Deflater;
 import java.util.zip.DeflaterOutputStream;
@@ -228,22 +228,47 @@ public final class PngWriter {
     // ------------------------------------------------------------------ chunked output
 
     /** Chunked PNG output: signature, IHDR, optional PLTE, streamed IDATs, IEND. */
-    private static final class PngStream implements Closeable {
-        private final BufferedOutputStream file;
+    static final class PngStream implements AutoCloseable {
+        private static final Supplier<Deflater> NEW_DEFLATER = () -> new Deflater(COMPRESSION_LEVEL);
+
+        private final OutputStream file;
         private final BooleanSupplier cancelled;
-        private final CRC32 crc = new CRC32();
-        private final IdatBuffer idat = new IdatBuffer();
-        private final Deflater deflater = new Deflater(COMPRESSION_LEVEL);
-        private final DeflaterOutputStream compressed =
-                new DeflaterOutputStream(idat, deflater, 64 * 1024);
-        private byte[] rowScratch = new byte[0];
+        private final CRC32 crc;
+        private final IdatBuffer idat;
+        private final Deflater deflater;
+        private final DeflaterOutputStream compressed;
+        private byte[] rowScratch;
         private int rowsSinceCheck;
-        private boolean finished;
+        private boolean closed;
 
         PngStream(Path target, BooleanSupplier cancelled) throws IOException {
-            this.file = new BufferedOutputStream(Files.newOutputStream(target), 128 * 1024);
+            this(openFile(target), cancelled, NEW_DEFLATER);
+        }
+
+        private static OutputStream openFile(Path target) throws IOException {
+            OutputStream raw = Files.newOutputStream(target);
+            try {
+                return new BufferedOutputStream(raw, 128 * 1024);
+            } catch (RuntimeException | Error failure) {
+                try (raw) { throw failure; }
+            }
+        }
+
+        // Owns the supplied sink immediately, including if writing the signature fails.
+        PngStream(OutputStream file, BooleanSupplier cancelled, Supplier<Deflater> newDeflater) throws IOException {
+            this.file = file;
             this.cancelled = cancelled;
-            file.write(PNG_SIGNATURE);
+            Deflater acquired = null;
+            try {
+                crc = new CRC32();
+                idat = new IdatBuffer();
+                acquired = newDeflater.get();
+                deflater = acquired;
+                compressed = new DeflaterOutputStream(idat, deflater, 64 * 1024);
+                file.write(PNG_SIGNATURE);
+            } catch (IOException | RuntimeException | Error failure) {
+                try (file; Deflater compressor = acquired) { throw failure; }
+            }
         }
 
         void header(int width, int height, int colorType, int channels) throws IOException {
@@ -295,7 +320,6 @@ public final class PngWriter {
         }
 
         void finish() throws IOException {
-            finished = true;
             compressed.finish();
             idat.flushChunk();
             writeChunk(IEND, new byte[0], 0);
@@ -304,13 +328,11 @@ public final class PngWriter {
 
         @Override
         public void close() throws IOException {
-            // A cancelled or failed encode must not try to complete the zlib
-            // stream: the .part file is deleted by the exporter anyway, and a
-            // secondary IOException here would mask the real failure.
-            if (!finished) {
-                deflater.end();
-            }
-            file.close();
+            if (closed) return;
+            closed = true;
+            // Do not close the compressor stream: it would try to finish an
+            // aborted encode. Only finish() writes the zlib trailer and IEND.
+            try (file; deflater) { /* release the compressor before closing the sink */ }
         }
 
         private void writeChunk(int type, byte[] data, int length) throws IOException {

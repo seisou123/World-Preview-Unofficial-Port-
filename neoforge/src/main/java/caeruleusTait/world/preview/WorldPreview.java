@@ -73,6 +73,8 @@ public class WorldPreview {
     public WorldPreview(ModContainer modContainer) {
         INSTANCE = this;
         init();
+        // Headless fixtures have no loader container or global event subscriptions.
+        if (modContainer != null) registerGameListeners();
     }
 
     private void init() {
@@ -162,7 +164,9 @@ public class WorldPreview {
         analysisRepository = new FileAnalysisRepository();
 
         initModCompatibility();
+    }
 
+    private void registerGameListeners() {
         NeoForge.EVENT_BUS.addListener((net.neoforged.neoforge.event.server.ServerStartedEvent event) -> {
             if (!SpawnOverrideManager.shouldApply()) return;
             var server = event.getServer();

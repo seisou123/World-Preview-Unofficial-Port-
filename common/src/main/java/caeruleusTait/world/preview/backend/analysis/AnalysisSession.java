@@ -25,6 +25,13 @@ import java.util.concurrent.atomic.AtomicReference;
  * the {@link SessionState} whenever the task status changes.
  */
 public final class AnalysisSession extends Session {
+    private static final java.util.concurrent.ExecutorService RESOURCE_CLEANUP =
+            java.util.concurrent.Executors.newSingleThreadExecutor(runnable -> {
+                Thread thread = new Thread(runnable, "world-preview-analysis-cleanup");
+                thread.setDaemon(true);
+                return thread;
+            });
+
     @FunctionalInterface
     public interface Sampler {
         Sample sample(int x, int z, int y) throws Exception;
@@ -61,6 +68,7 @@ public final class AnalysisSession extends Session {
     private final AtomicReference<TaskScheduler.TaskHandle> task = new AtomicReference<>();
     private volatile boolean closed;
     private volatile boolean started;
+    private volatile long runEpoch;
 
     // Result lineage: the worldgen epoch + identity short key that this session
     // was created under. A mismatch against the live WorkManager epoch marks
@@ -258,7 +266,7 @@ public final class AnalysisSession extends Session {
         return originEpoch >= 0 && originEpoch != currentEpoch;
     }
 
-    public AnalysisProgress progress() {
+    public synchronized AnalysisProgress progress() {
         TaskScheduler.TaskHandle handle = task.get();
         if (handle == null) {
             synchronized (metrics) {
@@ -305,54 +313,54 @@ public final class AnalysisSession extends Session {
     @Override
     public synchronized void start() {
         ensureOpen();
+        if (closed) throw new IllegalStateException("session is closed");
         TaskScheduler.TaskHandle existing = task.get();
-        if (existing != null) {
-            TaskState status = scheduler.stateOf(existing);
-            if (!status.isTerminal()) return;
-            // Allow a fresh run after cancel/complete/fail.
-            task.set(null);
-            synchronized (metrics) {
-                metrics.reset();
-            }
-        } else if (started) {
-            // Previous run was cancelled before a handle was retained, or after terminal clear.
-            synchronized (metrics) {
-                metrics.reset();
-            }
+        if (existing != null && !scheduler.stateOf(existing).isTerminal()) return;
+        final long epoch;
+        synchronized (metrics) {
+            // Cancel is cooperative: a previous sampler can still return after
+            // its task became terminal. Reset and publication share this lock.
+            epoch = ++runEpoch;
+            if (started) metrics.reset();
         }
+        task.set(null);
         started = true;
-        setStateDirect(SessionState.RUNNING);
-        TaskScheduler.TaskHandle handle = scheduler.submit(totalUnits, (unit, cancelled) -> {
-            new RegionWorkUnit(request, storage, metrics, sampler).run(unit, cancelled);
-        });
+        final RegionWorkUnit work = new RegionWorkUnit(request, storage, metrics, sampler,
+                () -> !closed && runEpoch == epoch);
+        TaskScheduler.TaskHandle handle = scheduler.submit(totalUnits, work::run);
         task.set(handle);
+        // Hooks may cancel or close reentrantly. Publish the handle first so
+        // those operations act on this run rather than an unsubmitted placeholder.
+        setStateDirect(SessionState.RUNNING);
     }
 
     @Override
-    public void pause() {
+    public synchronized void pause() {
         TaskScheduler.TaskHandle handle = task.get();
         if (handle == null) return; // never started: nothing to pause, stay QUEUED
         scheduler.pause(handle);
-        setStateDirect(SessionState.PAUSED);
+        syncSessionState(toAnalysisStatus(scheduler.stateOf(handle)));
     }
 
     @Override
-    public void resume() {
+    public synchronized void resume() {
         TaskScheduler.TaskHandle handle = task.get();
         if (handle == null) return;
         scheduler.resume(handle);
-        setStateDirect(SessionState.RUNNING);
+        syncSessionState(toAnalysisStatus(scheduler.stateOf(handle)));
     }
 
     @Override
-    public void cancel() {
+    public synchronized void cancel() {
         TaskScheduler.TaskHandle handle = task.get();
         if (handle != null) {
             scheduler.cancel(handle);
+            syncSessionState(toAnalysisStatus(scheduler.stateOf(handle)));
+        } else {
+            // No task yet, but mark session as no longer "queued/not started".
+            started = true;
+            setStateDirect(SessionState.CANCELLED);
         }
-        // No task yet, but mark session as no longer "queued/not started".
-        started = true;
-        setStateDirect(SessionState.CANCELLED);
     }
 
     public boolean isRunning() {
@@ -408,22 +416,25 @@ public final class AnalysisSession extends Session {
 
     @Override
     public void close() {
-        if (!closed) {
-            closed = true;
-            cancel();
-            try {
-                scheduler.close();
-            } catch (RuntimeException ignored) {
-                // Never block screen transitions on scheduler shutdown.
+        synchronized (this) {
+            if (closed) return;
+            synchronized (metrics) {
+                closed = true;
+                ++runEpoch;
             }
+            cancel();
+        }
+        // A cancelled task may still be returning from worldgen. Close its
+        // owned context only after the actual workers drain, without blocking UI.
+        scheduler.closeAsync().thenRunAsync(() -> {
             if (ownsResource && ownedResource != null) {
                 try {
                     ownedResource.close();
-                } catch (Exception error) {
-                    // Never block screen transitions on resource cleanup.
+                } catch (Exception ignored) {
+                    // Resource cleanup must not prevent the other close callbacks.
                 }
             }
-        }
+        }, RESOURCE_CLEANUP);
         super.close();
     }
 

@@ -44,7 +44,7 @@ final class GpuSurfaceSampler262 {
 
     float[] tryGrid(int minX, int minZ, int width, int height, int stride,
                     BooleanSupplier canceled) {
-        if (failed || canceled.getAsBoolean() || width <= 0 || height <= 0 || stride <= 0
+        if (failed || !GpuPolicy.enabled() || canceled.getAsBoolean() || width <= 0 || height <= 0 || stride <= 0
                 || (long) minX + (long) (width - 1) * stride > Integer.MAX_VALUE
                 || (long) minZ + (long) (height - 1) * stride > Integer.MAX_VALUE) {
             return null;

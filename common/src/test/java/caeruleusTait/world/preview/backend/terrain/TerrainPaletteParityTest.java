@@ -39,4 +39,31 @@ class TerrainPaletteParityTest {
         }
         return result;
     }
+
+    /**
+     * The height-only precomputation must reproduce the static per-pixel chain
+     * for every height in the window and every slope, including the water
+     * branch and heights outside the window.
+     */
+    @Test
+    void heightChainLutMatchesTheStaticColourEverywhere() {
+        final float[] slopes = {0f, -1f, 0.1f, 0.55f, 0.7f, 1f, 1.3f, 2.5f, 100f,
+                Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY};
+        for (int[] window : new int[][]{
+                {-64, 320, 63}, {-64, 1983, 63}, {0, 255, 0}, {0, 255, 255},
+                {-128, 384, 128}, {300, 700, 62}, {-64, 320, 400}
+        }) {
+            final int minY = window[0];
+            final int maxY = window[1];
+            final int seaLevel = window[2];
+            final TerrainPalette.Lut lut = new TerrainPalette.Lut(minY, maxY, seaLevel);
+            for (int y = minY - 8; y <= maxY + 8; y++) {
+                for (float slope : slopes) {
+                    assertEquals(TerrainPalette.color(y, slope, seaLevel), lut.color(y, slope),
+                            "minY=" + minY + ", maxY=" + maxY + ", sea=" + seaLevel
+                                    + ", y=" + y + ", slope=" + slope);
+                }
+            }
+        }
+    }
 }

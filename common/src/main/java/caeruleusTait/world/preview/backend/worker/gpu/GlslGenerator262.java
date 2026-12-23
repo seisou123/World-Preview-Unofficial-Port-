@@ -41,6 +41,18 @@ final class GlslGenerator262 {
     }
 
     /**
+     * Banded-scan kernels that share one layer buffer: a per-column prepass for
+     * flat-cache values, the corner kernel for the interpolation fillers, and
+     * the number of cached values per column. {@code columnGlsl} is null when
+     * the graph has no flat caches, in which case the corner kernel is used
+     * alone.
+     */
+    record ColumnKernel(String columnGlsl, String cornerGlsl, byte[] layerBytes,
+                        int valuesPerColumn, int flatBase, int rootCount, int nodeCount,
+                        int layerCount) {
+    }
+
+    /**
      * One Perlin octave: offsets, its coordinate factor/value factor and the
      * permutation table. Blended-noise octaves leave factor/value/amp at 1.
      */
@@ -628,6 +640,241 @@ final class GlslGenerator262 {
                 }
                 """);
         return new Kernel(s.toString(), new byte[0], 0, upper.size(), upper);
+    }
+
+    /**
+     * Banded-scan kernels sharing one layer buffer. The column kernel
+     * evaluates every flat-cache value once per column; the corner kernel then
+     * reuses those values while evaluating the interpolation fillers at each
+     * cell corner of a band. Both kernels are emitted from the same node order
+     * so the noise layer offsets agree with the single layer buffer the
+     * three-pass dispatch binds to every pass.
+     */
+    static ColumnKernel generateColumnCache(List<DensityGraph262.Node> fillers,
+                                            List<DensityGraph262.Node> flats) {
+        List<DensityGraph262.Node> order = new ArrayList<>();
+        Map<DensityGraph262.Node, Integer> ids = new IdentityHashMap<>();
+        for (DensityGraph262.Node filler : fillers) {
+            collect(filler, order, ids);
+        }
+        for (DensityGraph262.Node flat : flats) {
+            collect(flat, order, ids);
+        }
+        Map<NormalNoise, NoiseInfo> noises = new IdentityHashMap<>();
+        Map<DensityGraph262.BlendedRef, int[]> blended = new IdentityHashMap<>();
+        List<LayerData> layers = new ArrayList<>();
+        for (DensityGraph262.Node node : order) {
+            switch (node.kind) {
+                case NOISE, SHIFT, SHIFT_A, SHIFT_B, SHIFTED_NOISE ->
+                        registerNormalNoise(node.noise, noises, layers);
+                case BLENDED_NOISE -> registerBlended(node.blended, blended, layers);
+                default -> {
+                }
+            }
+        }
+        // Every Y-invariant node is evaluated once per column and read back by
+        // both later passes. Flat caches keep their own section because they
+        // are computed by helpers at (x, 0, z).
+        final Set<DensityGraph262.Node> invariant = yInvariantNodes(order);
+        final Set<DensityGraph262.Node> frontier =
+                Collections.newSetFromMap(new IdentityHashMap<>());
+        for (DensityGraph262.Node node : order) {
+            if (invariant.contains(node)) continue;
+            for (DensityGraph262.Node dependency : LazyEmitter.dependencies(node)) {
+                if (invariant.contains(dependency)
+                        && dependency.kind != DensityGraph262.Kind.CONSTANT
+                        && dependency.kind != DensityGraph262.Kind.FLAT_CACHE) {
+                    frontier.add(dependency);
+                }
+            }
+        }
+        for (DensityGraph262.Node filler : fillers) {
+            if (invariant.contains(filler)
+                    && filler.kind != DensityGraph262.Kind.CONSTANT
+                    && filler.kind != DensityGraph262.Kind.FLAT_CACHE) {
+                frontier.add(filler);
+            }
+        }
+        final List<DensityGraph262.Node> cached = order.stream().filter(frontier::contains).toList();
+        if (cached.isEmpty() && flats.isEmpty()) {
+            final Kernel corner = generateMultiLazy(List.of(fillers.toArray(
+                    new DensityGraph262.Node[0])), 0);
+            final byte[] cornerLayers = corner.layerBytes().length == 0
+                    ? new byte[4] : corner.layerBytes();
+            return new ColumnKernel(null, corner.glsl(), cornerLayers, 0, 0,
+                    fillers.size(), corner.nodeCount(), corner.layerCount());
+        }
+
+        final int valuesPerColumn = cached.size() + flats.size();
+        final byte[] bytes = layerBytes(layers);
+        final byte[] layerData = bytes.length == 0 ? new byte[4] : bytes;
+        final StringBuilder column = new StringBuilder(65_536);
+        header(column, false);
+        splineFunctions(column, order, ids);
+        Map<DensityGraph262.Node, String> flatExternal = new IdentityHashMap<>();
+        for (DensityGraph262.Node flat : flats) {
+            final int id = ids.get(flat);
+            column.append("float flat").append(id).append("(int x, int z);\n");
+            flatExternal.put(flat, "flat" + id + "(x, z)");
+        }
+        for (DensityGraph262.Node flat : flats) {
+            final int id = ids.get(flat);
+            column.append("float flat").append(id).append("(int x, int z) {\n");
+            column.append("  int y = 0;\n");
+            column.append("  x &= ~3;\n  z &= ~3;\n");
+            new LazyEmitter(column, order, ids, noises, blended,
+                    List.of(flat.in.get(0)), flatExternal).emit();
+            column.append("  return n").append(ids.get(flat.in.get(0))).append(";\n}\n");
+        }
+        column.append("void main() {\n");
+        column.append("  uint i = gl_GlobalInvocationID.x;\n");
+        column.append("  if (i >= uint(inBuf.pos[2])) return;\n");
+        column.append("  uint p = 3u + i * uint(inBuf.pos[0]) * 3u;\n");
+        column.append("  int x = int(inBuf.pos[p]);\n");
+        column.append("  int z = int(inBuf.pos[p + 2u]);\n");
+        column.append("  int base = int(inBuf.pos[1]) * ").append(fillers.size())
+                .append(" + int(i) * ").append(valuesPerColumn).append(";\n");
+        new LazyEmitter(column, order, ids, noises, blended, cached, flatExternal).emit();
+        for (int c = 0; c < cached.size(); c++) {
+            column.append("  outBuf.vals[base + ").append(c).append("u] = n")
+                    .append(ids.get(cached.get(c))).append(";\n");
+        }
+        for (int f = 0; f < flats.size(); f++) {
+            final DensityGraph262.Node flat = flats.get(f);
+            column.append("  outBuf.vals[base + ").append(cached.size() + f)
+                    .append("u] = flat").append(ids.get(flat)).append("(x, z);\n");
+        }
+        column.append("}\n");
+
+        final StringBuilder corners = new StringBuilder(65_536);
+        header(corners, false);
+        splineFunctions(corners, order, ids);
+        corners.append("void main() {\n");
+        corners.append("  uint i = gl_GlobalInvocationID.x;\n");
+        corners.append("  if (i >= uint(inBuf.pos[1])) return;\n");
+        corners.append("  uint p = 3u + i * 3u;\n");
+        corners.append("  int x = int(inBuf.pos[p]);\n");
+        corners.append("  int y = int(inBuf.pos[p + 1u]);\n");
+        corners.append("  int z = int(inBuf.pos[p + 2u]);\n");
+        corners.append("  int cacheBase = int(inBuf.pos[1]) * ").append(fillers.size())
+                .append(" + (int(i) / int(inBuf.pos[0])) * ").append(valuesPerColumn).append(";\n");
+        Map<DensityGraph262.Node, String> external = new IdentityHashMap<>();
+        for (int c = 0; c < cached.size(); c++) {
+            external.put(cached.get(c), "outBuf.vals[cacheBase + " + c + "]");
+        }
+        for (int f = 0; f < flats.size(); f++) {
+            external.put(flats.get(f),
+                    "outBuf.vals[cacheBase + " + (cached.size() + f) + "]");
+        }
+        new LazyEmitter(corners, order, ids, noises, blended, fillers, external).emit();
+        for (int r = 0; r < fillers.size(); r++) {
+            corners.append("  outBuf.vals[i * ").append(fillers.size()).append("u + ")
+                    .append(r).append("u] = n").append(ids.get(fillers.get(r))).append(";\n");
+        }
+        corners.append("}\n");
+        return new ColumnKernel(column.toString(), corners.toString(),
+                layerData, valuesPerColumn, cached.size(), fillers.size(),
+                order.size(), layers.size());
+    }
+
+    /**
+     * Fused upper-graph kernel for a banded scan. Pass 1 (the caller's
+     * {@code generateMultiLazyUnbounded} kernel) evaluates the interpolation
+     * inputs and the flat-cache values at every cell corner of a band; this
+     * kernel replays the same per-block Y ramp the streaming kernel uses,
+     * evaluates the nonlinear graph above the interpolation nodes and writes
+     * one packed top-solid height per scanned column.
+     *
+     * <p>Parameter block (binding 2): {@code 0}=minBlockX, {@code 1}=minBlockZ,
+     * {@code 2}=shader width (negative means row-major), {@code 3}=stride,
+     * {@code 4}=yStart of the corner lattice, {@code 5}=band bottom,
+     * {@code 6}=band top, {@code 7}=8, {@code 8}=levels, {@code 9}=rootCount,
+     * {@code 10}=column count. Entries from {@code 11} map each compacted
+     * column back to the original lattice. Every column in the corner buffer
+     * has {@code rootCount} values per level: the interpolation filler roots
+     * first, then the flat-cache values.
+     *
+     * <p>As in the streaming kernel, the density above the interpolation must
+     * be arithmetic (no noise) and the lattice must sit on interpolation cell
+     * corners; otherwise {@link #collectUpper} throws
+     * {@link UnsupportedOperationException} and the caller keeps the streaming
+     * path.</p>
+     */
+    static Kernel generateUpperScan(List<DensityGraph262.Node> interpolations,
+                                    DensityGraph262.Node root,
+                                    List<DensityGraph262.Node> flats,
+                                    int flatBase, int valuesPerColumn) {
+        List<DensityGraph262.Node> order = new ArrayList<>();
+        Map<DensityGraph262.Node, Integer> ids = new IdentityHashMap<>();
+        collectUpper(root, order, ids);
+        Map<DensityGraph262.Node, String> bindings = new IdentityHashMap<>();
+        for (int r = 0; r < interpolations.size(); r++) {
+            bindings.put(interpolations.get(r), "v" + r);
+        }
+        for (int f = 0; f < flats.size(); f++) {
+            // Column-cache layout: positions * rootCount corner values, then
+            // valuesPerColumn entries per compacted column.
+            bindings.put(flats.get(f),
+                    "cornerBuf.vals[paramBuf.p[8] * paramBuf.p[10] * "
+                            + interpolations.size() + " + int(i) * " + valuesPerColumn
+                            + " + " + (flatBase + f) + "]");
+        }
+
+        StringBuilder s = new StringBuilder(16_384);
+        s.append("#version 450\n");
+        s.append("layout(local_size_x = 64) in;\n");
+        s.append("layout(std430, binding = 0) readonly buffer Corners { float vals[]; } cornerBuf;\n");
+        s.append("layout(std430, binding = 1) writeonly buffer Heights { uint heights[]; } heightBuf;\n");
+        s.append("layout(std430, binding = 2) readonly buffer Params { int p[]; } paramBuf;\n");
+        s.append("precise float fmul(float a, float b) { precise float r = a * b; return r; }\n");
+        s.append("precise float fadd(float a, float b) { precise float r = a + b; return r; }\n");
+        s.append("precise float fsub(float a, float b) { precise float r = a - b; return r; }\n");
+        s.append("precise float fdiv(float a, float b) { precise float r = a / b; return r; }\n");
+        s.append("float lerpf(float a, float b, float c) { return fadd(b, fmul(a, fsub(c, b))); }\n");
+        s.append("float clampf(float v, float lo, float hi) { return v < lo ? lo : min(v, hi); }\n");
+        splineFunctions(s, order, ids);
+        s.append("float corner(int column, int level, int root) {\n");
+        s.append("  return cornerBuf.vals[(column * paramBuf.p[8] + level) * paramBuf.p[9] + root];\n}\n");
+        s.append("void main() {\n");
+        s.append("  uint i = gl_GlobalInvocationID.x;\n");
+        s.append("  if (i >= uint(paramBuf.p[10])) return;\n");
+        s.append("  int pts = abs(paramBuf.p[2]);\n");
+        s.append("  bool rowMajor = paramBuf.p[2] < 0;\n");
+        s.append("  int column = paramBuf.p.length() > 11 ? paramBuf.p[11 + int(i)] : int(i);\n");
+        s.append("  int cx = column / pts;\n");
+        s.append("  int cz = column - cx * pts;\n");
+        s.append("  int x = paramBuf.p[0] + (rowMajor ? cz : cx) * paramBuf.p[3];\n");
+        s.append("  int z = paramBuf.p[1] + (rowMajor ? cx : cz) * paramBuf.p[3];\n");
+        s.append("  int bottom = paramBuf.p[5];\n");
+        s.append("  int top = paramBuf.p[6];\n");
+        s.append("  int uncertain = int(0x80000000u);\n");
+        s.append("  for (int y = top; y >= bottom; y--) {\n");
+        s.append("    int rel = y - paramBuf.p[4];\n");
+        s.append("    int level = rel / paramBuf.p[7];\n");
+        s.append("    int k = rel - level * paramBuf.p[7];\n");
+        for (int r = 0; r < interpolations.size(); r++) {
+            s.append("    float v").append(r).append(" = corner(int(i), level, ").append(r).append(");\n");
+            s.append("    if (k > 0) {\n");
+            s.append("      float vn").append(r).append(" = corner(int(i), level + 1, ")
+                    .append(r).append(");\n");
+            s.append("      v").append(r).append(" = lerpf(fmul(float(k), 0.125), v")
+                    .append(r).append(", vn").append(r).append(");\n");
+            s.append("    }\n");
+        }
+        for (DensityGraph262.Node node : order) {
+            emitNode(s, node, ids, Collections.emptyMap(), Collections.emptyMap(), bindings);
+        }
+        s.append("    float density = n").append(ids.get(root)).append(";\n");
+        s.append("    if (abs(density) < 0.0001 || isnan(density) || isinf(density)) ")
+                .append("uncertain = max(uncertain, y);\n");
+        s.append("    if (density > 0.0) {\n");
+        s.append("      uint risk = uncertain == int(0x80000000u) ? 0u : uint(uncertain - bottom + 1);\n");
+        s.append("      heightBuf.heights[i] = uint(y - bottom + 2) | (risk << 16);\n");
+        s.append("      return;\n    }\n");
+        s.append("  }\n");
+        s.append("  uint risk = uncertain == int(0x80000000u) ? 0u : uint(uncertain - bottom + 1);\n");
+        s.append("  heightBuf.heights[i] = risk << 16;\n}\n");
+        return new Kernel(s.toString(), new byte[0], 0, order.size(), order);
     }
 
     static List<DensityGraph262.Node> flatRoots(DensityGraph262.Node root) {

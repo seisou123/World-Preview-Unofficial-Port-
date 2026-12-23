@@ -2,10 +2,19 @@ package caeruleusTait.world.preview.backend.analysis;
 
 import net.minecraft.SharedConstants;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Holder;
+import net.minecraft.core.HolderLookup;
 import net.minecraft.core.SectionPos;
 import net.minecraft.core.Vec3i;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.data.registries.VanillaRegistries;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.biome.FixedBiomeSource;
+import net.minecraft.world.level.chunk.ChunkGeneratorStructureState;
+import net.minecraft.world.level.levelgen.NoiseGeneratorSettings;
+import net.minecraft.world.level.levelgen.RandomState;
+import net.minecraft.world.level.levelgen.structure.BuiltinStructureSets;
 import net.minecraft.world.level.levelgen.structure.placement.RandomSpreadStructurePlacement;
 import net.minecraft.world.level.levelgen.structure.placement.RandomSpreadType;
 import net.minecraft.world.level.levelgen.structure.placement.StructurePlacement;
@@ -29,10 +38,16 @@ import static org.junit.jupiter.api.Assertions.*;
 
 /** Verifies placement traversal without a dummy server, terrain generation or a game. */
 class LightweightSeedSamplerScanTest {
+    private static HolderLookup.Provider lookup;
+    private static NoiseGeneratorSettings settings;
+
     @BeforeAll
     static void bootstrap() {
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
+        lookup = VanillaRegistries.createLookup();
+        settings = lookup.lookupOrThrow(Registries.NOISE_SETTINGS)
+                .getOrThrow(NoiseGeneratorSettings.OVERWORLD).value();
     }
 
     @Test
@@ -120,6 +135,27 @@ class LightweightSeedSamplerScanTest {
     }
 
     @Test
+    void oppositeIntegerEdgesCannotOverflowTheSquaredRadiusGate() {
+        for (boolean alongX : new boolean[]{false, true}) {
+            for (boolean negativeAnchor : new boolean[]{false, true}) {
+                int anchorEdge = negativeAnchor ? Integer.MIN_VALUE : Integer.MAX_VALUE;
+                int candidateChunk = negativeAnchor ? (Integer.MAX_VALUE >> 4) : (Integer.MIN_VALUE >> 4);
+                BlockPos anchor = alongX ? new BlockPos(anchorEdge, 64, 0) : new BlockPos(0, 64, anchorEdge);
+                var placement = new RandomSpreadStructurePlacement(1, 0, RandomSpreadType.LINEAR, 7) {
+                    @Override public ChunkPos getPotentialStructureChunk(long seed, int x, int z) {
+                        return alongX ? new ChunkPos(candidateChunk, 0) : new ChunkPos(0, candidateChunk);
+                    }
+                };
+                BlockPos candidate = placement.getLocatePos(placement.getPotentialStructureChunk(0L, 0, 0));
+                long delta = alongX ? (long) candidate.getX() - anchor.getX() : (long) candidate.getZ() - anchor.getZ();
+                assertTrue(Math.abs(delta) > 4_000_000_000L);
+                assertNull(LightweightSeedSampler.scanPlacements(Map.of(placement, Set.of(1)), 0L, anchor, 8192,
+                        () -> false, (holder, pos) -> fail("opposite-edge candidate cannot reach worldgen")));
+            }
+        }
+    }
+
+    @Test
     void includesDistanceBoundaryAndPreservesFirstHolderTie() {
         RandomSpreadStructurePlacement placement = new RandomSpreadStructurePlacement(32, 8, RandomSpreadType.LINEAR, 7) {
             @Override
@@ -170,6 +206,259 @@ class LightweightSeedSamplerScanTest {
         } finally {
             Thread.interrupted();
         }
+    }
+
+    @Test
+    void vanillaFrequencyZeroRejectsBeforeAnyGenerationValidation() {
+        final ChunkGeneratorStructureState state = placementState(42L);
+        for (var method : StructurePlacement.FrequencyReductionMethod.values()) {
+            final var placement = new RandomSpreadStructurePlacement(Vec3i.ZERO, method, 0.0f, 19,
+                    Optional.empty(), 1, 0, RandomSpreadType.LINEAR);
+            assertNull(LightweightSeedSampler.scanPlacementsWithState(Map.of(placement, Set.of(1, 2, 3)),
+                    42L, BlockPos.ZERO, 32, () -> false, state,
+                    (holder, pos) -> fail("frequency-zero candidate must never reach worldgen: " + method)));
+        }
+    }
+
+    @Test
+    void placementGateRunsOncePerInRangeCellBeforeAllHolders() {
+        final AtomicInteger gates = new AtomicInteger();
+        final int radius = 32;
+        final var placement = new RandomSpreadStructurePlacement(1, 0, RandomSpreadType.LINEAR, 7) {
+            @Override
+            public boolean isStructureChunk(ChunkGeneratorStructureState state, int x, int z) {
+                assertTrue((long) x * x * 256 + (long) z * z * 256 <= (long) radius * radius,
+                        "distance rejection must precede placement work");
+                gates.incrementAndGet();
+                return ((x + z) & 1) == 0;
+            }
+        };
+        final Set<Integer> holders = new LinkedHashSet<>(List.of(1, 2, 3));
+        final Map<RandomSpreadStructurePlacement, Set<Integer>> placements = Map.of(placement, holders);
+        final List<String> expected = new ArrayList<>(), actual = new ArrayList<>();
+        final AtomicInteger inRangeCells = new AtomicInteger();
+        originalScan(placements, 42L, BlockPos.ZERO, radius, (holder, pos) -> {
+            if (inRange(BlockPos.ZERO, placement.getLocatePos(pos), radius)) {
+                if (holder == 1) inRangeCells.incrementAndGet();
+                if (((pos.x() + pos.z()) & 1) == 0) expected.add(visit(holder, pos));
+            }
+            return false;
+        });
+        assertNull(LightweightSeedSampler.scanPlacementsWithState(placements, 42L,
+                BlockPos.ZERO, radius, () -> false, placementState(42L), (holder, pos) -> {
+                    assertEquals(0, (pos.x() + pos.z()) & 1, "rejected placement cannot validate holders");
+                    actual.add(visit(holder, pos));
+                    return false;
+                }));
+        assertEquals(expected, actual, "surviving cells and holder order must not change");
+        assertEquals(inRangeCells.get(), gates.get(), "one gate for a cell, not one for each holder");
+        assertTrue(actual.size() < inRangeCells.get() * holders.size());
+    }
+
+    @Test
+    void cancellationDuringPlacementGateNeverCallsGenerationOrReturnsAMiss() {
+        for (boolean allowed : new boolean[]{false, true}) {
+            final AtomicBoolean cancelled = new AtomicBoolean();
+            final AtomicInteger calls = new AtomicInteger();
+            final var placement = new RandomSpreadStructurePlacement(1, 0, RandomSpreadType.LINEAR, 7) {
+                @Override
+                public boolean isStructureChunk(ChunkGeneratorStructureState state, int x, int z) {
+                    calls.incrementAndGet();
+                    cancelled.set(true);
+                    return allowed;
+                }
+            };
+            assertThrows(CancellationException.class, () -> LightweightSeedSampler.scanPlacementsWithState(
+                    Map.of(placement, Set.of(1)), 0L, BlockPos.ZERO, 128, cancelled::get,
+                    placementState(0L), (holder, pos) -> fail("cancelled gate cannot start worldgen")));
+            assertEquals(1, calls.get());
+        }
+    }
+
+    @Test
+    void nearestStructureProductionPathUsesGateAndPreservesMissingInfrastructure() throws Exception {
+        for (boolean allowed : new boolean[]{false, true}) {
+            final AtomicInteger gates = new AtomicInteger(), generation = new AtomicInteger();
+            final var placement = new RandomSpreadStructurePlacement(1, 0, RandomSpreadType.LINEAR, 7) {
+                @Override
+                public boolean isStructureChunk(ChunkGeneratorStructureState state, int x, int z) {
+                    gates.incrementAndGet();
+                    assertEquals(42L, state.getLevelSeed());
+                    return allowed;
+                }
+            };
+            try (var sampler = wiredSampler(placement, generation, true)) {
+                final var id = net.minecraft.resources.Identifier.parse("test:probe");
+                final BlockPos hit = sampler.nearestStructure(Set.of(id), new BlockPos(0, 64, 0), 1, () -> false);
+                assertEquals(allowed ? BlockPos.ZERO : null, hit);
+                assertEquals(1, gates.get(), "production path must execute the shared candidate gate");
+                assertEquals(allowed ? 1 : 0, generation.get(), "rejected placement must not reach findValidGenerationPoint");
+                assertNull(sampler.nearestStructure(Set.of(net.minecraft.resources.Identifier.parse("test:missing")),
+                        BlockPos.ZERO, 1, () -> false));
+                assertEquals(1, gates.get(), "unresolved identifiers keep their no-probe behavior");
+                assertThrows(CancellationException.class,
+                        () -> sampler.nearestStructure(Set.of(id), BlockPos.ZERO, 1, () -> true));
+                assertEquals(1, gates.get());
+            }
+            gates.set(0);
+            generation.set(0);
+            try (var sampler = wiredSampler(placement, generation, false)) {
+                assertNull(sampler.nearestStructure(Set.of(net.minecraft.resources.Identifier.parse("test:probe")),
+                        BlockPos.ZERO, 1, () -> false));
+                assertEquals(0, gates.get(), "absent templates still disable structure probing");
+                assertEquals(0, generation.get());
+            }
+        }
+    }
+
+    @Test
+    void unsupportedPlacementsRemainUnprobed() throws Exception {
+        final AtomicInteger generation = new AtomicInteger();
+        final var placement = new StructurePlacement(Vec3i.ZERO, StructurePlacement.FrequencyReductionMethod.DEFAULT,
+                1.0f, 0, Optional.empty()) {
+            @Override protected boolean isPlacementChunk(ChunkGeneratorStructureState state, int x, int z) {
+                throw new AssertionError("unsupported placement must never be probed");
+            }
+            @Override public net.minecraft.world.level.levelgen.structure.placement.StructurePlacementType<?> type() {
+                throw new UnsupportedOperationException("test placement is not serialized");
+            }
+        };
+        final var rings = new net.minecraft.world.level.levelgen.structure.placement.ConcentricRingsStructurePlacement(
+                1, 1, 0, net.minecraft.core.HolderSet.direct(lookup.lookupOrThrow(Registries.BIOME)
+                        .getOrThrow(net.minecraft.world.level.biome.Biomes.PLAINS))) {
+            @Override public boolean isStructureChunk(ChunkGeneratorStructureState state, int x, int z) {
+                throw new AssertionError("concentric rings remain unsupported");
+            }
+        };
+        for (var unsupported : List.of(placement, rings)) {
+            try (var sampler = wiredSampler(unsupported, generation, true)) {
+                assertNull(sampler.nearestStructure(Set.of(net.minecraft.resources.Identifier.parse("test:probe")),
+                        BlockPos.ZERO, 128, () -> false));
+                assertEquals(0, generation.get());
+            }
+        }
+    }
+
+    /** Real nearestStructure wiring with a direct-biome structure/state and an
+     * unused template-manager marker; no server, resource manager or world files. */
+    private static LightweightSeedSampler wiredSampler(
+            net.minecraft.world.level.levelgen.structure.placement.StructurePlacement placement,
+            AtomicInteger generation, boolean templatesAvailable) throws Exception {
+        final var plains = lookup.lookupOrThrow(Registries.BIOME)
+                .getOrThrow(net.minecraft.world.level.biome.Biomes.PLAINS);
+        final var source = new FixedBiomeSource(plains);
+        final var random = RandomState.create(settings, lookup.lookupOrThrow(Registries.NOISE), 42L);
+        final var structure = new net.minecraft.world.level.levelgen.structure.Structure(
+                new net.minecraft.world.level.levelgen.structure.Structure.StructureSettings(net.minecraft.core.HolderSet.direct(plains))) {
+            @Override public Optional<GenerationStub> findValidGenerationPoint(GenerationContext context) {
+                generation.incrementAndGet();
+                return Optional.of(new GenerationStub(BlockPos.ZERO, pieces -> {}));
+            }
+            @Override protected Optional<GenerationStub> findGenerationPoint(GenerationContext context) {
+                throw new AssertionError("overridden valid-point seam must be used");
+            }
+            @Override public net.minecraft.world.level.levelgen.structure.StructureType<?> type() {
+                return net.minecraft.world.level.levelgen.structure.StructureType.BURIED_TREASURE;
+            }
+        };
+        final Holder<net.minecraft.world.level.levelgen.structure.Structure> holder = Holder.direct(structure);
+        final var state = ChunkGeneratorStructureState.createForFlat(random, 42L, source,
+                java.util.stream.Stream.of(Holder.direct(new net.minecraft.world.level.levelgen.structure.StructureSet(holder, placement))));
+        final var generator = new net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator(source, Holder.direct(settings));
+        final var templates = templatesAvailable
+                ? allocate(net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager.class) : null;
+        final var sampler = new LightweightSeedSampler(source, generator,
+                new LightweightSeedSampler.RegistryAccessBundle(net.minecraft.core.RegistryAccess.EMPTY,
+                        lookup.lookupOrThrow(Registries.STRUCTURE), lookup.lookupOrThrow(Registries.STRUCTURE_SET)),
+                random, 42L, net.minecraft.world.level.LevelHeightAccessor.create(-64, 384), templates);
+        final var stateField = LightweightSeedSampler.class.getDeclaredField("structureState");
+        stateField.setAccessible(true);
+        stateField.set(sampler, state);
+        final var holdersField = LightweightSeedSampler.class.getDeclaredField("holderCache");
+        holdersField.setAccessible(true);
+        @SuppressWarnings("unchecked") final Map<net.minecraft.resources.Identifier, Holder<net.minecraft.world.level.levelgen.structure.Structure>> holders =
+                (Map<net.minecraft.resources.Identifier, Holder<net.minecraft.world.level.levelgen.structure.Structure>>) holdersField.get(sampler);
+        holders.put(net.minecraft.resources.Identifier.parse("test:probe"), holder);
+        return sampler;
+    }
+
+    private static <T> T allocate(Class<T> type) throws Exception {
+        final Class<?> unsafe = Class.forName("sun.misc.Unsafe");
+        final var singleton = unsafe.getDeclaredField("theUnsafe");
+        singleton.setAccessible(true);
+        return type.cast(unsafe.getMethod("allocateInstance", Class.class).invoke(singleton.get(null), type));
+    }
+
+    @Test
+    void realOutpostCandidatesMatchVanillaFrequencyAndVillageExclusionAcrossSeeds() {
+        final var outpostSet = lookup.lookupOrThrow(Registries.STRUCTURE_SET)
+                .getOrThrow(BuiltinStructureSets.PILLAGER_OUTPOSTS);
+        final var villageSet = lookup.lookupOrThrow(Registries.STRUCTURE_SET)
+                .getOrThrow(BuiltinStructureSets.VILLAGES);
+        final var placement = assertInstanceOf(RandomSpreadStructurePlacement.class, outpostSet.value().placement());
+        final Set<Integer> holders = new LinkedHashSet<>(List.of(1, 2));
+        final Map<RandomSpreadStructurePlacement, Set<Integer>> placements = Map.of(placement, holders);
+        final BlockPos anchor = new BlockPos(-17, 64, 23);
+        final int radius = 4096;
+        int rejectedByFrequency = 0, rejectedByVillage = 0, accepted = 0;
+        for (long seed : new long[]{0L, -1L, 42L, 10292992L, 20261220L}) {
+            final ChunkGeneratorStructureState state = placementState(seed);
+            final List<String> expected = new ArrayList<>(), actual = new ArrayList<>();
+            final int[] reasons = new int[3];
+            // Independent square/ring oracle retained from the pre-optimisation
+            // walker; the official vanilla predicate supplies all placement math.
+            originalScan(placements, seed, anchor, radius, (holder, pos) -> {
+                if (!inRange(anchor, placement.getLocatePos(pos), radius)) return false;
+                final boolean allowed = placement.isStructureChunk(state, pos.x(), pos.z());
+                if (holder == 1) {
+                    if (!placement.applyAdditionalChunkRestrictions(pos.x(), pos.z(), seed)) {
+                        reasons[0]++;
+                        assertFalse(allowed);
+                    } else if (state.hasStructureChunkInRange(villageSet, pos.x(), pos.z(), 10)) {
+                        reasons[1]++;
+                        assertFalse(allowed, "frequency-passing outpost must be excluded near a village candidate");
+                    } else {
+                        reasons[2]++;
+                        assertTrue(allowed);
+                    }
+                }
+                if (allowed) expected.add(visit(holder, pos));
+                return false;
+            });
+            assertNull(LightweightSeedSampler.scanPlacementsWithState(placements, seed, anchor, radius,
+                    () -> false, state, (holder, pos) -> {
+                        assertTrue(placement.isStructureChunk(state, pos.x(), pos.z()));
+                        actual.add(visit(holder, pos));
+                        return false;
+                    }));
+            assertEquals(expected, actual, "outpost candidate/holder traversal seed=" + seed);
+            final BlockPos expectedFirst = originalScan(placements, seed, anchor, radius,
+                    (holder, pos) -> placement.isStructureChunk(state, pos.x(), pos.z()));
+            final BlockPos actualFirst = LightweightSeedSampler.scanPlacementsWithState(placements, seed,
+                    anchor, radius, () -> false, state, (holder, pos) -> true);
+            assertEquals(expectedFirst, actualFirst, "first allowed candidate seed=" + seed);
+            rejectedByFrequency += reasons[0];
+            rejectedByVillage += reasons[1];
+            accepted += reasons[2];
+        }
+        assertTrue(rejectedByFrequency > 0, "fixture must exercise the real outpost frequency gate");
+        assertTrue(rejectedByVillage > 0, "fixture must exercise the real village exclusion zone");
+        assertTrue(accepted > 0, "fixture must retain allowed outpost candidates");
+    }
+
+    /** No level, server, templates or ring positions are needed by the official
+     * random-spread predicate. Exclusion zones consult the referenced set's
+     * placement directly, not generated structure starts or loaded chunks. */
+    private static ChunkGeneratorStructureState placementState(long seed) {
+        final RandomState random = RandomState.create(settings, lookup.lookupOrThrow(Registries.NOISE), seed);
+        final var source = new FixedBiomeSource(lookup.lookupOrThrow(Registries.BIOME)
+                .getOrThrow(net.minecraft.world.level.biome.Biomes.PLAINS));
+        // Only levelSeed/origin are read for random-spread gates; village
+        // exclusions follow their real registry holder directly. An empty
+        // possible-set stream avoids binding unrelated biome tags or computing
+        // stronghold rings in this headless predicate-only fixture.
+        return ChunkGeneratorStructureState.createForFlat(random, seed, source,
+                java.util.stream.Stream.empty());
     }
 
     private static String visit(int holder, ChunkPos pos) {

@@ -30,16 +30,18 @@ import java.util.function.BooleanSupplier;
  * <p>Large units scan one column per invocation; small units split a column's
  * cells across 4 or 8 lanes. Any unsupported node, missing device, shader
  * failure or device loss returns {@code null} so the caller keeps the original
- * {@code NoiseChunk} path. Set {@code -Dworldpreview.gpuHeightScan=false} to
- * disable the path and {@code -Dworldpreview.gpuStreamingScan=false} to keep
- * the CPU scan.</p>
+ * {@code NoiseChunk} path. The "GPU acceleration" setting and
+ * {@code -Dworldpreview.gpuHeightScan} are resolved by {@link GpuPolicy}; every
+ * pass checks it when it starts. {@code -Dworldpreview.gpuStreamingScan=false}
+ * keeps the CPU scan.</p>
  */
 public final class GpuHeightScan262 implements AutoCloseable {
-    private static final boolean ENABLED = Boolean.parseBoolean(
-            System.getProperty("worldpreview.gpuHeightScan", "true"));
     private static final boolean STREAMING = Boolean.parseBoolean(
             System.getProperty("worldpreview.gpuStreamingScan", "true"));
-    private static final int MIN_STREAMING_COLUMNS = 1;
+    /** Y band size in noise cells; 0 disables the banded scan. */
+    private static final int BAND_CELLS = Math.max(0, Math.min(64,
+            Integer.getInteger("worldpreview.gpuHeightBandCells", 12)));
+    private static final int MIN_BANDED_COLUMNS = 2048;
     private static final int MAX_LANE_STREAMING_COLUMNS = 1024;
     private static final int LANE8_COLUMNS = 256;
     private static final BooleanSupplier NEVER_CANCELED = () -> false;
@@ -50,6 +52,10 @@ public final class GpuHeightScan262 implements AutoCloseable {
     private final GlslGenerator262.Kernel streamingKernel;
     private volatile GlslGenerator262.Kernel streamingLaneKernel8;
     private volatile GlslGenerator262.Kernel streamingLaneKernel4;
+    /** Column-cache/corner and upper-graph kernels for the banded scan. */
+    private final GlslGenerator262.ColumnKernel bandKernel;
+    private volatile GlslGenerator262.Kernel bandUpperKernel;
+    private volatile boolean bandFailed;
     private volatile boolean failed;
     private volatile boolean gridFailed;
     private volatile GlslGenerator262.Kernel cornerGridKernel;
@@ -63,37 +69,63 @@ public final class GpuHeightScan262 implements AutoCloseable {
     /** Diagnostics for the most recent scan on this scanner. */
     volatile long lastGpuNanos;
     volatile int lastStreamingLanes;
+    volatile int lastBands;
+    volatile int lastBandColumns;
     volatile int lastCorrectedColumns;
 
     GpuHeightScan262(VulkanGpu gpu, DensityGraph262 graph,
                      List<DensityGraph262.Node> interpolations,
                      GlslGenerator262.Kernel streamingKernel,
                      GlslGenerator262.Kernel streamingLaneKernel8,
-                     GlslGenerator262.Kernel streamingLaneKernel4) {
+                     GlslGenerator262.Kernel streamingLaneKernel4,
+                     GlslGenerator262.ColumnKernel bandKernel,
+                     GlslGenerator262.Kernel bandUpperKernel) {
         this.gpu = gpu;
         this.graph = graph;
         this.interpolations = interpolations;
         this.streamingKernel = streamingKernel;
         this.streamingLaneKernel8 = streamingLaneKernel8;
         this.streamingLaneKernel4 = streamingLaneKernel4;
+        this.bandKernel = bandKernel;
+        this.bandUpperKernel = bandUpperKernel;
+    }
+
+    /** Whether creation ran, independently of a later policy change or unsupported result. */
+    public record Creation(boolean attempted, GpuHeightScan262 scanner) {
     }
 
     public static GpuHeightScan262 create(SampleUtils sampleUtils) {
-        if (!ENABLED || sampleUtils == null) {
-            return null;
+        return tryCreate(sampleUtils).scanner();
+    }
+
+    public static Creation tryCreate(SampleUtils sampleUtils) {
+        if (sampleUtils == null) {
+            return new Creation(false, null);
         }
-        return create(sampleUtils.randomState(), sampleUtils.noiseGeneratorSettings());
+        return tryCreate(() -> create(sampleUtils.randomState(), sampleUtils.noiseGeneratorSettings()));
+    }
+
+    /** Device-free seam for the final policy gate; a skipped factory must remain retryable. */
+    static Creation tryCreate(java.util.function.Supplier<GpuHeightScan262> factory) {
+        if (!GpuPolicy.enabled() || Thread.currentThread().isInterrupted()) {
+            return new Creation(false, null);
+        }
+        try {
+            final GpuHeightScan262 scanner = factory.get();
+            return new Creation(scanner != null || !Thread.currentThread().isInterrupted(), scanner);
+        } catch (CancellationException canceled) {
+            // Includes a busy device: this request did not establish an unsupported graph.
+            return new Creation(false, null);
+        }
     }
 
     static GpuHeightScan262 create(RandomState randomState, NoiseGeneratorSettings settings) {
         return create(randomState, settings, STREAMING);
     }
 
+    /** Test entry point: the caller decides whether a device is used. */
     static GpuHeightScan262 create(RandomState randomState, NoiseGeneratorSettings settings,
                                    boolean streaming) {
-        if (!ENABLED) {
-            return null;
-        }
         VulkanGpu gpu = null;
         try {
             if (randomState == null || settings == null) {
@@ -159,16 +191,47 @@ public final class GpuHeightScan262 implements AutoCloseable {
                 }
             }
             if (streamingKernel == null) {
+                WorldPreview.LOGGER.info(
+                        "[GPU] streaming scan unavailable; trying the banded scan");
+            }
+            GlslGenerator262.ColumnKernel bandKernel = null;
+            GlslGenerator262.Kernel bandUpper = null;
+            int bandFlatCount = 0;
+            if (BAND_CELLS > 0) {
+                try {
+                    final List<DensityGraph262.Node> flats =
+                            GlslGenerator262.flatRoots(graph.root());
+                    final List<DensityGraph262.Node> fillers = new ArrayList<>(outermost.size());
+                    for (DensityGraph262.Node interpolation : outermost) {
+                        fillers.add(interpolation.in.get(0));
+                    }
+                    bandKernel = GlslGenerator262.generateColumnCache(fillers, flats);
+                    bandUpper = GlslGenerator262.generateUpperScan(outermost, graph.root(), flats,
+                            bandKernel.flatBase(), bandKernel.valuesPerColumn());
+                    bandFlatCount = flats.size();
+                } catch (RuntimeException e) {
+                    WorldPreview.LOGGER.info("[GPU] banded scan unavailable: {}", e.toString());
+                    bandKernel = null;
+                    bandUpper = null;
+                    bandFlatCount = 0;
+                }
+            }
+            if (streamingKernel == null && bandUpper == null) {
                 WorldPreview.LOGGER.info("[GPU] height scan disabled: no usable kernel");
                 gpu.close();
                 return null;
             }
             WorldPreview.LOGGER.info(
-                    "[GPU] height scan ready on {}: roots={}, nodes={}, layers={}, streaming={} (lanes=1/4/8)",
-                    gpu.deviceName(), outermost.size(), streamingKernel.nodeCount(),
-                    streamingKernel.layerCount(), streamingKernel == null ? "none" : "gpu");
+                    "[GPU] height scan ready on {}: roots={}, nodes={}, layers={}, streaming={} (lanes=1/4/8), banded={} (roots={}, flats={}, cells={})",
+                    gpu.deviceName(), outermost.size(),
+                    streamingKernel == null ? 0 : streamingKernel.nodeCount(),
+                    streamingKernel == null ? 0 : streamingKernel.layerCount(),
+                    streamingKernel == null ? "none" : "gpu",
+                    bandUpper == null ? "none" : "gpu",
+                    bandKernel == null ? 0 : bandKernel.rootCount(), bandFlatCount, BAND_CELLS);
             final GpuHeightScan262 scanner = new GpuHeightScan262(
-                    gpu, graph, outermost, streamingKernel, lane8, lane4);
+                    gpu, graph, outermost, streamingKernel, lane8, lane4,
+                    bandKernel, bandUpper);
             scanner.surfaceFunction = randomState.router().preliminarySurfaceLevel();
             scanner.noiseSettings = settings.noiseSettings();
             return scanner;
@@ -206,7 +269,7 @@ public final class GpuHeightScan262 implements AutoCloseable {
     /** Preliminary-surface estimates sharing the height scanner's device and lifetime. */
     public float[] trySurfaceEstimateGrid(int minX, int minZ, int width, int height, int stride,
                                           BooleanSupplier isCanceled) {
-        if (failed || isCanceled.getAsBoolean() || surfaceFunction == null) return null;
+        if (failed || !GpuPolicy.enabled() || isCanceled.getAsBoolean() || surfaceFunction == null) return null;
         final GpuSurfaceSampler262 sampler;
         synchronized (this) {
             if (failed) return null;
@@ -233,7 +296,7 @@ public final class GpuHeightScan262 implements AutoCloseable {
 
     private int[] tryCornerGrid(int minX, int minZ, int width, int height, int stride,
                                  int minY, int maxY, BooleanSupplier isCanceled) {
-        if (failed || gridFailed || isCanceled.getAsBoolean()
+        if (failed || gridFailed || !GpuPolicy.enabled() || isCanceled.getAsBoolean()
                 || width <= 0 || height <= 0 || stride <= 0
                 || (long) maxY - minY > 65533
                 || (long) minX + (long) (width - 1) * stride > Integer.MAX_VALUE - 4L
@@ -332,15 +395,42 @@ public final class GpuHeightScan262 implements AutoCloseable {
         return new Axis(coordinates, indices);
     }
 
+    /**
+     * Package-private hook for the banding tests: {@code bandCells == 0}
+     * requests the normal streaming scan, a positive value prefers the banded
+     * scan for wide-enough lattices.
+     */
+    int[] tryTopSolidHeightsWithBands(int minBlockX, int minBlockZ, int ptsPerAxis,
+                                      int stride, int minY, int maxY, int bandCells) {
+        return tryHeights(minBlockX, minBlockZ, ptsPerAxis, ptsPerAxis, stride,
+                minY, maxY, false, Math.max(0, Math.min(64, bandCells)), NEVER_CANCELED, true);
+    }
+
+    /** Row-major rectangular equivalent of {@link #tryTopSolidHeightsWithBands}. */
+    int[] tryTopSolidHeightGridWithBands(int minBlockX, int minBlockZ, int width, int height,
+                                         int stride, int minY, int maxY, int bandCells) {
+        return tryHeights(minBlockX, minBlockZ, width, height, stride,
+                minY, maxY, true, Math.max(0, Math.min(64, bandCells)), NEVER_CANCELED, true);
+    }
+
     private int[] tryHeights(int minBlockX, int minBlockZ, int width, int height,
                              int stride, int minY, int maxY, boolean rowMajor,
                              BooleanSupplier isCanceled) {
-        if (failed || isCanceled.getAsBoolean()) {
+        return tryHeights(minBlockX, minBlockZ, width, height, stride, minY, maxY,
+                rowMajor, BAND_CELLS, isCanceled, false);
+    }
+
+    private int[] tryHeights(int minBlockX, int minBlockZ, int width, int height,
+                             int stride, int minY, int maxY, boolean rowMajor,
+                             int bandCells, BooleanSupplier isCanceled, boolean forceBands) {
+        if (failed || !GpuPolicy.enabled() || isCanceled.getAsBoolean()) {
             return null;
         }
         try {
             lastGpuNanos = 0;
             lastStreamingLanes = 0;
+            lastBands = 0;
+            lastBandColumns = 0;
             lastCorrectedColumns = 0;
             if (width <= 0 || height <= 0 || stride <= 0 || stride % 4 != 0
                     || (minBlockX & 3) != 0 || (minBlockZ & 3) != 0
@@ -357,7 +447,7 @@ public final class GpuHeightScan262 implements AutoCloseable {
             }
             final double[] params = {minBlockX, minBlockZ, width, stride, minY, maxY,
                     columns, rowMajor ? 1 : 0};
-            if (columns <= MAX_LANE_STREAMING_COLUMNS) {
+            if (columns <= MAX_LANE_STREAMING_COLUMNS && !forceBands) {
                 final int laneCount = columns <= LANE8_COLUMNS ? 8 : 4;
                 final GlslGenerator262.Kernel lanesKernel = laneCount == 8
                         ? streamingLaneKernel8 : streamingLaneKernel4;
@@ -384,6 +474,28 @@ public final class GpuHeightScan262 implements AutoCloseable {
                     }
                 }
             }
+            final boolean bandAvailable = bandKernel != null && bandUpperKernel != null;
+            if (bandAvailable && bandCells > 0
+                    && (streamingKernel == null
+                    || (forceBands && columns >= MIN_BANDED_COLUMNS))) {
+                final int[] banded = tryBanded(minBlockX, minBlockZ, width, height, stride,
+                        minY, maxY, rowMajor, bandCells, isCanceled);
+                if (banded != null) {
+                    return banded;
+                }
+                if (failed || isCanceled.getAsBoolean()) {
+                    return null;
+                }
+                if (streamingKernel == null) {
+                    // No other GPU kernel can cover this call; permanent
+                    // failure disables the scanner exactly like a streaming
+                    // failure does, a size rejection only skips this call.
+                    if (bandFailed) {
+                        failed = true;
+                    }
+                    return null;
+                }
+            }
             try {
                 final long start = System.nanoTime();
                 final int[] heights = gpu.dispatchStreaming(streamingKernel.glsl(), params,
@@ -408,6 +520,177 @@ public final class GpuHeightScan262 implements AutoCloseable {
             WorldPreview.LOGGER.warn("[GPU] height scan failed, reverting to CPU: {}", t.toString());
             return null;
         }
+    }
+
+    /**
+     * Banded scan: one corner pass and one fused upper-graph pass per Y band,
+     * both over the still-unresolved columns only. The kernel writes the same
+     * packed height/uncertainty word as the streaming scan; resolved columns
+     * leave the active list, so later bands shrink.
+     */
+    private int[] tryBanded(int minBlockX, int minBlockZ, int width, int height,
+                            int stride, int minY, int maxY, boolean rowMajor,
+                            int bandCells, BooleanSupplier isCanceled) {
+        final GlslGenerator262.ColumnKernel kernel = bandKernel;
+        if (kernel == null || bandUpperKernel == null) {
+            return null;
+        }
+        final int columns = Math.multiplyExact(width, height);
+        final int rootCount = kernel.rootCount();
+        if (rootCount <= 0) {
+            return null;
+        }
+        // Reject lattices whose worst-case (all columns, all levels) corner
+        // buffer exceeds the same budget the export path uses.
+        final int worstLevels = Math.floorDiv(maxY + 7, 8) - Math.floorDiv(minY, 8) + 1;
+        final long worstPositions = (long) columns * worstLevels;
+        if (worstPositions > 1_048_576L
+                || worstPositions * rootCount > 4_194_304L
+                || worstPositions * rootCount + (long) columns * kernel.valuesPerColumn()
+                > 8_388_608L) {
+            return null;
+        }
+        final int[] heights = new int[columns];
+        final int[] uncertain = new int[columns];
+        java.util.Arrays.fill(heights, Integer.MIN_VALUE);
+        java.util.Arrays.fill(uncertain, Integer.MIN_VALUE);
+        final int[] active = new int[columns];
+        for (int i = 0; i < columns; i++) {
+            active[i] = i;
+        }
+        int remaining = columns;
+        final int bandHeight = Math.max(32, bandCells * 8 / 32 * 32);
+        int bands = 0;
+        for (int top = maxY; top >= minY && remaining > 0; ) {
+            if (failed || isCanceled.getAsBoolean()) {
+                return null;
+            }
+            final int bottom = remaining < MIN_BANDED_COLUMNS ? minY
+                    : Math.max(minY, top - bandHeight + 1);
+            final int yStart = Math.floorDiv(bottom, 8) * 8;
+            final int levels = Math.floorDiv(top + 7, 8) - Math.floorDiv(yStart, 8) + 1;
+            final int positions = remaining * levels;
+            final double[] packed = new double[Math.multiplyExact(positions, 3)];
+            int p = 0;
+            for (int a = 0; a < remaining; a++) {
+                final int column = active[a];
+                final int x = minBlockX + (rowMajor ? column % width : column / height) * stride;
+                final int z = minBlockZ + (rowMajor ? column / width : column % height) * stride;
+                for (int level = 0; level < levels; level++) {
+                    packed[p++] = x;
+                    packed[p++] = yStart + level * 8;
+                    packed[p++] = z;
+                }
+            }
+            final int[] params = new int[11 + remaining];
+            params[0] = minBlockX;
+            params[1] = minBlockZ;
+            params[2] = rowMajor ? -width : height;
+            params[3] = stride;
+            params[4] = yStart;
+            params[5] = bottom;
+            params[6] = top;
+            params[7] = 8;
+            params[8] = levels;
+            params[9] = rootCount;
+            params[10] = remaining;
+            System.arraycopy(active, 0, params, 11, remaining);
+            final GlslGenerator262.Kernel upper = bandUpperKernel;
+            if (upper == null) {
+                return null;
+            }
+            final long start = System.nanoTime();
+            final int[] words;
+            try {
+                if (kernel.valuesPerColumn() > 0) {
+                    final double[] input = new double[3 + packed.length];
+                    input[0] = levels;
+                    input[1] = positions;
+                    input[2] = remaining;
+                    System.arraycopy(packed, 0, input, 3, packed.length);
+                    words = gpu.dispatchHeightScanColumnCached(kernel.columnGlsl(),
+                            kernel.cornerGlsl(), upper.glsl(), input,
+                            Math.multiplyExact(positions, rootCount),
+                            kernel.valuesPerColumn(), kernel.layerBytes(), params, isCanceled);
+                } else {
+                    words = gpu.dispatchHeightGrid(kernel.cornerGlsl(), upper.glsl(), packed,
+                            positions, Math.multiplyExact(positions, rootCount),
+                            kernel.layerBytes(), params, isCanceled);
+                }
+            } catch (CancellationException e) {
+                throw e;
+            } catch (Throwable t) {
+                if (!gpu.isAvailable()) {
+                    throw t;
+                }
+                bandUpperKernel = null;
+                bandFailed = true;
+                WorldPreview.LOGGER.warn(
+                        "[GPU] banded scan failed, using streaming scan: {}", t.toString());
+                return null;
+            }
+            lastGpuNanos += System.nanoTime() - start;
+            lastBands = ++bands;
+            lastBandColumns += remaining;
+            int unresolved = 0;
+            for (int a = 0; a < remaining; a++) {
+                final int column = active[a];
+                final int word = words[a];
+                final int hitOffset = word & 0xffff;
+                final int riskOffset = word >>> 16;
+                if (riskOffset != 0) {
+                    final int watermark = bottom + riskOffset - 1;
+                    if (watermark > uncertain[column]) {
+                        uncertain[column] = watermark;
+                    }
+                }
+                if (hitOffset != 0) {
+                    heights[column] = bottom + hitOffset - 1;
+                } else {
+                    active[unresolved++] = column;
+                }
+            }
+            remaining = unresolved;
+            top = bottom - 1;
+        }
+        return correctBandedHeights(heights, minBlockX, minBlockZ, width, stride,
+                minY, maxY, rowMajor, uncertain, isCanceled);
+    }
+
+    /**
+     * Only columns whose uncertainty watermark reaches their GPU hit (or that
+     * never hit) touch the CPU evaluator; the search starts at the highest
+     * uncertain Y seen in any band.
+     */
+    private int[] correctBandedHeights(int[] heights, int minX, int minZ, int width, int stride,
+                                       int minY, int maxY, boolean rowMajor,
+                                       int[] uncertain, BooleanSupplier isCanceled) {
+        for (int i = 0; i < heights.length; i++) {
+            final int top = uncertain[i];
+            if (top == Integer.MIN_VALUE
+                    || (heights[i] != Integer.MIN_VALUE && top < heights[i] - 1)) {
+                continue;
+            }
+            if (isCanceled.getAsBoolean()) {
+                return null;
+            }
+            final int x = minX + (rowMajor ? i % width : i / width) * stride;
+            final int z = minZ + (rowMajor ? i / width : i % width) * stride;
+            final ColumnEvaluator evaluator = new ColumnEvaluator(graph.root(), interpolations, x, z);
+            int exact = Integer.MIN_VALUE;
+            for (int y = Math.min(maxY, top); y >= minY; y--) {
+                if ((y & 7) == 0 && isCanceled.getAsBoolean()) {
+                    return null;
+                }
+                if (evaluator.density(y) > 0.0) {
+                    exact = y + 1;
+                    break;
+                }
+            }
+            heights[i] = exact;
+            lastCorrectedColumns++;
+        }
+        return isCanceled.getAsBoolean() ? null : heights;
     }
 
     private int[] correctHeights(int[] heights, int minX, int minZ, int width, int stride,
@@ -547,6 +830,11 @@ public final class GpuHeightScan262 implements AutoCloseable {
 
     boolean hasStreamingScan() {
         return streamingKernel != null;
+    }
+
+    /** True when the banded two-pass scan was built for this graph. */
+    boolean hasBandedScan() {
+        return bandKernel != null && bandUpperKernel != null;
     }
 
     @Override

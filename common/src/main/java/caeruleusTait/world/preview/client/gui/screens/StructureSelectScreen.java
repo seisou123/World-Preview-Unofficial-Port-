@@ -46,7 +46,7 @@ public final class StructureSelectScreen extends Screen {
     protected void init() {
         clearWidgets();
 
-        pickList = new StructurePickList(minecraft, structureEntries(), currentId);
+        pickList = new StructurePickList(minecraft, structureEntries(), currentId, id -> StructureSearchSupport.inspect(container, id));
         pickList.setX(8);
         pickList.setY(48);
         pickList.setWidth(width - 16);

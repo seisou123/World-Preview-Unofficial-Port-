@@ -30,6 +30,25 @@ public interface PreviewContainerDataProvider extends PreviewStorageCacheManager
 
     @Nullable WorldCreationContext previewWorldCreationContext();
 
+    /** Capture UI-owned inputs on the render thread; run the returned work on reloadExecutor. */
+    default java.util.function.Supplier<PreparedPreviewContext> previewPreparation(boolean checkSource) {
+        return () -> {
+            WorldCreationContext context = previewWorldCreationContext();
+            return PreparedPreviewContext.borrowed(context, worldgenStructuralFingerprint(), null);
+        };
+    }
+
+    default java.util.function.Supplier<PreparedPreviewContext> previewPreparation(boolean checkSource,
+            java.util.function.BooleanSupplier stillCurrent) {
+        return previewPreparation(checkSource);
+    }
+
+    /** Only source-pack providers opt into low-frequency activation checks. */
+    default boolean checksSourcePacks() { return false; }
+
+    /** Commit any automatic seed on activation; true only if the preparation still matches. */
+    default boolean activatePreview() { return false; }
+
     void registerSettingsChangeListener(Runnable listener);
 
     String seed();
