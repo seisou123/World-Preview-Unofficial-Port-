@@ -10,7 +10,7 @@ body:
         Please describe your request in as much detail as possible.
 
         This tracker belongs to the **community fork** of World Preview
-        (Minecraft 1.20.1, 1.21.1, 1.21.11, 26.1.2, 26.2 and 26.3; Fabric and NeoForge, Forge on 1.20.1).
+        (Minecraft 1.20.1, 1.21.1, 1.21.11, 26.1.2, 26.2, 26.3, 26.4 and 26.4.1; see the README table for loader support).
   - type: textarea
     id: feature-request
     attributes:

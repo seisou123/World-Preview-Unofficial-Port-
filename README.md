@@ -4,11 +4,12 @@ structures, heightmap and Y-layer intersections.
 > **This is an unofficial community fork** of
 > [World Preview](https://modrinth.com/mod/world-preview) by Caeruleus Draconis & Taiterio.
 > The original stopped at Minecraft 1.21. This fork carries the project forward for 1.20.1 (on
-> Fabric and Forge) and for 1.21.1, 1.21.11, 26.1.2, 26.2 and 26.3 (on Fabric and
-> NeoForge), plus a number of extra features.
+> Fabric and Forge), for 1.21.1, 1.21.11, 26.1.2, 26.2 and 26.3 (on Fabric and
+> NeoForge), and for 26.4 and 26.4.1 (Fabric; NeoForge on 26.4.1), plus a number of extra
+> features.
 > All credit for the mod itself belongs to its authors. Licensed under Apache-2.0.
 
-**Download** → [CurseForge](https://www.curseforge.com/minecraft/mc-mods/world-preview-unofficial-port) · [GitHub Releases](../../releases) · **Report a bug** → [Issues](../../issues)
+**Download** → [CurseForge](https://www.curseforge.com/minecraft/mc-mods/world-preview-unofficial-port) · [Modrinth](https://modrinth.com/mod/world-preview-fork) · [GitHub Releases](../../releases) · **Report a bug** → [Issues](../../issues)
 
 ---
 
@@ -22,8 +23,10 @@ structures, heightmap and Y-layer intersections.
 | `26.1.2`  | ✅ | NeoForge ✅ | `26.1.2` |
 | `26.2`    | ✅ | NeoForge ✅ | `26.2` |
 | `26.3`    | ✅ | NeoForge ✅ | `26.3` |
+| `26.4`    | ✅ | — | `26.4.1` |
+| `26.4.1`  | ✅ | NeoForge ✅ | `26.4.1` |
 
-Every supported version has its own branch named after the Minecraft version; the default
+Branches are named after their primary Minecraft version (the `26.4` line shares the `26.4.1` branch); the default
 branch `main` only carries the README, the CHANGELOG and the issue templates. To work on a
 version, check out that version's branch, e.g.
 `git clone -b <minecraft version> https://github.com/seisou123/World-Preview-Unofficial-Port-.git`.
@@ -63,7 +66,7 @@ unchanged from upstream behaviour.
 |---|---|---|
 | **Scroll wheel** | moves along the Y axis | zooms the map; `Ctrl`+scroll always zooms and `Alt`+scroll always moves along Y, and the bare wheel can be set back to moving along Y in `Settings → General → Scroll wheel zooms map` |
 | **Zoom** | set from the config menu | a 5-step ladder (16, 8, 4, 2 or 1 pixels per chunk; 4 by default), reachable from the mouse wheel, the settings screen and a scale-bar slider at the bottom-left of the map. The two most zoomed-out steps (2 and 1 pixels per chunk) resample the map, so they take a moment |
-| **Minecraft version** | 1.20.x, 1.21 | 1.20.1, 1.21.1, 1.21.11, 26.1.2, 26.2, 26.3 |
+| **Minecraft version** | 1.20.x, 1.21 | 1.20.1, 1.21.1, 1.21.11, 26.1.2, 26.2, 26.3, 26.4, 26.4.1 |
 | **Mod loader** | Fabric, Forge, Quilt | Fabric, NeoForge (1.21.1 and later); Fabric, Forge (1.20.1) |
 | **Settings screen** | a single screen | sidebar with separate pages, plus a *Reset to defaults* button |
 | **Starting Y layer** | the build limit | about one third of the world height (≈ Y 64 in the Overworld) |
@@ -229,7 +232,7 @@ the cost of a coarser preview.
 
 **Q: Will older Minecraft versions be supported?**
 
-**A:** This fork ships for 1.20.1, 1.21.1, 1.21.11, 26.1.2, 26.2 and 26.3. Other Minecraft versions
+**A:** This fork ships for 1.20.1, 1.21.1, 1.21.11, 26.1.2, 26.2, 26.3, 26.4 (Fabric only) and 26.4.1. Other Minecraft versions
 are not covered by this fork. For 1.20.x and 1.21 the original mod remains available, on Fabric,
 Forge and Quilt.
 **Q: Does this run on a server, or in multiplayer?**
